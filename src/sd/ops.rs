@@ -167,11 +167,7 @@ impl Tensors {
         par_chunks(&mut v, LOAD_CHUNK, &|i, out| {
             let b = &b[i * LOAD_CHUNK * size..][..out.len() * size];
             match dtype {
-                "F16" => {
-                    for (o, c) in out.iter_mut().zip(b.as_chunks::<2>().0) {
-                        *o = half::f16::from_le_bytes(*c).to_f32();
-                    }
-                }
+                "F16" => read_f16(b, out),
                 "BF16" => {
                     for (o, c) in out.iter_mut().zip(b.as_chunks::<2>().0) {
                         *o = f32::from_bits((u16::from_le_bytes(*c) as u32) << 16);
@@ -239,6 +235,32 @@ impl Tensors {
                 .map(|c| u16::from_le_bytes(*c))
                 .collect(),
         ))
+    }
+}
+
+/// Widen little-endian F16 weights in batches, so `half` selects a conversion kernel
+/// once per slice. A safetensors offset can be odd, even in a page-aligned mapping.
+fn read_f16(bytes: &[u8], out: &mut [f32]) {
+    use half::slice::HalfFloatSliceExt;
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: half::f16 is transparent over u16 and every bit pattern is valid.
+        // align_to supplies the alignment and limits the view to complete elements.
+        let (before, values, after) = unsafe { bytes.align_to::<half::f16>() };
+        if before.is_empty() && after.is_empty() {
+            values.convert_to_f32_slice(out);
+            return;
+        }
+    }
+    // Unaligned or big-endian: stage one small batch in native order.
+    const N: usize = 512;
+    let mut tmp = [half::f16::ZERO; N];
+    for (src, dst) in bytes.chunks(2 * N).zip(out.chunks_mut(N)) {
+        let block = &mut tmp[..dst.len()];
+        for (v, b) in block.iter_mut().zip(src.as_chunks::<2>().0) {
+            *v = half::f16::from_le_bytes(*b);
+        }
+        block.convert_to_f32_slice(dst);
     }
 }
 
@@ -1951,6 +1973,23 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn f16_weight_slices_match_single_conversions_at_either_alignment() {
+        // Every encoding (including subnormals, signed zeros and NaNs), plus a tail.
+        let mut bytes: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+        bytes.extend([1, 2, 3]);
+        let n = bytes.len() / 2;
+        for offset in [0, 1] {
+            bytes.copy_within(..2 * n, offset);
+            let src = &bytes[offset..][..2 * n];
+            let mut out = vec![f32::NAN; n];
+            read_f16(src, &mut out);
+            for (&v, &b) in out.iter().zip(src.as_chunks::<2>().0) {
+                assert_eq!(v.to_bits(), half::f16::from_le_bytes(b).to_f32().to_bits());
+            }
+        }
     }
 
     /// Group normalization: the same bits whatever the pool's threads (the sums are taken
