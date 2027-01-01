@@ -599,8 +599,20 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
         /// Per member that has anything of it: its seat and what it says.
         at: Vec<(usize, Value)>,
     }
+    // One downloaded repository can back multiple aliases and presets. Store each
+    // additional match once, distinct from the row's own ID.
+    fn index_source<'a>(sources: &mut HashMap<&'a str, Vec<usize>>, at: usize, id: &str, source: &'a str) {
+        if source != id {
+            sources.entry(source).or_default().push(at);
+        }
+        let base = web::base_of(source);
+        if base != id && base != source {
+            sources.entry(base).or_default().push(at);
+        }
+    }
     let mut rows: Vec<Row> = Vec::new();
     let mut by_id = HashMap::new();
+    let mut by_source = HashMap::new();
     let own = |v: &Value, key: &str| text(v, key).map(str::to_string);
     for (n, s) in seats.iter().enumerate() {
         let Some(raw) = s.raw() else { continue };
@@ -632,7 +644,10 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
             row.capabilities = row.capabilities.take().or_else(|| capabilities(m));
             row.video_pipeline = row.video_pipeline.take().or_else(|| own(m, "video_pipeline"));
             if row.source.is_none() {
-                row.source = own(m, "source");
+                if let Some(source) = text(m, "source") {
+                    index_source(&mut by_source, at, id, source);
+                    row.source = Some(source.to_owned());
+                }
                 if view == View::Full {
                     row.options = m
                         .get("options")
@@ -676,10 +691,8 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
             }
             let bytes = d.get("bytes").cloned().unwrap_or(Value::Null);
             let mut any = false;
-            for row in rows
-                .iter_mut()
-                .filter(|r| r.id == spec || r.source.as_deref().is_some_and(|x| x == spec || web::base_of(x) == spec))
-            {
+            for &idx in by_id.get(spec).into_iter().chain(by_source.get(spec).into_iter().flatten()) {
+                let row = &mut rows[idx];
                 any = true;
                 row.kind = row.kind.take().or_else(|| own(d, "kind"));
                 row.audio_out = row.audio_out.take().or_else(|| own(d, "audio_out"));
@@ -708,6 +721,8 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                 v["loaded"] = json!(false);
                 v["state"] = json!("disk");
                 v["disk"] = bytes;
+                by_id.insert(spec, rows.len());
+                index_source(&mut by_source, rows.len(), spec, spec);
                 rows.push(Row {
                     id: spec.to_string(),
                     kind: own(d, "kind"),
@@ -1248,4 +1263,38 @@ pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiR
         }
         _ => Err(ApiError::new(405, format!("{} is not allowed on {path}", req.method))),
     })())
+}
+
+#[test]
+fn inventory_matches_all_aliases_and_presets_in_listed_order() {
+    let opts = crate::server::ServerOptions::from_pairs("web=0;update_check=0;keys_dir=none;learn_dir=none;log=0").unwrap();
+    let api = Api::new(opts).unwrap();
+    let mut here = seats_for(&api, View::Members).remove(0);
+    here.raw = Some(Arc::new(json!({
+        "models": [
+            {"id":"ink","source":"lodestones/Kromoss"},
+            {"id":"lodestones/Kromoss","source":"lodestones/Kromoss"},
+            {"id":"later"},
+            {"id":"quick","source":"kromoss-dmd2"}
+        ],
+        "disk": [{"model":"lodestones/Kromoss","bytes":100}, {"model":"test/cache","bytes":200}]
+    })));
+    let mut other = seats_for(&api, View::Members).remove(0);
+    other.me = false;
+    other.id = "other".into();
+    other.raw = Some(Arc::new(json!({
+        "models": [{"id":"later","source":"lodestones/Kromoss"}],
+        "disk": [{"model":"test/cache","bytes":200}, {"model":"kromoss-dmd2","bytes":100}]
+    })));
+    let rows = model_rows(&api, &[here, other], View::Inventory, None);
+    let ids: Vec<_> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["ink", "lodestones/Kromoss", "later", "quick", "test/cache"]);
+    for row in &rows[..3] {
+        assert_eq!(row["disk"].as_array().unwrap().len(), 1);
+        assert_eq!(row["state"], "disk_here");
+    }
+    for row in &rows[3..] {
+        assert_eq!(row["disk"].as_array().unwrap().len(), 2);
+    }
+    assert_eq!(rows[4]["listed"], false);
 }

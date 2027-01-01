@@ -2821,15 +2821,21 @@ impl Api {
     fn models_json_for(&self, user: bool) -> Value {
         let mut data = self.models_local_json();
         if self.peers.any() {
-            for m in &mut data {
+            // Peers::models already coalesces remote copies, so only local IDs can overlap.
+            let mut local = std::collections::HashMap::with_capacity(data.len());
+            for (idx, m) in data.iter_mut().enumerate() {
+                if let Some(id) = m["id"].as_str() {
+                    local.insert(id.to_owned(), idx);
+                }
                 m["nodes"] = json!(["local"]);
                 if user && m.get("lora_ids").is_some() && m["id"].as_str().and_then(|id| self.models.locally_available(id)) != Some(true) {
                     m.as_object_mut().unwrap().remove("lora_ids");
                 }
             }
             for (id, entry, at) in self.peers.models(user) {
-                match data.iter_mut().find(|m| m["id"] == id.as_str()) {
-                    Some(m) => {
+                match local.get(&id) {
+                    Some(&idx) => {
+                        let m = &mut data[idx];
                         peer::merge_lora_ids(m, &entry);
                         if let Some(n) = m["nodes"].as_array_mut() {
                             n.extend(at.into_iter().map(Value::String));

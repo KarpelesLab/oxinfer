@@ -2591,6 +2591,7 @@ impl Peers {
     /// addresses)`, in the peers' order.
     pub fn models(&self, user: bool) -> Vec<(String, Value, Vec<String>)> {
         let mut out: Vec<(String, Value, Vec<String>)> = Vec::new();
+        let mut by_id = HashMap::<String, usize>::new();
         for p in self.peers().iter().filter(|p| !p.is_gone()) {
             let st = lock(&p.st);
             let Some(info) = st.info.as_ref().filter(|_| st.up) else { continue };
@@ -2603,14 +2604,16 @@ impl Peers {
                 .unwrap_or(&p.addr)
                 .to_string();
             for m in &info.models {
-                let entry = match out.iter_mut().find(|(id, ..)| *id == m.id) {
-                    Some((_, entry, at)) => {
+                let entry = match by_id.get(&m.id) {
+                    Some(&idx) => {
+                        let (_, entry, at) = &mut out[idx];
                         at.push(name.clone());
                         entry
                     }
                     None => {
                         let mut entry = m.entry.clone();
                         entry.as_object_mut().unwrap().remove("lora_ids");
+                        by_id.insert(m.id.clone(), out.len());
                         out.push((m.id.clone(), entry, vec![name.clone()]));
                         &mut out.last_mut().unwrap().1
                     }
