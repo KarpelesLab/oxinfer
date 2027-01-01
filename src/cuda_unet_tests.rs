@@ -567,3 +567,36 @@ fn clip_matches_reference() {
     // The causal attention kernel has space for 128 scores per query.
     assert!(!sess.forward(&model, &vec![0.0; 129 * C], 129, None, &mut out));
 }
+
+/// A skip connection keeps the input live past its first use. Once consumed,
+/// a later, larger tensor can grow its slot. Contiguous slot bases stay aligned.
+#[test]
+fn activation_layout_handles_skips_and_growing_tensors() {
+    let mut g = Graph {
+        tensors: vec![[1, 1, 64], [1, 1, 128], [1, 1, 256], [1, 1, 320], [1, 1, 640]],
+        ops: vec![
+            Op::Concat { a: 0, b: 0, out: 1 },
+            Op::Concat { a: 1, b: 1, out: 2 },
+            Op::Concat { a: 0, b: 2, out: 3 },
+            Op::Concat { a: 3, b: 3, out: 4 },
+        ],
+        input: 0,
+        output: 4,
+        ctx_dim: 0,
+    };
+    for batch in [1, 2, 3] {
+        let (bytes, at) = tensor_layout(&g, batch).unwrap();
+        assert!(at.iter().all(|p| p.is_multiple_of(256)));
+        assert_eq!(bytes, batch * (64 + 320 + 640) * 4);
+        for live in [&[0, 1, 2][..], &[0, 2, 3], &[3, 4]] {
+            for &i in live {
+                let end = at[i] + (batch * g.tensors[i][2] * 4) as u64;
+                assert!(end <= bytes as u64);
+                assert!(live.iter().all(|&j| i == j || at[i] > at[j] || end <= at[j]));
+            }
+        }
+    }
+    assert!(tensor_layout(&g, usize::MAX).is_none());
+    g.ops.swap(0, 1);
+    assert!(tensor_layout(&g, 1).is_none());
+}

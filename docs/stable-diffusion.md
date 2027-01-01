@@ -599,6 +599,15 @@ order and excluding the first image of each run. The images differed by at most 
 255 per channel (85.4 dB PSNR). Across three prompts the largest relative L2 error
 of the final hidden state was 2.54e-6 against the per-operation path.
 
+**Varying image sizes** share one CUDA UNet activation buffer per session. The
+planner tracks each tensor through its last use, including skip connections, and
+grows storage only when a later layout needs more space. In a single SD-Turbo
+session on the Spark, running the text encoder and one UNet pass at each square
+size from 512 through 1024 in 64-pixel increments reduced peak CUDA device
+allocations from 4,824 to 3,364 MiB (Nsight Systems, including weights). The
+noise predictions matched byte for byte at all nine sizes. Warm 512x512 denoising
+time was 104 ms in both builds.
+
 **VAE decoding on CUDA** schedules neighboring 3x3 convolution blocks over the same
 image region, and computes each pixel's peak magnitude during group norm so scaling
 for a convolution reads fewer values. When the pixel count and channel count are

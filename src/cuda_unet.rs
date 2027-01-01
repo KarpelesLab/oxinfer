@@ -150,6 +150,7 @@ enum S {
     Vs,
     St,
     Flag,
+    Tensors,
     N,
 }
 
@@ -222,12 +223,70 @@ fn head_pad(dh: usize, no80: bool) -> Option<usize> {
     }
 }
 
+/// Plan the tensors in one reusable allocation. A slot's last consumer must
+/// finish before another tensor can overwrite it, including residual and skip
+/// connections. Size each slot for its largest occupant. A session then keeps
+/// at most the largest layout it has seen, even across many image sizes.
+fn tensor_layout(g: &Graph, batch: usize) -> Option<(usize, Vec<u64>)> {
+    let mut last = vec![None; g.tensors.len()];
+    *last.get_mut(g.input)? = Some(0);
+    let mut order = Vec::with_capacity(g.ops.len() + 1);
+    order.push((0, g.input));
+    for (i, op) in g.ops.iter().enumerate() {
+        let (x, other, out) = match op {
+            Op::Conv { x, add, out, .. } => (*x, *add, *out),
+            Op::Concat { a, b, out } => (*a, Some(*b), *out),
+            Op::Transformer { x, out, .. } | Op::Attention { x, out, .. } => (*x, None, *out),
+        };
+        // Decline reads before a tensor is defined or a second writer.
+        for t in [Some(x), other].into_iter().flatten() {
+            *last.get_mut(t)?.as_mut()? = i;
+        }
+        if last.get_mut(out)?.replace(i).is_some() {
+            return None;
+        }
+        order.push((i, out));
+    }
+    *last.get_mut(g.output)?.as_mut()? = usize::MAX;
+
+    let mut slots: Vec<(usize, usize)> = Vec::new(); // (capacity, last use)
+    let mut slot_for = vec![None; g.tensors.len()];
+    for (i, t) in order {
+        let bytes = g.tensors[t]
+            .into_iter()
+            .try_fold(batch.checked_mul(4)?, usize::checked_mul)?
+            .checked_next_multiple_of(256)?;
+        if bytes == 0 {
+            return None;
+        }
+        // Prefer the smallest slot that fits. Otherwise enlarge the largest free slot.
+        let slot = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, end))| *end < i)
+            .min_by_key(|&(_, &(cap, _))| if cap >= bytes { (false, cap) } else { (true, usize::MAX - cap) })
+            .map(|(slot, _)| slot)
+            .unwrap_or_else(|| {
+                slots.push((0, 0));
+                slots.len() - 1
+            });
+        slots[slot] = (slots[slot].0.max(bytes), last[t]?);
+        slot_for[t] = Some(slot);
+    }
+    let mut total = 0usize;
+    let mut base = Vec::with_capacity(slots.len());
+    for (cap, _) in slots {
+        base.push(total as u64);
+        total = total.checked_add(cap)?;
+    }
+    let offsets = slot_for.into_iter().map(|slot| slot.map_or(0, |s| base[s])).collect();
+    Some((total, offsets))
+}
+
 pub(in crate::cuda) struct CudaUnet {
     be: &'static CudaBackend,
     f: Funcs,
     scratch: [(u64, usize); S::N as usize],
-    /// Tensor buffers kept between passes: (bytes, address, in use).
-    pool: Vec<(usize, u64, bool)>,
     /// Heads of 65 to 80 padded to 96, not 80 (the tests' comparison).
     no80: bool,
 }
@@ -246,9 +305,6 @@ impl Drop for CudaUnet {
                 unsafe { self.be.cu.cuMemFree_v2(p) };
             }
         }
-        for &(_, p, _) in &self.pool {
-            unsafe { self.be.cu.cuMemFree_v2(p) };
-        }
     }
 }
 
@@ -262,7 +318,6 @@ impl CudaUnet {
             be,
             f,
             scratch: [(0, 0); S::N as usize],
-            pool: Vec::new(),
             no80: false,
         })
     }
@@ -335,28 +390,6 @@ impl CudaUnet {
         }
         e.1 = cap;
         true
-    }
-
-    /// A tensor buffer of `bytes` from the pool (one of exactly that size that is free, else a new
-    /// one).
-    fn take(&mut self, bytes: usize) -> Option<u64> {
-        let bytes = bytes.max(256).next_multiple_of(256);
-        if let Some(e) = self.pool.iter_mut().find(|e| !e.2 && e.0 == bytes) {
-            e.2 = true;
-            return Some(e.1);
-        }
-        let mut p = 0u64;
-        if unsafe { self.be.cu.cuMemAlloc_v2(&mut p, bytes) } != 0 {
-            return None;
-        }
-        self.pool.push((bytes, p, true));
-        Some(p)
-    }
-
-    fn give(&mut self, p: u64) {
-        if let Some(e) = self.pool.iter_mut().find(|e| e.1 == p) {
-            e.2 = false;
-        }
     }
 
     fn wl(&self, l: &Lin) -> Option<WL> {
@@ -628,6 +661,8 @@ impl CudaUnet {
         at_least(S::St, nb_groups.max(1) * 8);
         at_least(S::Flag, 4);
         at_least(S::Const, c.v.len() * 4);
+        let (tensor_bytes, mut tb) = tensor_layout(g, nb).ok_or_else(|| "invalid activation layout".to_string())?;
+        at_least(S::Tensors, tensor_bytes);
         let total: usize = need.iter().sum();
         for (i, &bytes) in need.iter().enumerate() {
             if !self.ensure(i, bytes) {
@@ -635,26 +670,9 @@ impl CudaUnet {
             }
         }
 
-        // When each tensor is last read.
-        let nt = g.tensors.len();
-        let mut last = vec![0usize; nt];
-        for (i, op) in g.ops.iter().enumerate() {
-            let ins: Vec<usize> = match op {
-                Op::Conv { x, add, .. } => std::iter::once(*x).chain(*add).collect(),
-                Op::Concat { a, b, .. } => vec![*a, *b],
-                Op::Transformer { x, .. } | Op::Attention { x, .. } => vec![*x],
-            };
-            for t in ins {
-                last[t] = last[t].max(i);
-            }
+        for p in &mut tb {
+            *p += self.sc(S::Tensors);
         }
-        last[g.output] = usize::MAX;
-        for e in self.pool.iter_mut() {
-            e.2 = false;
-        }
-        let mut tb = vec![0u64; nt];
-        let tbytes = |t: usize| nb * g.tensors[t].iter().product::<usize>() * 4;
-        let oom = || format!("no device memory for the activations ({} MB of scratch)", total >> 20);
 
         let t0 = Instant::now();
         let prof = Prof {
@@ -666,7 +684,6 @@ impl CudaUnet {
         let cst = self.sc(S::Const);
         let cf = |o: usize| cst + 4 * o as u64;
         // Inputs.
-        tb[g.input] = self.take(tbytes(g.input)).ok_or_else(oom)?;
         let mut lat = Vec::with_capacity(nb * ih * iw * ic);
         let mut ctx = Vec::with_capacity(if cross { nb * m * cd } else { 0 });
         for it in items {
@@ -683,11 +700,10 @@ impl CudaUnet {
         let f = self.f;
         let ew = |n: usize| n.div_ceil(256) as u32;
 
-        for (i, (op, p)) in g.ops.iter().zip(&pre).enumerate() {
+        for (op, p) in g.ops.iter().zip(&pre) {
             let out_t = match op {
                 Op::Conv { out, .. } | Op::Concat { out, .. } | Op::Transformer { out, .. } | Op::Attention { out, .. } => *out,
             };
-            tb[out_t] = self.take(tbytes(out_t)).ok_or_else(oom)?;
             let y = tb[out_t];
             let ok = match (op, p) {
                 (
@@ -896,18 +912,6 @@ impl CudaUnet {
             if !ok {
                 unsafe { be.cu.cuCtxSynchronize() };
                 return Err(fail());
-            }
-            // Buffers no later op reads.
-            let ins: Vec<usize> = match op {
-                Op::Conv { x, add, .. } => std::iter::once(*x).chain(*add).collect(),
-                Op::Concat { a, b, .. } => vec![*a, *b],
-                Op::Transformer { x, .. } | Op::Attention { x, .. } => vec![*x],
-            };
-            for t in ins {
-                if last[t] == i && tb[t] != 0 {
-                    self.give(tb[t]);
-                    tb[t] = 0;
-                }
             }
         }
         // The prediction.
