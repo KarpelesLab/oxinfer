@@ -866,7 +866,7 @@ fn with_cors(api: &Api, mut r: Response) -> Response {
     if let Some(origin) = &api.options().cors {
         r = r
             .header("Access-Control-Allow-Origin", origin.clone())
-            .header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            .header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
             .header(
                 "Access-Control-Allow-Headers",
                 "Authorization, Content-Type, X-Api-Key, Anthropic-Version, Anthropic-Beta, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
@@ -980,7 +980,17 @@ fn handle(api: &Arc<Api>, tls: &Tls, req: &Request) -> Response {
     let resp = match api.handle(&r) {
         Output::Full(full) => {
             let mut resp = Response::new(status(full.status)).header("Content-Type", full.content_type.clone());
-            if mcp {
+            if r.path.starts_with("/v1/files/") || r.path.starts_with("/files/") || matches!(r.path.as_str(), "/files" | "/v1/files") {
+                resp = resp
+                    .header("Cache-Control", "private, no-store")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .header("Referrer-Policy", "no-referrer");
+                if r.path.ends_with("/content") && r.method == "GET" && full.status == 200 {
+                    resp = resp
+                        .header("Content-Security-Policy", "default-src 'none'; sandbox")
+                        .header("Content-Disposition", "attachment");
+                }
+            } else if mcp {
                 resp = resp.header("Cache-Control", "no-store");
                 if full.status == 405 {
                     resp = resp.header("Allow", "POST");

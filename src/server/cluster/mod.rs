@@ -21,6 +21,7 @@
 //! that member uses, when it needs a link, as if it had dialed.
 
 pub(crate) mod auto;
+pub(crate) mod files;
 pub(crate) mod ident;
 pub(crate) mod link;
 mod member;
@@ -2341,6 +2342,7 @@ impl Cluster {
             let Some(api) = self.api() else { return };
             let (mut length, mut ct, mut session, mut forwarded, mut ua, mut hops) = (0usize, None, None, None, None, 0u8);
             let mut started = None;
+            let mut owner = None;
             for _ in 0..200 {
                 let mut h = String::new();
                 match r.by_ref().take(16 << 10).read_line(&mut h) {
@@ -2357,6 +2359,11 @@ impl Cluster {
                     "content-length" => length = v.parse().unwrap_or(0),
                     "content-type" => ct = Some(v),
                     "x-session-id" => session = Some(v),
+                    files::OWNER => {
+                        if owner.replace(v).is_some() {
+                            return;
+                        }
+                    }
                     "x-oxinfer-forwarded" => forwarded = Some(v),
                     "x-oxinfer-hops" => hops = v.parse().unwrap_or(u8::MAX),
                     "x-oxinfer-conversation-time" => started = v.parse().ok(),
@@ -2364,7 +2371,7 @@ impl Cluster {
                     _ => {}
                 }
             }
-            if length > api.opts.max_body.max(4 << 20) {
+            if length > api.opts.max_body.max(4 << 20) || (target.starts_with(files::INTERNAL) && length > super::files::MAX_BYTES) {
                 return;
             }
             let mut body = vec![0u8; length];
@@ -2379,7 +2386,11 @@ impl Cluster {
             req.conversation_time = started;
             req.user_agent = ua;
             req.peer = from.map(|a| a.to_string());
-            let out = if req.path.starts_with("/v1/") {
+            let out = if req.path.starts_with(files::INTERNAL) {
+                // Only this parser knows the authenticated member. Public
+                // HTTP headers can never designate another file owner.
+                files::receive(&api, req, owner.as_deref()).unwrap_or_else(|e| Output::Full(e.response()))
+            } else if req.path.starts_with("/v1/") {
                 api.handle(&req)
             } else {
                 Output::Full(ApiError::new(404, "members are served /v1 only").response())
@@ -2394,8 +2405,13 @@ impl Cluster {
                         resp.body.len()
                     )
                     .into_bytes();
-                    head.extend_from_slice(&resp.body);
-                    w.write_all(&head).is_ok()
+                    // Avoid copying a whole download into the header buffer.
+                    if resp.body.len() < 16 << 10 {
+                        head.extend_from_slice(&resp.body);
+                        w.write_all(&head).is_ok()
+                    } else {
+                        w.write_all(&head).is_ok() && w.write_all(&resp.body).is_ok()
+                    }
                 }
                 Output::Stream { content_type, producer } => {
                     let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\n\r\n");

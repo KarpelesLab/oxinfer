@@ -1266,6 +1266,22 @@ pub(crate) fn call(
     Ok((r.status, body, r.into_idle()))
 }
 
+/// A binary request on a freshly authenticated cluster link. Preserve
+/// the member's status and content type, including for a file download.
+pub(super) fn call_member(
+    link: Link,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    cap: usize,
+) -> std::io::Result<ApiResponse> {
+    link.tcp().set_read_timeout(Some(Duration::from_secs(120)))?;
+    let mut reply = request(Wire::Tls(Box::new(link)), method, target, headers, body, None)?;
+    let bytes = reply.read_all(cap)?;
+    Ok(ApiResponse::new(reply.status, reply.content_type, bytes))
+}
+
 /// One request to a server's HTTP listener, with its API key when it has one.
 pub(crate) fn call_with_key(
     w: Wire,

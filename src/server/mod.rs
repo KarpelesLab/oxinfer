@@ -50,6 +50,7 @@ pub mod cluster;
 pub mod fdlimit;
 #[cfg(feature = "fhe")]
 pub mod fhe;
+mod files;
 pub mod gdns;
 mod hf_token;
 pub mod http;
@@ -1229,6 +1230,7 @@ pub struct Api {
     signer: sign::ThinkingSigner,
     responses: openai::responses::store::Store,
     mcp_images: mcp::images::Images,
+    files: files::Store,
     /// The video jobs (`/v1/videos`).
     videos: video::Videos,
     /// The listener is a loopback address.
@@ -1353,6 +1355,7 @@ impl Api {
             work: Default::default(),
             responses: Default::default(),
             mcp_images: Default::default(),
+            files: Default::default(),
             signer: sign::ThinkingSigner::new(opts.thinking_key.as_deref()),
             learn: learn::Learn::new(opts.learn_dir.clone()),
             opts,
@@ -1380,6 +1383,7 @@ impl Api {
                     let _maintenance = api.cache_maintenance.read().unwrap_or_else(|p| p.into_inner());
                     api.models.sweep(api.opts.idle_unload);
                 }
+                api.files.sweep();
                 api.keys.flush(false);
                 // Keys written to the store by a command on this machine (`oxinfer keys
                 // --local`): taken in, and told to the cluster's members at once.
@@ -1653,6 +1657,9 @@ impl Api {
         // What a node that joins asks the address it was given: the cluster port, without a key.
         if path == "/v1/cluster/hello" && req.method.eq_ignore_ascii_case("GET") {
             return Ok(Output::Full(ApiResponse::json(200, &cluster::hello(self))));
+        }
+        if path == "/v1/files" || path.starts_with("/v1/files/") {
+            return files::route(self, req, &path);
         }
         let access = self.access(req)?;
         if req.body.len() > self.opts.max_body {
