@@ -2126,13 +2126,15 @@ pub unsafe extern "C" fn oxi_speak_wav(
 /// A Stable Diffusion pipeline handle (`crate::sd::Pipeline`).
 pub struct OxiSd {
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pipe: Mutex<crate::sd::Pipeline>,
+    pipe: Mutex<crate::sd::named::SdModel>,
 }
 
 /// Generation options of `oxi_sd_generate` / `oxi_sd_edit_rgb` (JSON, every key optional).
 #[derive(serde::Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct SdOptions {
+    loras: Vec<crate::sd::named::Selection>,
+    n: Option<usize>,
     negative: String,
     steps: Option<usize>,
     guidance: Option<f32>,
@@ -2149,7 +2151,7 @@ struct SdOptions {
 }
 
 /// Loads a diffusers Stable Diffusion folder or repo id (`key=value` options: device,
-/// cache_dir, `lora=FILE[:SCALE]` (repeatable), gpu_pass=0|1).
+/// cache_dir, `lora=FILE[:SCALE]` (repeatable), `lora.ID=FILE`, lora_cache, gpu_pass=0|1).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oxi_sd_load(
     model: *const c_char,
@@ -2159,33 +2161,21 @@ pub unsafe extern "C" fn oxi_sd_load(
 ) -> *mut OxiSd {
     guard(std::ptr::null_mut(), || {
         let model = unsafe { str_arg(model, "model") }?;
-        let (mut device, mut cache_dir, mut loras, mut gpu_pass) = (crate::platform::DevicePref::Auto, None, Vec::new(), None);
-        for item in unsafe { opt_str_arg(options, "options") }?.unwrap_or("").split(['\n', ';']) {
-            let item = item.trim();
-            if item.is_empty() || item.starts_with('#') {
-                continue;
-            }
-            let (k, v) = item.split_once('=').with_context(|| format!("option {item:?} is not key=value"))?;
-            match k.trim() {
-                "device" => {
-                    device = crate::platform::DevicePref::parse(v.trim()).with_context(|| format!("device: unknown device {v:?}"))?
-                }
-                "cache_dir" => cache_dir = Some(std::path::PathBuf::from(v.trim())),
-                "lora" => loras.push(crate::sd::lora::LoraSpec::parse(v.trim())?),
-                "gpu_pass" => gpu_pass = Some(crate::sd::parse_flag("gpu_pass", v.trim())?),
-                k => bail!("unknown option {k:?} (device, cache_dir, lora, gpu_pass)"),
+        let options = kv_options(unsafe { opt_str_arg(options, "options") }?)?;
+        let mut cache_dir = None;
+        let mut opts = Vec::new();
+        for (k, v) in &options {
+            if k == "cache_dir" {
+                cache_dir = Some(std::path::Path::new(v));
+            } else {
+                opts.push((k.as_str(), v.as_str()));
             }
         }
         let pipe = with_progress(progress, user, || {
-            let dir = crate::engine::resolve_model(model, cache_dir.as_deref())?;
-            crate::gpu::ensure(device)?;
-            crate::sd::Pipeline::load_with_loras(&dir, &loras, &mut |_| {})
+            crate::sd::named::SdModel::load(model, &opts, cache_dir, |path| Ok(path.to_owned()))
         })?;
-        if let Some(on) = gpu_pass {
-            pipe.set_gpu_pass(on);
-        }
         Ok(Box::into_raw(Box::new(OxiSd {
-            cancel: pipe.cancel_flag(),
+            cancel: pipe.base().cancel_flag(),
             pipe: Mutex::new(pipe),
         })))
     })
@@ -2226,12 +2216,18 @@ fn sd_run(
             Some(j) if !j.is_empty() => serde_json::from_str(j).context("options_json")?,
             _ => SdOptions::default(),
         };
+        crate::sd::named::validate(&o.loras)?;
+        let count = o.n.unwrap_or(1);
+        if !(1..=10).contains(&count) {
+            bail!("n must be an integer between 1 and 10");
+        }
         let edit = input(&o)?.map(|mut e| {
             e.strength = o.strength;
             e.image_guidance = o.image_guidance;
             e
         });
-        let pipe = s.pipe.lock().unwrap_or_else(|p| p.into_inner());
+        let mut model = s.pipe.lock().unwrap_or_else(|p| p.into_inner());
+        let pipe = model.base();
         let kind = match &edit {
             Some(e) => Some(pipe.edit_kind(e.mask.is_some())?),
             None => None,
@@ -2263,26 +2259,31 @@ fn sd_run(
                     .with_context(|| format!("unknown prompt_syntax {name:?} ({})", crate::sd::compel::PromptSyntax::NAMES))?,
             },
         };
-        let mut progress = |i: usize, n: usize| {
-            if let Some(cb) = on_step
-                && unsafe { cb(user, i as c_int, n as c_int) } != 0
-            {
-                s.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        };
-        let (img, _) = match &edit {
-            Some(e) => pipe.generate_from(&p, e, &mut progress)?,
-            None => pipe.generate(&p, &mut progress)?,
-        };
+        let images = model.with_selection(&o.loras, |pipe| {
+            pipe.generate_batch(&p, edit.as_ref(), count, &mut |_, step, total| {
+                on_step.is_none_or(|cb| unsafe { cb(user, step as c_int, total as c_int) } == 0)
+            })
+        })??;
         if let Some(cb) = on_image {
-            unsafe { cb(user, 0, img.width as c_int, img.height as c_int, img.rgb.as_ptr(), img.rgb.len()) };
+            for (i, (img, _)) in images.into_iter().enumerate() {
+                unsafe {
+                    cb(
+                        user,
+                        i as c_int,
+                        img.width as c_int,
+                        img.height as c_int,
+                        img.rgb.as_ptr(),
+                        img.rgb.len(),
+                    )
+                };
+            }
         }
-        Ok(1)
+        Ok(count as c_int)
     })
 }
 
 /// Text to image, or an edit of the files named by `init_image` / `mask` in `options_json`
-/// (see `oxinfer.h`). The image goes to `on_image`. Returns 1, or -1 (error or cancelled).
+/// (see `oxinfer.h`). Images go to `on_image`. Returns the count, or -1 (error or cancelled).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oxi_sd_generate(
     s: *mut OxiSd,

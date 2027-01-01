@@ -1,0 +1,233 @@
+//! Shared Stable Diffusion load options and per-call adapter selections. Model
+//! owners choose paths. Generation and edit calls can only refer to registered IDs.
+use super::Pipeline;
+use super::adapters::AdapterPipeline;
+use super::lora::LoraSpec;
+use anyhow::{Context, Result, bail, ensure};
+use std::path::{Path, PathBuf};
+
+pub(crate) fn valid_lora_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn capacity(s: &str) -> Result<usize> {
+    s.parse::<usize>()
+        .ok()
+        .filter(|&v| v <= 16)
+        .context("lora_cache must be a number of blends from 0 to 16")
+}
+
+pub(crate) fn check_registrations<'a>(opts: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for (key, file) in opts {
+        if let Some(id) = key.strip_prefix("lora.") {
+            ensure!(
+                valid_lora_id(id),
+                "lora.ID needs 1 to 64 letters, digits, dots, underscores or dashes, starting with a letter or digit"
+            );
+            ensure!(!file.trim().is_empty(), "lora.{id} needs a local file");
+            ensure!(seen.insert(id), "duplicate LoRA ID {id}");
+        } else if key == "lora_cache" {
+            capacity(file)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Selection {
+    pub(crate) id: String,
+    #[serde(default = "unit")]
+    scale: f64,
+}
+
+fn unit() -> f64 {
+    1.
+}
+
+pub(crate) fn validate(list: &[Selection]) -> Result<()> {
+    ensure!(list.len() <= 8, "loras must be an array of up to eight adapters");
+    for (i, s) in list.iter().enumerate() {
+        ensure!(valid_lora_id(&s.id), "use a registered LoRA id from the model's lora_ids");
+        ensure!((-4.0..=4.0).contains(&s.scale), "LoRA scale must be between -4 and 4");
+        ensure!(!list[..i].iter().any(|other| s.id == other.id), "duplicate LoRA id {}", s.id);
+    }
+    Ok(())
+}
+
+pub(crate) enum SdModel {
+    Fixed(Box<Pipeline>),
+    Selectable {
+        pipe: Box<AdapterPipeline>,
+        files: Vec<(String, PathBuf)>,
+    },
+}
+
+impl SdModel {
+    pub(crate) fn load(
+        src: &str,
+        opts: &[(&str, &str)],
+        cache_dir: Option<&Path>,
+        resolve_fixed: impl Fn(&Path) -> Result<PathBuf>,
+    ) -> Result<Self> {
+        check_registrations(opts.iter().copied())?;
+        let (mut device, mut fixed, mut gpu_pass) = (crate::platform::DevicePref::Auto, Vec::new(), None);
+        let mut files = Vec::new();
+        let mut cache = 1;
+        for &(key, value) in opts {
+            match key {
+                "device" => {
+                    device = crate::platform::DevicePref::parse(value).with_context(|| format!("device: unknown device {value:?}"))?
+                }
+                "lora" => fixed.push(LoraSpec::parse(value)?),
+                "lora_cache" => cache = capacity(value)?,
+                "gpu_pass" => gpu_pass = Some(crate::sd::parse_flag("gpu_pass", value)?),
+                k => {
+                    if let Some(id) = k.strip_prefix("lora.") {
+                        files.push((id.to_owned(), PathBuf::from(value)));
+                    } else {
+                        bail!("unknown Stable Diffusion option {k:?} (device, lora, lora.ID, lora_cache, gpu_pass)");
+                    }
+                }
+            }
+        }
+        for l in &mut fixed {
+            l.path = resolve_fixed(&l.path)?;
+        }
+        let dir = crate::engine::resolve_model(src, cache_dir)?;
+        crate::gpu::ensure(device)?;
+        let m = if files.is_empty() {
+            Self::Fixed(Box::new(Pipeline::load_with_loras(&dir, &fixed, &mut |_| {})?))
+        } else {
+            Self::Selectable {
+                pipe: Box::new(AdapterPipeline::load(&dir, &fixed, cache, &mut |_| {})?),
+                files,
+            }
+        };
+        if let Some(on) = gpu_pass {
+            m.base().set_gpu_pass(on);
+        }
+        Ok(m)
+    }
+
+    pub(crate) fn base(&self) -> &Pipeline {
+        match self {
+            Self::Fixed(p) => p,
+            Self::Selectable { pipe, .. } => pipe.base(),
+        }
+    }
+
+    /// Keep merge failures separate from inference failures so the server can
+    /// redact local path information without losing image-parameter diagnostics.
+    pub(crate) fn with_selection<T>(&mut self, selected: &[Selection], f: impl FnOnce(&Pipeline) -> T) -> Result<T> {
+        if selected.is_empty() {
+            return Ok(f(self.base()));
+        }
+        let Self::Selectable { pipe, files } = self else {
+            bail!("this model has no registered LoRAs")
+        };
+        let mut specs = Vec::with_capacity(selected.len());
+        for s in selected {
+            let (_, path) = files
+                .iter()
+                .find(|(id, _)| *id == s.id)
+                .with_context(|| format!("unregistered LoRA id {}", s.id))?;
+            specs.push(LoraSpec::new(path, s.scale as f32));
+        }
+        pipe.with_loras(&specs, &mut |_| {}, |p| Ok(f(p)))
+    }
+}
+
+#[cfg(all(test, feature = "capi"))]
+mod tests {
+    use crate::capi::*;
+    use std::ffi::{CString, c_int, c_void};
+    use std::ptr::{null, null_mut};
+
+    #[derive(Default)]
+    struct Output(Vec<(c_int, c_int, c_int, Vec<u8>)>);
+
+    unsafe extern "C" fn collect(user: *mut c_void, index: c_int, w: c_int, h: c_int, rgb: *const u8, len: usize) {
+        let out = unsafe { &mut *user.cast::<Output>() };
+        out.0.push((index, w, h, unsafe { std::slice::from_raw_parts(rgb, len) }.to_vec()));
+    }
+
+    unsafe extern "C" fn stop(_: *mut c_void, _: c_int, _: c_int) -> c_int {
+        1
+    }
+
+    #[test]
+    fn c_api_adapters_batch_edit_and_cancel() -> anyhow::Result<()> {
+        let dir = crate::testdir::TestDir::new("c-sd-loras");
+        let base = dir.join("model");
+        crate::sd::tiny::write_pipeline(&base)?;
+        let lora = dir.join("ink.safetensors");
+        crate::sd::tiny::write_lora(&lora)?;
+        let model = CString::new(base.to_str().unwrap())?;
+        let load = |opts: String| unsafe { oxi_sd_load(model.as_ptr(), CString::new(opts).unwrap().as_ptr(), None, null_mut()) };
+        assert!(load("device=cpu;lora.a=x;lora.a=y".into()).is_null());
+        let fixed = load(format!("device=cpu;lora={}:0.75", lora.display()));
+        let selectable = load(format!("device=cpu;lora.ink={};lora_cache=1", lora.display()));
+        assert!(!fixed.is_null() && !selectable.is_null());
+
+        let run = |s, edit: bool, params: &str, step: OxiStepFn| {
+            let options = CString::new(format!(r#"{{"steps":1,"strength":1,"width":64,"height":64,{params}}}"#)).unwrap();
+            let prompt = c"green pines".as_ptr();
+            let mut out = Output::default();
+            let user = std::ptr::from_mut(&mut out).cast();
+            let n = if edit {
+                let pixels = vec![123; 64 * 64 * 3];
+                unsafe {
+                    oxi_sd_edit_rgb(
+                        s,
+                        prompt,
+                        pixels.as_ptr(),
+                        64,
+                        64,
+                        null(),
+                        options.as_ptr(),
+                        Some(collect),
+                        step,
+                        user,
+                    )
+                }
+            } else {
+                unsafe { oxi_sd_generate(s, prompt, options.as_ptr(), Some(collect), step, user) }
+            };
+            assert_eq!(out.0.len(), n.max(0) as usize);
+            let mut images = Vec::new();
+            for (idx, (i, w, h, pixels)) in out.0.into_iter().enumerate() {
+                assert_eq!((i, w, h, pixels.len()), (idx as c_int, 64, 64, 64 * 64 * 3));
+                images.push(pixels);
+            }
+            (n, images)
+        };
+        let selected = r#""n":2,"loras":[{"id":"ink","scale":0.75}]"#;
+        for edit in [false, true] {
+            let plain = run(selectable, edit, r#""seed":42"#, None);
+            let mut reference = run(fixed, edit, r#""seed":42"#, None).1;
+            assert_ne!(plain.1, reference);
+            reference.extend(run(fixed, edit, r#""seed":43"#, None).1);
+            assert_eq!(run(selectable, edit, selected, None), (2, reference));
+            assert_eq!(run(selectable, edit, selected, Some(stop)).0, -1);
+            assert_eq!(run(selectable, edit, r#""seed":42"#, None), plain);
+        }
+        for bad in [
+            r#""n":11"#,
+            r#""n":0"#,
+            r#""loras":[{"id":"bad"}]"#,
+            r#""loras":[{"id":"ink","scale":5}]"#,
+            r#""loras":[{"id":"/tmp/file"}]"#,
+        ] {
+            assert_eq!(run(selectable, false, bad, None).0, -1);
+        }
+        unsafe {
+            oxi_sd_free(fixed);
+            oxi_sd_free(selectable);
+        }
+        Ok(())
+    }
+}

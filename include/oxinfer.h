@@ -1032,21 +1032,27 @@ char *oxi_speaker_stats_json(OxiSpeaker *s);
 
 /* ---- Stable Diffusion: text to image and image editing ---------------------------------------
  *
- * A diffusers folder or repo id: Stable Diffusion 1.x / 2.x, SD-Turbo, the inpainting models
+ * A diffusers folder or repo id: Stable Diffusion 1.x / 2.x / XL, SD-Turbo, the inpainting models
  * (stable-diffusion-v1-5/stable-diffusion-inpainting) and InstructPix2Pix
  * (timbrooks/instruct-pix2pix). With an input image the kind of edit follows from the model:
  * InstructPix2Pix follows the prompt as an instruction ("make it snowy"); an inpainting model
  * repaints the white part of the mask; any other model does image-to-image (or, with a mask,
  * inpainting by blending). One call at a time per pipeline; oxi_sd_cancel() from any thread.
- * Images go to `on_image` (oxi_image_fn, `index` 0); `on_step` (oxi_step_fn, may be NULL)
- * after every denoising step, non-zero to cancel. */
+ * Images go to `on_image` (oxi_image_fn, zero-based index) after the batch succeeds.
+ * `on_step` (oxi_step_fn, may be NULL) runs after each denoising step and starts over
+ * at 1 for each image. Return non-zero to cancel the whole batch. */
 
 typedef struct OxiSd OxiSd;
 
 /* Loads a pipeline. `options`: NULL or "key=value" pairs separated by newlines or ';':
  *   device=auto|cpu|metal|cuda|vulkan
  *   cache_dir=PATH        where repo ids are downloaded
- *   lora=FILE[:SCALE]     merge a LoRA (repeatable)
+ *   lora=FILE[:SCALE]     permanently merge a local LoRA (repeatable)
+ *   lora.ID=FILE          register a local LoRA for use by ID on individual calls
+ *                         (1 to 64 ASCII letters, digits, dots, dashes or underscores,
+ *                         starting with a letter or digit). Keep files stable until free.
+ *   lora_cache=N          keep N extra blends warm (0 to 16, default 1). Each holds
+ *                         its own changed layers. Zero frees them after each call.
  *   gpu_pass=0|1          whole UNet passes on the GPU, guidance branches batched (default 1;
  *                         Metal with matrix units, else ignored); 0 runs op by op */
 OxiSd *oxi_sd_load(const char *model, const char *options, oxi_progress_fn progress, void *user);
@@ -1063,13 +1069,16 @@ void oxi_sd_cancel(const OxiSd *s);
  *    the model's size, or for an edit the model's area at the image's aspect ratio),
  *    "sampler": "euler_a" | "euler" | "euler_trailing" | "euler_a_trailing" (default euler_a; SDXL:
  *    its scheduler's),
+ *    "n": 1 (1 to 10, each image uses seed + index, wrapping at 64 bits),
+ *    "loras": [{"id":"ink","scale":0.8}] (up to 8 distinct registered IDs in order,
+ *    scale -4 to 4, default 1. Omit for the base with just its permanent merges),
  *    "init_image": "in.png" (PNG / JPEG / WebP / ...; needs the `media` feature),
  *    "mask": "mask.png" (white = repaint), "strength": 0.8 (image-to-image; inpainting 1),
  *    "image_guidance": 1.5 (InstructPix2Pix),
  *    "prompt_syntax": "plain" (default) | "compel" (compel 2.5's weighting syntax for the prompt and
  *    the negative prompt: word++, (phrase)1.3, ("a", "b").blend(0.7, 0.3), .and(); long prompts in
  *    77-token chunks, as CompelForSD / CompelForSDXL) | "compel-truncate" (the same, 77 tokens)}
- * Returns 1 (one image), or -1 (error or cancelled; see oxi_last_error). */
+ * Returns the number of images (default 1), or -1 (error or cancelled, see oxi_last_error). */
 int oxi_sd_generate(OxiSd *s, const char *prompt, const char *options_json, oxi_image_fn on_image, oxi_step_fn on_step,
                     void *user);
 

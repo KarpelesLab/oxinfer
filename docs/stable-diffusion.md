@@ -361,6 +361,22 @@ let (styled, _) = studio.with_loras(&[ink], &mut |_| {}, |pipe| {
 let (plain, _) = studio.base().generate(&params, &mut |_, _| {})?;
 ```
 
+In C, register files on the handle and pass the IDs in JSON to either
+`oxi_sd_generate` or `oxi_sd_edit_rgb`. The image callback receives the
+zero-based index after the batch succeeds. Omit `loras` on a subsequent
+call to return to the base with any permanent merges.
+
+```c
+OxiSd *studio = oxi_sd_load("/models/sdxl", "lora.ink=/styles/ink.safetensors;lora_cache=2", NULL, NULL);
+if (studio) {
+    int n = oxi_sd_generate(studio, "A mountain village at dawn",
+        "{\"n\":2,\"loras\":[{\"id\":\"ink\",\"scale\":0.8}]}",
+        save_image, NULL, NULL);
+    if (n < 0) fprintf(stderr, "%s\n", oxi_last_error());
+    oxi_sd_free(studio);
+}
+```
+
 The first use of a mix reads the selected adapters and builds the changed
 layers from the original checkpoint, applying fixed and selected deltas in
 order before rounding once. Each mix shares the tokenizers, VAE, unchanged

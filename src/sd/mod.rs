@@ -12,6 +12,8 @@ pub mod adapters;
 pub mod clip;
 pub mod compel;
 pub mod lora;
+#[cfg(any(feature = "capi", all(feature = "server", not(target_arch = "wasm32"))))]
+pub(crate) mod named;
 pub mod ops;
 pub mod sched;
 #[doc(hidden)]

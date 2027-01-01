@@ -2225,7 +2225,9 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
         }};
     }
     Ok(match ik {
-        ImageKind::Sd(_) => ImageModel::Sd(super::media::SdModel::load(src, opts, cache_dir)?),
+        ImageKind::Sd(_) => ImageModel::Sd(super::media::SdModel::load(src, opts, cache_dir, |path| {
+            crate::engine::resolve_file(&path.to_string_lossy(), cache_dir)
+        })?),
         ImageKind::Flux => ImageModel::Flux(crate::flux::Pipeline::load(
             src,
             &options!(crate::flux::LoadOptions::default(), true),

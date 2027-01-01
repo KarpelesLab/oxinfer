@@ -2,17 +2,9 @@
 //! including other cluster members, can select only names from that registration.
 use super::{Api, ApiError, ApiRequest, ApiResult, ImageJob, Part, Value, multipart};
 use crate::sd::Pipeline;
-use crate::sd::adapters::AdapterPipeline;
-use crate::sd::lora::LoraSpec;
+pub(crate) use crate::sd::named::{SdModel, Selection, valid_lora_id};
 use crate::server::ModelSpec;
-use anyhow::{Context, Result, bail, ensure};
-use std::path::{Path, PathBuf};
-
-pub(crate) fn valid_lora_id(id: &str) -> bool {
-    (1..=64).contains(&id.len())
-        && id.as_bytes()[0].is_ascii_alphanumeric()
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-}
+use anyhow::Result;
 
 pub(crate) fn lora_ids(spec: &ModelSpec) -> Vec<&str> {
     spec.options
@@ -21,40 +13,8 @@ pub(crate) fn lora_ids(spec: &ModelSpec) -> Vec<&str> {
         .collect()
 }
 
-fn capacity(s: &str) -> Result<usize> {
-    s.parse::<usize>()
-        .ok()
-        .filter(|&v| v <= 16)
-        .context("lora_cache must be a number of blends from 0 to 16")
-}
-
 pub(crate) fn check_registrations(spec: &ModelSpec) -> Result<()> {
-    let mut seen = std::collections::HashSet::new();
-    for (key, file) in &spec.options {
-        if let Some(id) = key.strip_prefix("lora.") {
-            ensure!(
-                valid_lora_id(id),
-                "lora.ID needs 1 to 64 letters, digits, dots, underscores or dashes, starting with a letter or digit"
-            );
-            ensure!(!file.trim().is_empty(), "lora.{id} needs a local file");
-            ensure!(seen.insert(id), "duplicate LoRA ID {id}");
-        } else if key == "lora_cache" {
-            capacity(file)?;
-        }
-    }
-    Ok(())
-}
-
-#[derive(serde::Deserialize, serde::Serialize, Debug)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Selection {
-    id: String,
-    #[serde(default = "unit")]
-    scale: f64,
-}
-
-fn unit() -> f64 {
-    1.
+    crate::sd::named::check_registrations(spec.options.iter().map(|(k, v)| (k.as_str(), v.as_str())))
 }
 
 fn bad(s: impl Into<String>) -> ApiError {
@@ -67,17 +27,7 @@ pub(super) fn parse(field: Option<Value>) -> ApiResult<Vec<Selection>> {
         return Err(bad("loras must be an array of up to eight adapters"));
     }
     let list: Vec<Selection> = serde_json::from_value(value).map_err(|_| bad("each LoRA needs an id and an optional numeric scale"))?;
-    for (i, s) in list.iter().enumerate() {
-        if !valid_lora_id(&s.id) {
-            return Err(bad("use a registered LoRA id from the model's lora_ids"));
-        }
-        if !(-4.0..=4.0).contains(&s.scale) {
-            return Err(bad("LoRA scale must be between -4 and 4"));
-        }
-        if list[..i].iter().any(|other| s.id == other.id) {
-            return Err(bad(format!("duplicate LoRA id {}", s.id)));
-        }
-    }
+    crate::sd::named::validate(&list).map_err(|e| bad(e.to_string()))?;
     Ok(list)
 }
 
@@ -134,77 +84,9 @@ impl ImageJob {
     }
 }
 
-pub(crate) enum SdModel {
-    Fixed(Box<Pipeline>),
-    Selectable {
-        pipe: Box<AdapterPipeline>,
-        files: Vec<(String, PathBuf)>,
-    },
-}
-
 impl SdModel {
-    pub(crate) fn load(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Path>) -> Result<Self> {
-        let (mut device, mut fixed, mut gpu_pass) = (crate::platform::DevicePref::Auto, Vec::new(), None);
-        let mut files = Vec::new();
-        let mut cache = 1;
-        for &(key, value) in opts {
-            match key {
-                "device" => {
-                    device = crate::platform::DevicePref::parse(value).with_context(|| format!("device: unknown device {value:?}"))?
-                }
-                "lora" => fixed.push(LoraSpec::parse(value)?),
-                "lora_cache" => cache = capacity(value)?,
-                "gpu_pass" => gpu_pass = Some(crate::sd::parse_flag("gpu_pass", value)?),
-                k => {
-                    if let Some(id) = k.strip_prefix("lora.") {
-                        files.push((id.to_owned(), PathBuf::from(value)));
-                    } else {
-                        bail!("unknown Stable Diffusion option {k:?} (device, lora, lora.ID, lora_cache, gpu_pass)");
-                    }
-                }
-            }
-        }
-        for l in &mut fixed {
-            l.path = crate::engine::resolve_file(&l.path.to_string_lossy(), cache_dir)?;
-        }
-        let dir = crate::engine::resolve_model(src, cache_dir)?;
-        crate::gpu::ensure(device)?;
-        let m = if files.is_empty() {
-            Self::Fixed(Box::new(Pipeline::load_with_loras(&dir, &fixed, &mut |_| {})?))
-        } else {
-            Self::Selectable {
-                pipe: Box::new(AdapterPipeline::load(&dir, &fixed, cache, &mut |_| {})?),
-                files,
-            }
-        };
-        if let Some(on) = gpu_pass {
-            m.base().set_gpu_pass(on);
-        }
-        Ok(m)
-    }
-
-    pub(crate) fn base(&self) -> &Pipeline {
-        match self {
-            Self::Fixed(p) => p,
-            Self::Selectable { pipe, .. } => pipe.base(),
-        }
-    }
-
     pub(super) fn run<T>(&mut self, job: &ImageJob, f: impl FnOnce(&Pipeline) -> Result<T>) -> Result<T> {
-        if job.loras.is_empty() {
-            return f(self.base());
-        }
-        let Self::Selectable { pipe, files } = self else {
-            bail!("this model has no registered LoRAs")
-        };
-        let mut specs = Vec::new();
-        for s in &job.loras {
-            let (_, path) = files.iter().find(|(id, _)| *id == s.id).context("unregistered LoRA id")?;
-            specs.push(LoraSpec::new(path, s.scale as f32));
-        }
-        // A bad file is an operator error. Keep checkpoint paths out of the response,
-        // while preserving actionable image/edit errors from the callback.
-        pipe.with_loras(&specs, &mut |_| {}, |p| Ok(f(p))).map_err(|e| {
+        self.with_selection(&job.loras, f).map_err(|e| {
             eprintln!("[SD LoRA merge failed: {e:#}]");
             anyhow::anyhow!("the server could not apply the selected LoRAs. Check the registered files and base model compatibility.")
         })?
