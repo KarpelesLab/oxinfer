@@ -13604,6 +13604,9 @@ mod tests {
             MvFmt::Gguf(GgmlType::IQ1_M),
             MvFmt::Gguf(GgmlType::IQ2_XXS),
             MvFmt::Gguf(GgmlType::NVFP4),
+            MvFmt::Gguf(GgmlType::Q4_1),
+            MvFmt::Gguf(GgmlType::Q5_0),
+            MvFmt::Gguf(GgmlType::Q5_1),
         ];
         for fmt in fmts {
             let (d1, s1, w1) = matrix(fmt, n_out, n_in, &mut seed);

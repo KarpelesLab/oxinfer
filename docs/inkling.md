@@ -1439,6 +1439,27 @@ characters and from the half GEMMs' after 22, the half GEMMs' from the CPU's aft
 M5's matrix-unit prefill rounds its operands the same way (half rows,
 f32 sums).
 
+**Q5_0 down projections on Metal.** AtomicChat AD-Q4_K uses
+Q5_0 for the expert down projections. The decoder unpacks four fifth
+bits into the low nibbles' bytes before converting to float. On the
+96 GB M3 Ultra this raised greedy decoding from 89.5 to 93.8 tok/s
+and aggregate throughput at 16 independent sessions from 146.2 to
+159.2 tok/s. A 16-token verification pass took 100.5 ms, down from
+108.9 ms. The greedy tokens and the digest of the logits matched
+the earlier build. Verification at widths 2, 3, 4, 7, 8, 9 and 16
+matched single-token logits bit for bit after both 64 and 200 tokens.
+
+These are medians of four processes per build in alternating order
+(old, new, new, old, then the reverse), using the same random inputs.
+To repeat with the path of the GGUF in `INK`, compare against `9d3979b3`.
+
+```sh
+cargo build --locked --profile ci --all-features --example inkling2_bench
+export INKLING2_BENCH_SUM=1
+sh tools/bench/with-lock.sh target/ci/examples/inkling2_bench "$INK" -p 24,128,512 -n 80 -r 3 -v 4,8,16 -b 2,4,8,16
+sh tools/bench/with-lock.sh target/ci/examples/inkling2_bench "$INK" -p 8,56,512 -n 36 -r 2 --exact 2,3,4,7,8,9,16
+```
+
 **transformers' quantized experts against oxinfer's.** Their kernels read the release's layout in
 place: per row, the E2M1 codes (16 bytes per 32 values, one `uint4` per lane, so a SIMD-group reads
 512 contiguous bytes) and the E4M3 scales as `ushort` pairs; oxinfer repacks the NVFP4 experts into

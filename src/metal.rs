@@ -1087,30 +1087,34 @@ inline void load(IQ1_MW w, uint row, uint b, thread float4* out) {
         grid1(iq1s_grid[idx], dl, delta, out + 2 * l);
     }
 }
-// Q4_1 / Q5_0 / Q5_1: blocks of 32 with an f16 min (`MIN`) and/or a fifth bit per element (`HB`).
-inline void load_q45(device const uchar* B, bool MIN, bool HB, thread float4* out) {
-    float d = h2f(B), m = MIN ? h2f(B + 2) : 0.f;
-    uint qh = HB ? rd32(B + (MIN ? 4 : 2)) : 0;
-    device const uchar* q = B + 2 + (MIN ? 2 : 0) + (HB ? 4 : 0);
-    float off = (HB && !MIN) ? 16.f : 0.f;
+struct Q4_1W { GgW g; };
+inline void load(Q4_1W w, uint row, uint b, thread float4* out) {
+    device const uchar* B = gblk(w.g, row, b, 20);
+    float d = h2f(B), m = h2f(B + 2);
     for (uint i = 0; i < 4; i++) {
-        uchar4 v = ld4(q + 4 * i);
-        float4 lo = f4(v & uchar(15)), hi = f4(v >> uchar(4));
-        if (HB) {
-            uint e = 4 * i;
-            lo += float4(float((qh >> e) & 1), float((qh >> (e + 1)) & 1), float((qh >> (e + 2)) & 1), float((qh >> (e + 3)) & 1)) * 16.f;
-            hi += float4(float((qh >> (e + 16)) & 1), float((qh >> (e + 17)) & 1), float((qh >> (e + 18)) & 1), float((qh >> (e + 19)) & 1)) * 16.f;
-        }
-        out[i] = (lo - off) * d + m;
-        out[i + 4] = (hi - off) * d + m;
+        uchar4 v = ld4(B + 4 + 4 * i);
+        out[i] = f4(v & uchar(15)) * d + m;
+        out[i + 4] = f4(v >> uchar(4)) * d + m;
     }
 }
-struct Q4_1W { GgW g; };
-inline void load(Q4_1W w, uint row, uint b, thread float4* out) { load_q45(gblk(w.g, row, b, 20), true, false, out); }
+// A copy of the low nibble at shifts 4, 11, 18 and 25 puts bit i in
+// bit 4 of byte i. Unpack each group of four fifth bits before conversion.
+inline uint spread4(uint x) { return ((x & 15u) * 0x02040810u) & 0x10101010u; }
+inline float4 q5_codes(uint v, uint hi) {
+    return f4(as_type<uchar4>((v & 0x0F0F0F0Fu) | spread4(hi)));
+}
 struct Q5_0W { GgW g; };
-inline void load(Q5_0W w, uint row, uint b, thread float4* out) { load_q45(gblk(w.g, row, b, 22), false, true, out); }
-// Bits 0..3 of x moved to bit 4 of bytes 0..3.
-inline uint spread4(uint x) { return ((x & 1u) | ((x & 2u) << 7) | ((x & 4u) << 14) | ((x & 8u) << 21)) << 4; }
+inline void load(Q5_0W w, uint row, uint b, thread float4* out) {
+    // A 22-byte stride alternates the alignment of the packed words.
+    device const uchar* B = gblk(w.g, row, b, 22);
+    float d = h2f(B);
+    uint qh = as_type<uint>(ld4(B + 2));
+    for (uint i = 0; i < 4; i++) {
+        uint v = as_type<uint>(ld4(B + 6 + 4 * i)), e = 4 * i;
+        out[i] = (q5_codes(v, qh >> e) - 16.f) * d;
+        out[i + 4] = (q5_codes(v >> 4, qh >> (e + 16)) - 16.f) * d;
+    }
+}
 struct Q5_1W { GgW g; };
 inline void load(Q5_1W w, uint row, uint b, thread float4* out) {
     device const uint* B = (device const uint*)(gblk(w.g, row, b, 24));
@@ -1119,10 +1123,8 @@ inline void load(Q5_1W w, uint row, uint b, thread float4* out) {
     uint qh = B[1];
     for (uint i = 0; i < 4; i++) {
         uint v = B[2 + i], e = 4 * i;
-        float4 lo = f4(as_type<uchar4>((v & 0x0F0F0F0Fu) | spread4((qh >> e) & 15u)));
-        float4 hi = f4(as_type<uchar4>(((v >> 4) & 0x0F0F0F0Fu) | spread4((qh >> (e + 16)) & 15u)));
-        out[i] = (lo - 0.f) * d + m;
-        out[i + 4] = (hi - 0.f) * d + m;
+        out[i] = q5_codes(v, qh >> e) * d + m;
+        out[i + 4] = q5_codes(v >> 4, qh >> (e + 16)) * d + m;
     }
 }
 // Ternary blocks (Q2_0: 64 values, PrismML's PQ2_0 / PTQ1_0: 128) with one f16 scale. Q2_0 /
@@ -6634,13 +6636,22 @@ mod tests {
         let w = bf16(n_out * n_in, &mut seed);
         let q8 = quantize_bf16(&w, n_out, n_in);
         let q4 = quantize_q4(&w, n_out, n_in);
-        let gg: Vec<_> = [GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::IQ4_XS, GgmlType::MXFP4, GgmlType::MLX8]
-            .into_iter()
-            .map(|k| {
-                let raw = crate::ggml::random_blocks(k, n_out * n_in / k.block_size(), &mut seed);
-                crate::ggml::GgufMatrix::from_bytes(k, &raw, n_out, n_in).unwrap()
-            })
-            .collect();
+        let gg: Vec<_> = [
+            GgmlType::Q4_K,
+            GgmlType::Q6_K,
+            GgmlType::IQ4_XS,
+            GgmlType::MXFP4,
+            GgmlType::MLX8,
+            GgmlType::Q4_1,
+            GgmlType::Q5_0,
+            GgmlType::Q5_1,
+        ]
+        .into_iter()
+        .map(|k| {
+            let raw = crate::ggml::random_blocks(k, n_out * n_in / k.block_size(), &mut seed);
+            crate::ggml::GgufMatrix::from_bytes(k, &raw, n_out, n_in).unwrap()
+        })
+        .collect();
         let f8 = fp8(n_out, n_in, &mut seed);
         // NVFP4 with its tensor-wide factor: random codes, E4M3 scales between 2^-3 and 2^3.
         let nvfp4 = |n_out: usize, n_in: usize, seed: &mut u64| {
