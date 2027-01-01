@@ -1750,13 +1750,37 @@ A mixed-format GGUF load can also compile independent formats concurrently.
 `OXINFER_CUDA_PRECOMPILE=4` starts up to four compilers when opening the file,
 before uploading weights. It allows one worker per GiB of host memory
 headroom, up to the CPU count divided by the NVRTC threads per compiler.
-On a DGX Spark (integrated SM 12.1) with at least eight available CPUs and
-8 GiB of headroom, the default prepares up to four formats at a time when
-at least two formats occur on multiple matrices each. This skips formats
-that appear only once, such as a token embedding that needs no matrix
-product. Set `OXINFER_CUDA_PRECOMPILE=0` to compile on demand, the default
-elsewhere. An explicit value of two or more includes singletons. Concurrent
-requests for the same format share one compilation.
+With at least 16 such CPU slots and 16 GiB of headroom the cap rises from
+four to eight. On a DGX Spark (integrated SM 12.1) with at least eight
+available CPUs and 8 GiB of headroom, the default uses this budget when
+at least two formats occur on multiple matrices each. It starts the longer
+IQ2 compilations first and skips formats used only once, such as a token
+embedding that needs no matrix product. Set `OXINFER_CUDA_PRECOMPILE=0`
+to compile on demand, the default elsewhere. An explicit value of two or
+more includes singletons. Concurrent requests for the same format share one
+compilation.
+
+On a GB10 with 20 CPU threads, the following elapsed times include loading
+Qwen3.8-27B, reading 128 prompt tokens and producing eight greedy tokens.
+Each build ran twice in ABBA order. Each cold run started with the model
+in the file cache, NVIDIA's cache disabled and only the per-format modules
+absent from oxinfer's kernel cache. A fresh process then repeated the run
+with those modules present.
+
+| GGUF | Previous cold (s) | New cold (s) | Previous warm (s) | New warm (s) |
+|---|---:|---:|---:|---:|
+| UD-Q3_K_XL | 45.19 / 44.23 | 22.34 / 22.86 | 3.92 / 4.08 | 3.90 / 4.02 |
+| UD-Q4_K_M | 22.43 / 22.22 | 14.79 / 14.54 | 4.31 / 4.34 | 4.29 / 4.22 |
+
+Peak RSS for UD-Q3_K_XL rose from 12.98 to 13.68 GiB. Each compiled module,
+token and top-20 log probability trace was byte-identical between builds.
+The command used the `ci` profile with the `gpu` feature and no defaults.
+
+```sh
+CUDA_CACHE_DISABLE=1 OXINFER_KERNEL_CACHE="$cache" \
+  target/ci/examples/pf_check "$model" tools/bench/corpus.txt "$trace" \
+    n=8 top=20 tokens=128 device=cuda mtp=0 draft=none lookup=0
+```
 
 On a GB10 with 20 CPU threads and Qwen4-35B-A3B UD-Q4_K_M, a fresh
 `parity_bench` process reading 64 prompt tokens and generating eight took

@@ -2184,6 +2184,10 @@ fn gg_prepare_formats(ids: &mut Vec<u32>, automatic: bool) {
             .filter(|group| group.len() > 1)
             .map(|group| group[0])
             .collect();
+        // The IQ2 modules each cost roughly twice as much to build on
+        // GB10 as a K-quant. Start them before the shorter jobs.
+        use crate::ggml::GgmlType::{IQ2_S, IQ2_XS, IQ2_XXS};
+        ids.sort_by_key(|&id| !matches!(crate::ggml::GgmlType::from_id(id), Some(IQ2_S | IQ2_XS | IQ2_XXS)));
     } else {
         ids.dedup();
     }
@@ -2193,13 +2197,14 @@ fn gg_prepare_formats(ids: &mut Vec<u32>, automatic: bool) {
 /// still acquire the modules they need individually.
 static WARMUP: Mutex<()> = Mutex::new(());
 
-/// One GiB of host memory headroom per compiler, at most four concurrent compilers.
-/// Account for any NVRTC threads requested inside each compilation as well.
+/// Keep at least one GiB of host memory headroom per compiler. Increase
+/// the cap only when eight independent jobs still leave half the CPU
+/// threads and memory headroom for the rest of the process.
 fn gg_compile_workers(requested: usize, cpus: usize, threads: usize, headroom: Option<u64>) -> usize {
-    requested
-        .min(4)
-        .min(cpus / threads.max(1))
-        .min((headroom.unwrap_or_default() >> 30) as usize)
+    let room = (headroom.unwrap_or_default() >> 30) as usize;
+    let slots = cpus / threads.max(1);
+    let cap = if slots >= 16 && room >= 16 { 8 } else { 4 };
+    requested.min(cap).min(slots).min(room)
 }
 
 /// The i-quant grids and value tables, as device arrays.
@@ -3594,7 +3599,7 @@ impl CudaBackend {
     fn compile_workers(&self) -> (usize, bool) {
         let setting = std::env::var("OXINFER_CUDA_PRECOMPILE").ok();
         let automatic = setting.is_none() && self.integrated && self.sm == (12, 1);
-        let requested = setting.and_then(|s| s.parse().ok()).unwrap_or(if automatic { 4 } else { 0 });
+        let requested = setting.and_then(|s| s.parse().ok()).unwrap_or(if automatic { 8 } else { 0 });
         if requested < 2 {
             return (0, automatic);
         }
@@ -4705,6 +4710,9 @@ mod kernel_cache_tests {
         assert_eq!(repeated, [8, 12, 30]);
         super::gg_prepare_formats(&mut repeated, true);
         assert!(repeated.is_empty());
+        let mut mixed = vec![8, 23, 22, 21, 16, 11, 8, 23, 22, 21, 16, 17];
+        super::gg_prepare_formats(&mut mixed, true);
+        assert_eq!(mixed, [16, 22, 8, 21, 23]);
     }
 
     #[test]
@@ -4712,7 +4720,11 @@ mod kernel_cache_tests {
         use super::gg_compile_workers;
         let room = Some(16 << 30);
         assert_eq!(gg_compile_workers(0, 64, 1, room), 0);
-        assert_eq!(gg_compile_workers(8, 64, 1, room), 4);
+        assert_eq!(gg_compile_workers(8, 20, 1, room), 8);
+        assert_eq!(gg_compile_workers(20, 64, 1, room), 8);
+        assert_eq!(gg_compile_workers(8, 20, 2, room), 4);
+        assert_eq!(gg_compile_workers(8, 15, 1, room), 4);
+        assert_eq!(gg_compile_workers(8, 16, 1, Some(15 << 30)), 4);
         assert_eq!(gg_compile_workers(4, 16, 8, room), 2);
         assert_eq!(gg_compile_workers(4, 8, 8, room), 1);
         assert_eq!(gg_compile_workers(4, 16, 1, Some(3 << 30)), 3);
