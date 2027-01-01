@@ -271,7 +271,7 @@ fn save_media_and_release_failed_batch() {
         call(&api, "GET", audio["download_url"].as_str().unwrap(), "", b"", 200).body,
         b"hello"
     );
-    let result = |path: &str, v: Value| Batch::new(&api, who).respond(path, Output::Full(ApiResponse::json(200, &v)));
+    let result = |path: &str, v: Value| Batch::new(&api, who).respond(path, b"{}", Output::Full(ApiResponse::json(200, &v)));
     let cases = [
         ("/v1/images/depth", json!({"png":"eA==","png16":"eA==","depth":"eA=="}), "/png16"),
         (
@@ -315,6 +315,50 @@ fn save_media_and_release_failed_batch() {
 }
 
 #[test]
+fn image_reference_mode_survives_worker_transfer_framing() {
+    let dir = TestDir::new("file-image-worker");
+    let api = server(&dir);
+    let run = |path: &str, out: Output| {
+        let req = ApiRequest::post_json(path, r#"{"model":"paint","file_mode":"reference"}"#).with_authorization("Bearer boot");
+        infer(&api, &req, path, |inference| {
+            assert!(json_body(inference.req).unwrap().get("file_mode").is_none());
+            Ok(out)
+        })
+        .map(Output::collect)
+    };
+    let chunks = |bytes: &'static [u8]| Output::Stream {
+        content_type: "application/json; charset=utf-8".into(),
+        producer: Box::new(move |sink| {
+            for chunk in bytes.chunks(3) {
+                if !sink(chunk) {
+                    break;
+                }
+            }
+        }),
+    };
+    let check = |item: &Value| {
+        assert_eq!(item["seed"], 17);
+        assert_eq!(item["node"], "worker");
+        assert!(item.get("url").is_none() && item.get("b64_json").is_none());
+        assert_eq!(call(&api, "GET", item["download_url"].as_str().unwrap(), "", b"", 200).body, b"xyz");
+    };
+    let path = "/v1/images/generations";
+    let body = br#"{"data":[{"node":"worker","seed":17,"url":"data:image/png;base64,eHl6"}]}"#;
+    check(&json(run(path, chunks(body)).unwrap())["data"][0]);
+    assert_eq!(run(path, chunks(&body[..24])).unwrap_err().status, 502);
+
+    let event = concat!(
+        "event: image_edit.completed\r\n",
+        "data: {\"type\":\"image_edit.completed\",\"node\":\"worker\",\"seed\":17,\"b64_json\":\"eHl6\"}\r\n\r\n"
+    );
+    let buffered = Output::Full(ApiResponse::new(200, "text/event-stream", event.as_bytes().to_vec()));
+    let res = run("/v1/images/edits", buffered).unwrap();
+    let text = std::str::from_utf8(&res.body).unwrap();
+    let data = text.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+    check(&serde_json::from_str(data).unwrap());
+}
+
+#[test]
 fn fragmented_events_publish_complete_results() {
     let dir = TestDir::new("file-stream");
     let api = server(&dir);
@@ -331,7 +375,7 @@ fn fragmented_events_publish_complete_results() {
                 }
             }),
         };
-        let res = Batch::new(&api, who).respond(path, out).unwrap().collect();
+        let res = Batch::new(&api, who).respond(path, b"{}", out).unwrap().collect();
         String::from_utf8(res.body).unwrap()
     };
     let images = stream(

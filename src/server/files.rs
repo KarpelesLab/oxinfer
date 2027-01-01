@@ -429,7 +429,7 @@ pub(super) fn infer(
     };
     let out = run(&mut inference)?;
     match inference.files {
-        Some(batch) => batch.respond(path, out),
+        Some(batch) => batch.respond(path, &inference.req.body, out),
         None => Ok(out),
     }
 }

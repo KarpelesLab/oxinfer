@@ -253,7 +253,7 @@ fn binary(ct: &str) -> bool {
 }
 
 impl Batch {
-    pub(super) fn respond(mut self, path: &str, out: Output) -> ApiResult<Output> {
+    pub(super) fn respond(mut self, path: &str, request: &[u8], out: Output) -> ApiResult<Output> {
         // A local image request already moved its PNGs into the store. Keep
         // them only once the router has accepted the response (no late cancel).
         if !self.unpublished.is_empty() {
@@ -262,6 +262,19 @@ impl Batch {
             }
             return Ok(out);
         }
+        // A worker or HTTP proxy can buffer events (Content-Length) or
+        // return one JSON image batch using chunked transfer. HTTP framing
+        // must not change the file_mode the gateway promised the caller.
+        let images = matches!(path, "/v1/images/generations" | "/v1/images/edits");
+        let out = match out {
+            Output::Full(r) if images && r.status == 200 && r.content_type.starts_with("text/event-stream") => Output::Stream {
+                content_type: r.content_type,
+                producer: Box::new(move |sink| {
+                    sink(&r.body);
+                }),
+            },
+            out => out,
+        };
         // Forwarded responses and other media still arrive in the wire format.
         let r = match out {
             Output::Full(r) if (200..300).contains(&r.status) => r,
@@ -278,12 +291,19 @@ impl Batch {
                     producer: Box::new(move |sink| stream(self, &path, producer, sink)),
                 });
             }
-            Output::Stream { content_type, producer } if binary(&content_type) => {
+            Output::Stream { content_type, producer }
+                if binary(&content_type) || (images && content_type.starts_with("application/json")) =>
+            {
+                let limit = if content_type.starts_with("application/json") {
+                    super::super::peer::answer_cap(path, request).min(MAX_BYTES * 2)
+                } else {
+                    MAX_BYTES
+                };
                 let mut bytes = Vec::new();
                 let mut result = Ok(());
                 producer(&mut |b| {
                     if result.is_ok() {
-                        result = append(&mut bytes, b, MAX_BYTES);
+                        result = append(&mut bytes, b, limit);
                     }
                     result.is_ok()
                 });
