@@ -3067,9 +3067,23 @@ __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u3
     // (Q6_K with two threads a row measured no faster: 4096 x 12288 at 512 rows 199 -> 196 us in
     // the 256-row tile, 305 -> 328 in the 128-row one; Q4_K 194 -> 170 and 222 -> 203.)
     constexpr bool SPLIT = dq8_split<K>() && !BLOCK_SCALED(K) && (K == K_Q4_K || TPR == 4);
+#if __CUDA_ARCH__ == 1210 && defined(SCALES_F16) && !PACKED_MXFP4
+    // Native Q4 keeps one half scale for each 32 adjacent weights
+    // (CudaBackend::quant_layout). Fetch codes and scales together.
+    constexpr bool OQ4 = K == K_OQ4;
+#else
+    constexpr bool OQ4 = false;
+#endif
     Dq8Raw raw;
     auto raw_b = [&](u32 b) {
-        if constexpr (SPLIT && TPR == 4) {
+        if constexpr (OQ4) {
+            if (bok) {
+                raw.h.x = ((const u16*)w.s)[(u64)wr * w.ncb + b];
+                const u8* codes = wrow + 16 * b + ((bh * (VPT / 4)) & 3) * 4;
+#pragma unroll
+                for (int i = 0; i < VPT / 4; i++) raw.lw[i] = rd32(codes + 4 * i);
+            }
+        } else if constexpr (SPLIT && TPR == 4) {
             if (bok) dq8h_load<K>(wrow, b, bh, raw);
         } else if constexpr (SPLIT) {
             if (bok) dq16h_load<K>(wrow, b, bh, raw);
@@ -3082,7 +3096,18 @@ __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u3
             for (int i = 0; i < VPT / 2; i++) bq[i] = 0u;
             return;
         }
-        if constexpr (BLOCK_SCALED(K)) {
+        if constexpr (OQ4) {
+            // Each signed nibble is exact in f16. The product rounds
+            // once, just like the float product followed by pack_h2.
+            u32 d = raw.h.x * 0x00010001u, shift = VPT * bh >= 16 ? 4 : 0;
+#pragma unroll
+            for (int i = 0; i < VPT / 4; i++) {
+                u32 lo, hi;
+                bytes_h2((raw.lw[i] >> shift) & 0x0f0f0f0fu, 0x64086408u, lo, hi);
+                bq[2 * i] = h2mul(lo, d);
+                bq[2 * i + 1] = h2mul(hi, d);
+            }
+        } else if constexpr (BLOCK_SCALED(K)) {
             float sc = BSC(w.s, (wr / w.sr) * w.ncb + (32 * b) / w.sc);
 #pragma unroll
             for (int i = 0; i < VPT / 4; i++) {
@@ -3103,7 +3128,7 @@ __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u3
     // Otherwise the next step's weight bytes into L1 before the current step's MMAs, so that
     // its dequantization (after them) does not wait for memory.
     auto prefetch_b = [&](u32 b) {
-        if constexpr (SPLIT) {
+        if constexpr (SPLIT || OQ4) {
             raw_b(b);
             return;
         }

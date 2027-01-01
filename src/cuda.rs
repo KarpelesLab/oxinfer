@@ -7718,6 +7718,65 @@ mod tests {
         }
     }
 
+    /// An identity prompt exposes every unpacked code in both the two-
+    /// and four-thread layouts. Include signed subnormal scales, products
+    /// that need rounding, and a partial output tile.
+    #[test]
+    fn gb10_native_q4_half_gemm_matches_rounding() {
+        let Some(be) = backend() else { return };
+        if be.sm != (12, 1) {
+            return;
+        }
+        let (n_in, n_out) = (96, 144);
+        let codes: Vec<_> = (0..n_in * n_out / 2)
+            .map(|i| ((i & 15) | (((7 * i + 3) & 15) << 4)) as u8)
+            .collect();
+        let scales = [0, 1, 0x8002, 0x03ff, 0x8357, 0x0401, 0x3555, 0xb557, 0x3c01, 0x4501, 0xebff];
+        let scales: Vec<_> = scales.into_iter().cycle().take(n_in * n_out / 32).collect();
+        let m = Q4Matrix {
+            q: qbuf(&codes),
+            scales: qbuf(&scales),
+            n_out,
+            n_in,
+            offsets: None,
+        };
+        let dense = dense_q4(&m);
+        let cw = be.upload_weight(&WeightRef::Q4(&m)).unwrap();
+        let (k, w) = be.quant_wg(&WeightRef::Q4(&m), &cw, n_in).unwrap();
+        let mut identity = vec![0u16; n_in * n_in];
+        identity.iter_mut().step_by(n_in + 1).for_each(|v| *v = half::f16::ONE.to_bits());
+        let xh = be.upload_bytes(identity.as_ptr().cast(), 2 * identity.len()).unwrap();
+        let init = vec![f32::NAN; dense.len()];
+        let y = be.upload_bytes(init.as_ptr().cast(), 4 * init.len()).unwrap();
+        let (ni, no) = (n_in as u32, n_out as u32);
+        let p = GemmH {
+            xh,
+            y,
+            n_in: ni,
+            n_out: no,
+            rows: ni,
+            xs: ni,
+            ys: no,
+            mode: 0,
+        };
+        let mut args = [&w as *const _ as *mut c_void, &p as *const _ as *mut c_void];
+        for (f, bm, bn) in [(k.gemmh, 128, 128), (k.gemmhm, 64, 128), (k.gemmhs, 64, 64)] {
+            let mut result = init.clone();
+            assert!(be.htod(y, &init));
+            assert!(be.launch(f, (no.div_ceil(bn), ni.div_ceil(bm)), 256, &mut args));
+            assert!(be.dtoh(&mut result, y));
+            for (r, row) in dense.chunks_exact(n_in).enumerate() {
+                for (i, &v) in row.iter().enumerate() {
+                    let want = half::f16::from_f32(v).to_f32();
+                    assert_eq!(result[i * n_out + r], want, "{bm} x {bn}, row {r}, column {i}");
+                }
+            }
+        }
+        be.free_weight(&cw);
+        mem_free(&be.cu, xh);
+        mem_free(&be.cu, y);
+    }
+
     /// The input after an optional normalization, from its definition.
     fn normalized(x: &[f32], npx: usize, c: usize, n: Option<&NormSpec>) -> Vec<f32> {
         let Some(n) = n else { return x[..npx * c].to_vec() };
