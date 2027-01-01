@@ -1,9 +1,9 @@
-//! Direct channels-last convolution for the large 3x3 layers of an image VAE.
+//! Direct channels-last convolution for large 3x3 and 1x1 layers of an image VAE.
 //! A worker keeps three neighboring input rows and produces a row of output.
 //! Wide tiles read these rows directly. Projections with few outputs use
 //! local scratch for four windows, avoiding a full im2col matrix and repack.
 
-use super::{Conv, timing};
+use super::{Conv, Linear, timing};
 use crate::gpu::ConvGeom;
 use crate::kernels::{bf16_to_f32, for_chunks, simd, wide_fn};
 use crate::model::Weight;
@@ -19,28 +19,114 @@ enum Kernel<'a> {
     // Fewer than eight outputs: the shared matmul uses SIMD dots here too.
     Dots(&'a [u16]),
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    Packed {
-        weights: Vec<f32>,
-        block: usize,
-    },
+    Packed(Packed),
+}
+
+/// A plain CPU bf16 layer whose shared matmul uses the expected accumulation order.
+fn cpu_weights(l: &Linear) -> Option<&[u16]> {
+    #[cfg(target_arch = "x86_64")]
+    if !simd::avx2() {
+        return None;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::kernels::prefill_kernel() == crate::kernels::PrefillGemm::Sme {
+        return None;
+    }
+    let Weight::Bf16(weights, _) = &l.w.w else { return None };
+    if l.lo.is_some()
+        || l.w.fold.is_some()
+        || l.w.active_lora().is_some()
+        || l.n_in.checked_mul(l.n_out) != Some(weights.len())
+        || l.b.as_ref().is_some_and(|b| b.len() != l.n_out)
+        || crate::gpu::active().is_some()
+    {
+        return None;
+    }
+    Some(weights)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+struct Packed {
+    weights: Vec<f32>,
+    block: usize,
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl Packed {
+    fn new(l: &Linear, w: &[u16]) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        let block = 16;
+        #[cfg(target_arch = "x86_64")]
+        let block = if simd::avx512() && l.n_out.is_multiple_of(32) { 32 } else { 16 };
+        Self {
+            weights: pack(w, l.n_in, block),
+            block,
+        }
+    }
+
+    /// A row of complete 1x1 or 3x3 windows and a disjoint output row.
+    /// Input and output sizes, bias and CPU features checked by the caller.
+    unsafe fn stripe(&self, x: &[f32], b: Option<&[f32]>, g: ConvGeom, cout: usize, out: &mut [f32]) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            neon::stripe(x, &self.weights, b, g, cout, self.block, out)
+        };
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::stripe(x, &self.weights, b, g, cout, self.block, out)
+        };
+    }
+}
+
+/// Large 1x1 projections can use the same register tiles, reading the pixels
+/// directly. A 512² shortcut with 256 input channels saves a 256 MiB pack.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(super) fn pointwise(l: &Linear, x: &[f32], rows: usize, out: &mut [f32]) -> bool {
+    let (cin, cout) = (l.n_in, l.n_out);
+    if rows < 4096
+        || x.len() < 1 << 20
+        || cin < 32
+        || cout < 64
+        || !cin.is_multiple_of(32)
+        || !cout.is_multiple_of(16)
+        || rows.checked_mul(cin) != Some(x.len())
+        || rows.checked_mul(cout) != Some(out.len())
+    {
+        return false;
+    }
+    let Some(w) = cpu_weights(l) else { return false };
+    // A small packed matrix reused across all rows fits within 1 MiB.
+    if w.len() > 1 << 18 {
+        return false;
+    }
+    let packed = Packed::new(l, w);
+    const PIXELS: usize = 64;
+    for_chunks(out, PIXELS * cout, true, |i, row| {
+        let width = row.len() / cout;
+        let input = &x[i * PIXELS * cin..][..width * cin];
+        let g = ConvGeom {
+            h: 1,
+            w: width,
+            cin,
+            k: 1,
+            stride: 1,
+            pad: 0,
+            oh: 1,
+            ow: width,
+        };
+        // SAFETY: complete input and output pixels, full channel blocks
+        // and the matching SIMD features were checked above.
+        unsafe { packed.stripe(input, l.b.as_deref(), g, cout, row) };
+    });
+    true
 }
 
 pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut [f32]) -> bool {
     let (h, w, cin, cout) = (g.h, g.w, g.cin, c.cout);
-    let Weight::Bf16(weights, _) = &c.lin.w.w else { return false };
     let bias = c.lin.b.as_deref();
     let small_input = matches!(cin, 3 | 4) && cout.is_multiple_of(16);
-    // Keep unsupported output widths and alternate reduction orders on the shared path.
-    #[cfg(target_arch = "x86_64")]
-    if !simd::avx2() {
-        return false;
-    }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     if !small_input && cout >= 8 {
-        return false;
-    }
-    #[cfg(target_arch = "aarch64")]
-    if crate::kernels::prefill_kernel() == crate::kernels::PrefillGemm::Sme {
         return false;
     }
     // Same padding, or the asymmetric trailing pad of a VAE downsampler.
@@ -58,13 +144,12 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
         || cout == 0
         || (cout >= 8 && !cout.is_multiple_of(16))
         || (!small_input && !cin.is_multiple_of(32))
-        || c.lin.lo.is_some()
-        || c.lin.w.fold.is_some()
-        || c.lin.w.active_lora().is_some()
-        || crate::gpu::active().is_some()
+        || cin.checked_mul(9) != Some(c.lin.n_in)
+        || c.lin.n_out != cout
     {
         return false;
     }
+    let Some(weights) = cpu_weights(&c.lin) else { return false };
     let Some(pixels) = g.oh.checked_mul(g.ow) else { return false };
     // Cap packed weights at 16 MiB per call and the three padded rows at
     // 2 MiB per worker. Validate the slices before passing them to a tile.
@@ -74,8 +159,6 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
         || weights.len() > (16 << 20) / 4
         || h.checked_mul(w).and_then(|n| n.checked_mul(cin)) != Some(x.len())
         || pixels.checked_mul(cout) != Some(out.len())
-        || cin.checked_mul(cout).and_then(|n| n.checked_mul(9)) != Some(weights.len())
-        || bias.is_some_and(|b| b.len() != cout)
         || 3 * (w + 2) * cin > (2 << 20) / 4
     {
         return false;
@@ -85,16 +168,7 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
         _ if small_input => Kernel::Input(pack(weights, 9 * cin, 16)),
         1..=7 => Kernel::Dots(weights),
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        _ => {
-            #[cfg(target_arch = "aarch64")]
-            let block = 16;
-            #[cfg(target_arch = "x86_64")]
-            let block = if simd::avx512() && cout.is_multiple_of(32) { 32 } else { 16 };
-            Kernel::Packed {
-                weights: pack(weights, 9 * cin, block),
-                block,
-            }
-        }
+        _ => Kernel::Packed(Packed::new(&c.lin, weights)),
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         _ => unreachable!(),
     };
@@ -117,10 +191,8 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
             match &kernel {
                 Kernel::Input(w) => small(&input, w, bias, g, cout, row),
                 Kernel::Dots(w) => dots(&input, w, bias, g, cout, row),
-                #[cfg(target_arch = "aarch64")]
-                Kernel::Packed { weights, block } => neon::stripe(&input, weights, bias, g, cout, *block, row),
-                #[cfg(target_arch = "x86_64")]
-                Kernel::Packed { weights, block } => x86::stripe(&input, weights, bias, g, cout, *block, row),
+                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                Kernel::Packed(p) => p.stripe(&input, bias, g, cout, row),
             }
         }
     });
@@ -134,7 +206,7 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
     true
 }
 
-/// [out, 9*cin] bf16 to [out/OC, 9*cin, OC] f32. Transpose in small
+/// [out, k] bf16 to [out/OC, k, OC] f32. Transpose in small
 /// blocks so the writes stay hot while reading each weight row in order.
 fn pack(w: &[u16], k: usize, oc: usize) -> Vec<f32> {
     let mut packed = vec![0f32; w.len()];
@@ -301,6 +373,30 @@ mod tests {
         for (h, w, cout, pad) in [(64, 64, 3, 0), (65, 67, 3, 1), (64, 66, 32, 0), (65, 69, 16, 1), (65, 69, 32, 0)] {
             compare(h, w, 32, cout, true, 5, (2, pad));
         }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn pointwise_matches_linear_including_the_last_partial_block() {
+        crate::gpu::on_cpu(|| {
+            let (rows, cin, cout) = (4099, 256, 64);
+            let mut rng = Rng::new(329);
+            let bias = rng.normals(cout);
+            let l = Linear::from_parts(&rng.normals(cin * cout), cout, cin, Some(bias.clone())).unwrap();
+            if cpu_weights(&l).is_none() {
+                return;
+            }
+            let x = rng.normals(rows * cin);
+            let mut actual = vec![f32::NAN; rows * cout];
+            assert!(!pointwise(&l, &x[1..], rows, &mut actual));
+            assert!(!pointwise(&l, &x, rows, &mut actual[1..]));
+            assert!(pointwise(&l, &x, rows, &mut actual));
+            let mut expected = vec![0.; actual.len()];
+            crate::model::linear(&l.w, cout, cin, &x, rows, &mut expected);
+            for (i, (&a, b)) in actual.iter().zip(expected).enumerate() {
+                assert_eq!(a.to_bits(), (b + bias[i % cout]).to_bits(), "element {i}");
+            }
+        });
     }
 
     #[test]

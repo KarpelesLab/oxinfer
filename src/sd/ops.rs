@@ -535,6 +535,10 @@ impl Linear {
 
     fn forward_untimed(&self, x: &[f32], rows: usize) -> Vec<f32> {
         let mut y = vec![0f32; rows * self.n_out];
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if conv::pointwise(self, x, rows, &mut y) {
+            return y;
+        }
         linear(&self.w, self.n_out, self.n_in, x, rows, &mut y);
         if let Some(lo) = &self.lo {
             add_into(&mut y, &lo.forward_untimed(x, rows));

@@ -3,21 +3,21 @@
 use crate::gpu::ConvGeom;
 use std::arch::aarch64::*;
 
-/// x covers three padded (g.w + 2) x cin rows. The weights are packed
+/// x covers g.k padded (g.w + g.k - 1) x cin rows. The weights are packed
 /// into groups of 16 output channels. Bias is absent or has cout entries
 /// and out is one complete g.ow x cout row.
 pub(super) unsafe fn stripe(x: &[f32], packed: &[f32], bias: Option<&[f32]>, g: ConvGeom, cout: usize, block: usize, out: &mut [f32]) {
     debug_assert_eq!(block, 16);
     let step = g.stride * g.cin;
     for oc in (0..cout).step_by(16) {
-        let w = &packed[oc * 9 * g.cin..];
+        let w = &packed[oc * g.k * g.k * g.cin..];
         let b = bias.map(|b| &b[oc..]);
         let mut i = 0;
         macro_rules! run {
             ($n:expr) => {
                 while g.ow - i >= $n {
                     // SAFETY: the entire output tile fits and all its
-                    // 3x3 windows are covered by the padded input rows.
+                    // input windows are covered by the padded input rows.
                     unsafe { tile::<$n>(&x[i * step..], w, b, g, cout, &mut out[i * cout + oc..]) };
                     i += $n;
                 }
@@ -34,15 +34,15 @@ pub(super) unsafe fn stripe(x: &[f32], packed: &[f32], bias: Option<&[f32]>, g: 
 #[inline(always)]
 unsafe fn tile<const N: usize>(x: &[f32], w: &[f32], bias: Option<&[f32]>, g: ConvGeom, cout: usize, out: &mut [f32]) {
     let step = g.stride * g.cin;
-    let stride = (g.w + 2) * g.cin;
-    // SAFETY: each input row holds (N-1)*step+3*cin elements and cin is
+    let stride = (g.w + g.k - 1) * g.cin;
+    // SAFETY: each input row holds (N-1)*step+k*cin elements and cin is
     // a multiple of 32. Each weight, bias and output block covers 16 lanes.
     unsafe {
         let mut sums = [[vdupq_n_f32(0.); 4]; N];
-        for ky in 0..3 {
+        for ky in 0..g.k {
             let xp = x.as_ptr().add(ky * stride);
-            let wp = w.as_ptr().add(ky * 3 * g.cin * 16);
-            for k in (0..3 * g.cin).step_by(4) {
+            let wp = w.as_ptr().add(ky * g.k * g.cin * 16);
+            for k in (0..g.k * g.cin).step_by(4) {
                 let input: [float32x4_t; N] = std::array::from_fn(|i| vld1q_f32(xp.add(i * step + k)));
                 macro_rules! lane {
                     ($lane:literal) => {{

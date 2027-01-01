@@ -3,23 +3,23 @@
 use crate::gpu::ConvGeom;
 use std::arch::x86_64::*;
 
-/// Requires AVX2 + FMA, and AVX-512F for block=32. Input covers three
-/// (g.w + 2) x cin rows, weights are packed into 16 or 32 output channels,
+/// Requires AVX2 + FMA, and AVX-512F for block=32. Input covers g.k
+/// (g.w + g.k - 1) x cin rows, weights are packed into 16 or 32 output channels,
 /// bias is absent or has cout entries and out is a g.ow x cout row.
 #[target_feature(enable = "avx2,fma")]
 pub(super) unsafe fn stripe(x: &[f32], packed: &[f32], bias: Option<&[f32]>, g: ConvGeom, cout: usize, block: usize, out: &mut [f32]) {
     let (cin, width) = (g.cin, g.ow);
-    let stride = (g.w + 2) * cin;
+    let stride = (g.w + g.k - 1) * cin;
     let step = g.stride * cin;
     for oc in (0..cout).step_by(block) {
-        let w = &packed[oc * 9 * cin..];
+        let w = &packed[oc * g.k * g.k * cin..];
         let b = bias.map(|b| &b[oc..]);
         let mut i = 0;
         macro_rules! run {
             ($kernel:ident, $n:expr) => {
                 while width - i >= $n {
                     // SAFETY: the entire output tile fits and all its
-                    // 3x3 windows are covered by the padded input rows.
+                    // input windows are covered by the padded input rows.
                     unsafe { $kernel::<$n>(&x[i * step..], w, b, g, cout, stride, &mut out[i * cout + oc..]) };
                     i += $n;
                 }
@@ -57,14 +57,14 @@ macro_rules! tile {
             let cin = g.cin;
             let step = g.stride * cin;
             let mut sums = [[$zero(); 2]; N];
-            // SAFETY: rows cover (N-1)*step+3*cin, each packed weight row
+            // SAFETY: rows cover (N-1)*step+k*cin, each packed weight row
             // and bias block contains OC lanes, and each output pixel has OC
             // writable lanes starting at its current offset.
             unsafe {
-                for ky in 0..3 {
+                for ky in 0..g.k {
                     let xp = x.as_ptr().add(ky * stride);
-                    let wp = w.as_ptr().add(ky * 3 * cin * OC);
-                    for k in 0..3 * cin {
+                    let wp = w.as_ptr().add(ky * g.k * cin * OC);
+                    for k in 0..g.k * cin {
                         let lo = $load(wp.add(k * OC));
                         let hi = $load(wp.add(k * OC + LANES));
                         for i in 0..N {
