@@ -222,7 +222,7 @@ fn save_media_and_release_failed_batch() {
     let who = owner(&api, &req).unwrap();
     let audio = json(
         infer(&api, &req, &req.path, |sub| {
-            assert_eq!(sub.query, "variant=audio");
+            assert_eq!(sub.req.query, "variant=audio");
             Ok(Output::Full(ApiResponse::new(200, "audio/wav", b"hello".to_vec())))
         })
         .unwrap()
@@ -232,7 +232,7 @@ fn save_media_and_release_failed_batch() {
         call(&api, "GET", audio["download_url"].as_str().unwrap(), "", b"", 200).body,
         b"hello"
     );
-    let result = |path: &str, v: Value| output::respond(&api, path, who, Output::Full(ApiResponse::json(200, &v)));
+    let result = |path: &str, v: Value| Batch::new(&api, who).respond(path, Output::Full(ApiResponse::json(200, &v)));
     let cases = [
         ("/v1/images/depth", json!({"png":"eA==","png16":"eA==","depth":"eA=="}), "/png16"),
         (
@@ -292,7 +292,7 @@ fn fragmented_events_publish_complete_results() {
                 }
             }),
         };
-        let res = output::respond(&api, path, who, out).unwrap().collect();
+        let res = Batch::new(&api, who).respond(path, out).unwrap().collect();
         String::from_utf8(res.body).unwrap()
     };
     let images = stream(
@@ -324,6 +324,97 @@ fn fragmented_events_publish_complete_results() {
         let item = v.pointer(pointer).unwrap();
         assert_eq!(call(&api, "GET", item["download_url"].as_str().unwrap(), "", b"", 200).body, b"xyz");
     }
+}
+
+#[cfg(feature = "media")]
+#[test]
+fn image_files_commit_one_stream_event_or_a_whole_json_batch() {
+    let dir = TestDir::new("file-images");
+    let model = dir.join("tiny");
+    crate::sd::tiny::write_pipeline(&model).unwrap();
+    let opts = ServerOptions::from_pairs(&format!(
+        "keys_dir={}/keys;api_key=boot;threads=2;update_check=0;log=0;model=paint={},device=cpu",
+        dir.path().display(),
+        model.display()
+    ))
+    .unwrap();
+    let api = Api::new(opts).unwrap();
+    let user = api.add_key(None, KeyRole::User).unwrap();
+    let path = "/v1/images/generations";
+    let request = |mode: &str, stream: bool| {
+        let body = json!({"model":"paint","prompt":"lake","seed":37,"size":"64x64","steps":2,"n":2,
+            "file_mode":mode,"stream":stream,"response_format":"url"});
+        ApiRequest::post_json(path, &body.to_string()).with_authorization(&format!("Bearer {user}"))
+    };
+    let inline = json(api.handle(&request("inline", false)).collect());
+    let check = |item: &Value, i: usize| {
+        assert!(item.get("url").is_none() && item.get("b64_json").is_none());
+        for key in [
+            "seed",
+            "seed_str",
+            "model",
+            "n",
+            "image_index",
+            "steps",
+            "sampler",
+            "size",
+            "node_id",
+        ] {
+            assert_eq!(item[key], inline["data"][i][key], "{key}");
+        }
+        let png = call(&api, "GET", item["download_url"].as_str().unwrap(), "", b"", 200);
+        assert_eq!(png.content_type, "image/png");
+        assert_eq!(item["bytes"], png.body.len());
+        assert_eq!(
+            format!("data:image/png;base64,{}", crate::b64::encode(&png.body)),
+            inline["data"][i]["url"]
+        );
+        let content = format!("/v1/files/{}/content", item["file_id"].as_str().unwrap());
+        call(&api, "GET", &content, "boot", b"", 404);
+        assert_eq!(call(&api, "GET", &content, &user, b"", 200).body, png.body);
+    };
+    let saved = json(api.handle(&request("reference", false)).collect());
+    for i in 0..2 {
+        check(&saved["data"][i], i);
+    }
+    // A disconnected client never receives the second file. The first
+    // remains usable, and the rejected event gives its slot back.
+    let Output::Stream { producer, .. } = api.handle(&request("reference", true)) else {
+        panic!("expected SSE")
+    };
+    let mut events = Vec::new();
+    producer(&mut |frame| {
+        let frame = std::str::from_utf8(frame).unwrap();
+        if frame.starts_with("event: image_generation.completed") {
+            let data = frame.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+            events.push(serde_json::from_str::<Value>(data).unwrap());
+        }
+        events.len() < 2
+    });
+    assert_eq!(events.len(), 2);
+    assert_eq!(api.files.entries().items.len(), 3);
+    assert_eq!(events[0]["background"], "opaque");
+    check(&events[0], 0);
+    call(&api, "GET", events[1]["download_url"].as_str().unwrap(), "", b"", 404);
+
+    // Even a cancellation between encoding and completion must roll back.
+    let req = request("reference", false);
+    let cancelled = infer(&api, &req, path, |inference| {
+        inference.files.as_mut().unwrap().png(vec![1])?;
+        Err(crate::server::activity::cancelled_error())
+    });
+    assert!(cancelled.is_err());
+    assert_eq!(api.files.entries().items.len(), 3);
+    let who = owner(&api, &req).unwrap();
+    for _ in 3..MAX_FILES - 1 {
+        let mut e = Entry::new(who, "x", "image/png", None).unwrap();
+        e.data = Some(Arc::new(vec![1]));
+        create(&api, e).unwrap();
+    }
+    let out = api.handle(&req).collect();
+    assert_eq!(out.status, 507);
+    assert_eq!(json(out)["error"]["code"], "file_store_full");
+    assert_eq!(api.files.entries().items.len(), MAX_FILES - 1);
 }
 
 #[cfg(feature = "media")]

@@ -1930,7 +1930,8 @@ impl Api {
         files::infer(self, req, path, |r| self.plan_and_run(r, path, user))
     }
 
-    fn plan_and_run(self: &Arc<Self>, req: &ApiRequest, path: &str, user: bool) -> ApiResult<Output> {
+    fn plan_and_run(self: &Arc<Self>, inference: &mut files::Inference<'_>, path: &str, user: bool) -> ApiResult<Output> {
+        let req = inference.req;
         let path = path.to_string();
         // Explicitly bound local runtimes own their placement and caches.
         let local = if self.opts.fermion_port.is_some() || self.opts.joi_port.is_some() || self.opts.skycua_port.is_some() {
@@ -1966,7 +1967,7 @@ impl Api {
         let post = req.method.eq_ignore_ascii_case("POST");
         let kind = activity::kind_of(&path).filter(|_| post);
         let Some(kind) = kind else {
-            return self.run(plan.as_ref(), req, &path).map(|(out, _)| out);
+            return self.run(plan.as_ref(), inference, &path).map(|(out, _)| out);
         };
         // A model request: listed (and cancellable) until its response is written.
         let mut reg = self.activity.start(
@@ -1988,7 +1989,7 @@ impl Api {
         let _at = watch::at(format!("running {}", reg.task.id));
         // A panic of the model's code (the other half of a split model gone, say) is the
         // request's error, not a connection that closes without a word.
-        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(plan.as_ref(), req, &path)))
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(plan.as_ref(), inference, &path)))
             .unwrap_or_else(|p| Err(panic_error(p)));
         drop((client, scope));
         let (out, guard) = match out {
@@ -2066,9 +2067,14 @@ impl Api {
     /// A machine that takes the request and makes no progress with it ([`watch`]) is given
     /// up while nothing of the answer went out: the request is cancelled there and runs on the
     /// next machine of the plan, on at most [`watch::WatchOptions::failover`] more machines.
-    fn run(self: &Arc<Self>, plan: Option<&Arc<peer::Plan>>, req: &ApiRequest, path: &str) -> ApiResult<(Output, Option<peer::KeyGuard>)> {
+    fn run(
+        self: &Arc<Self>,
+        plan: Option<&Arc<peer::Plan>>,
+        inference: &mut files::Inference<'_>,
+        path: &str,
+    ) -> ApiResult<(Output, Option<peer::KeyGuard>)> {
         let Some(plan) = plan else {
-            return self.dispatch(req, path).map(|o| (o, None));
+            return self.dispatch(inference, path).map(|o| (o, None));
         };
         // A user key's request with nowhere to go: the machines that have the model downloaded
         // do not answer (or stopped saying they have it since the request was let in).
@@ -2083,8 +2089,8 @@ impl Api {
         let streams = activity::kind_of(path).is_some_and(watch::reports);
         // (And where another member may take it from this machine's queue: [`Api::run_here`].)
         let owned = (streams && ((plan.order.len() > 1 && self.opts.watch.failover > 0) || self.cluster.others() > 0))
-            .then(|| Arc::new(req.clone()));
-        self.run_from(plan, 0, 0, req, owned.as_ref(), path)
+            .then(|| Arc::new(inference.req.clone()));
+        self.run_from(plan, 0, 0, inference, owned.as_ref(), path)
     }
 
     /// [`Api::run`] from machine `from` of the plan's order, `gave_up` machines having made no
@@ -2094,10 +2100,11 @@ impl Api {
         plan: &Arc<peer::Plan>,
         from: usize,
         gave_up: usize,
-        req: &ApiRequest,
+        inference: &mut files::Inference<'_>,
         owned: Option<&Arc<ApiRequest>>,
         path: &str,
     ) -> ApiResult<(Output, Option<peer::KeyGuard>)> {
+        let req = inference.req;
         // A machine without the memory or the disk for a model listed on request, or that
         // cannot fetch it, passes the request on; so does any machine whose memory is held by
         // what it cannot unload now.
@@ -2134,7 +2141,7 @@ impl Api {
                     }
                 }
                 let guard = self.peers.begin(plan, 0);
-                match self.run_here(plan, req, owned, onward, path, rest(self)) {
+                match self.run_here(plan, inference, owned, onward, path, rest(self)) {
                     Ok(o) => return Ok((o, Some(guard))),
                     Err((true, e)) => {
                         gave_up += 1;
@@ -2144,7 +2151,8 @@ impl Api {
                         }
                     }
                     // (Refused for want of memory before anything was sent.)
-                    Err((false, e)) if more && pass(e.status) => last = Some(e),
+                    // The gateway's file store would still be full on a retry elsewhere.
+                    Err((false, e)) if more && pass(e.status) && e.code != Some("file_store_full") => last = Some(e),
                     Err((false, e)) => return Err(e),
                 }
                 continue;
@@ -2194,7 +2202,7 @@ impl Api {
         let fail = |sink: Sink, e: &ApiError| {
             sink(error_event(e, kind, anthropic).as_bytes());
         };
-        match self.run_from(plan, from, gave_up, req, Some(req), path) {
+        match self.run_from(plan, from, gave_up, &mut files::Inference::plain(req), Some(req), path) {
             Ok((Output::Stream { producer, .. }, _guard)) => producer(sink),
             // (An answer that is not a stream, to a request that asked for one: an error.)
             Ok((Output::Full(r), _)) => {
@@ -2223,14 +2231,14 @@ impl Api {
     fn run_here(
         self: &Arc<Self>,
         plan: &peer::Plan,
-        req: &ApiRequest,
+        inference: &mut files::Inference<'_>,
         owned: Option<&Arc<ApiRequest>>,
         onward: bool,
         path: &str,
         rest: Option<peer::Rest>,
     ) -> Result<Output, (bool, ApiError)> {
         let (Some(owned), Some(task)) = (owned, activity::current()) else {
-            return self.dispatch(req, path).map_err(|e| (false, e));
+            return self.dispatch(inference, path).map_err(|e| (false, e));
         };
         let every = std::time::Duration::from_millis(50);
         let model = plan.model.clone();
@@ -2284,7 +2292,9 @@ impl Api {
                 let _scope = activity::enter(&task);
                 let _at = watch::at(format!("running {} here", task.id));
                 let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    keys::no_fetch_if(fetch, || api.dispatch(&req, &path))
+                    // A watched attempt can be abandoned. Only the gateway
+                    // converts its final, accepted output to files.
+                    keys::no_fetch_if(fetch, || api.dispatch(&mut files::Inference::plain(&req), &path))
                 }));
                 let _ = tx.send(out);
             });
@@ -2306,7 +2316,7 @@ impl Api {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if let Some(p) = offload(plan) {
                         drop(rx);
-                        return match self.run_from(&p, 0, 0, owned, Some(owned), path) {
+                        return match self.run_from(&p, 0, 0, &mut files::Inference::plain(owned), Some(owned), path) {
                             Ok((out, guard)) => Ok(holding(out, guard)),
                             Err(e) => Err((false, e)),
                         };
@@ -2392,7 +2402,8 @@ impl Api {
     }
 
     /// Runs a request on its endpoint.
-    fn dispatch(self: &Arc<Self>, req: &ApiRequest, path: &str) -> ApiResult<Output> {
+    fn dispatch(self: &Arc<Self>, inference: &mut files::Inference<'_>, path: &str) -> ApiResult<Output> {
+        let req = inference.req;
         let get = req.method.eq_ignore_ascii_case("GET");
         let post = req.method.eq_ignore_ascii_case("POST");
         let wrong_method = || ApiError::new(405, format!("{} is not allowed on {path}", req.method));
@@ -2453,8 +2464,8 @@ impl Api {
             "/v1/perturbations" if post => openai::perturbations(self, &json_body(req)?),
             "/v1/decide" if post => systemone::decide(self, &json_body(req)?),
             "/v1/systemone" if post => systemone::systemone(self, &json_body(req)?),
-            "/v1/images/generations" if post => media::image_generations(self, &json_body(req)?),
-            "/v1/images/edits" if post => media::image_edits(self, req),
+            "/v1/images/generations" if post => media::image_generations(self, &json_body(req)?, &mut inference.files),
+            "/v1/images/edits" if post => media::image_edits(self, req, &mut inference.files),
             "/v1/audio/transcriptions" if post => media::transcriptions(self, req, false),
             "/v1/audio/translations" if post => media::transcriptions(self, req, true),
             "/v1/audio/speech" if post => media::speech(self, &json_body(req)?),

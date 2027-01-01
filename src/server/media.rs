@@ -7,6 +7,7 @@ mod sd;
 pub(super) use loras::{SdModel, check_registrations, lora_ids, requested_loras, valid_lora_id};
 mod voice;
 
+use super::files::Batch as FileBatch;
 use super::registry::{ImageModel, Kind, Loaded};
 use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Output, Sink, now};
 use crate::engine::Flow;
@@ -580,7 +581,7 @@ fn setting(v: &Value) -> String {
 }
 
 /// `POST /v1/images/generations`.
-pub(super) fn image_generations(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
+pub(super) fn image_generations(api: &Arc<Api>, body: &Value, files: &mut Option<FileBatch>) -> ApiResult<Output> {
     let mut job = ImageJob::parse(&|k| body.get(k).cloned())?;
     job.control = control::Controls::json(body)?;
     if !job.control.images.is_empty() {
@@ -596,7 +597,7 @@ pub(super) fn image_generations(api: &Arc<Api>, body: &Value) -> ApiResult<Outpu
     {
         return Err(ApiError::bad("send panorama images and masks to /v1/images/edits").param(key));
     }
-    run_images(api, job, "image_generation")
+    run_images(api, job, "image_generation", files)
 }
 
 /// A JSON image edit carries the same bytes as a file part. Accept a
@@ -643,9 +644,9 @@ fn json_edit(body: &Value) -> ApiResult<ImageJob> {
 }
 
 /// `POST /v1/images/edits` (JSON or multipart, with an optional mask).
-pub(super) fn image_edits(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
+pub(super) fn image_edits(api: &Arc<Api>, req: &ApiRequest, files: &mut Option<FileBatch>) -> ApiResult<Output> {
     if req.content_type.as_deref().is_none_or(|ct| ct.starts_with("application/json")) {
-        return run_images(api, json_edit(&super::json_body(req)?)?, "image_edit");
+        return run_images(api, json_edit(&super::json_body(req)?)?, "image_edit", files);
     }
     let parts = multipart(req.content_type.as_deref(), &req.body)?;
     let get = |k: &str| field(&parts, k).map(|p| Value::String(p.text()));
@@ -678,24 +679,32 @@ pub(super) fn image_edits(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output>
         }
         job.mask = decode_images(&[m.data.as_ref()])?.pop();
     }
-    run_images(api, job, "image_edit")
+    run_images(api, job, "image_edit", files)
 }
 
-/// An image's entry of the response: base64 PNG, or a `data:` URL.
-fn image_json(job: &ImageJob, (w, h, rgb): &(usize, usize, Vec<u8>)) -> Value {
-    let png = if rgb.len() == w * h * 4 {
+/// Move the PNG into the gateway's file store or encode it for an inline
+/// response. Release each pixel buffer as soon as the PNG is ready.
+fn image_json(job: &ImageJob, (w, h, rgb): &mut (usize, usize, Vec<u8>), files: Option<&mut FileBatch>) -> ApiResult<Value> {
+    let png = if rgb.len() == *w * *h * 4 {
         crate::png::encode_rgba(*w, *h, rgb)
     } else {
         crate::png::encode_rgb(*w, *h, rgb)
     };
-    let b64 = crate::b64::encode(&png);
+    *rgb = Vec::new();
+    if let Some(files) = files {
+        return files.png(png);
+    }
     let mut item = json!({});
     if job.as_url {
-        item["url"] = Value::String(format!("data:image/png;base64,{b64}"));
+        let prefix = b"data:image/png;base64,";
+        let mut url = Vec::with_capacity(prefix.len() + png.len().div_ceil(3) * 4);
+        url.extend_from_slice(prefix);
+        crate::b64::encode_into(&png, &mut url);
+        item["url"] = Value::String(String::from_utf8(url).expect("base64 is ASCII"));
     } else {
-        item["b64_json"] = Value::String(b64);
+        item["b64_json"] = Value::String(crate::b64::encode(&png));
     }
-    item
+    Ok(item)
 }
 
 /// Values from the machine that actually ran the batch. Both transports
@@ -777,9 +786,9 @@ impl ImageBatch {
         })
     }
 
-    fn item(&self, job: &ImageJob, i: usize) -> Value {
+    fn item(&mut self, job: &ImageJob, i: usize, files: Option<&mut FileBatch>) -> ApiResult<Value> {
+        let mut item = image_json(job, &mut self.images[i], files)?;
         let image = &self.images[i];
-        let mut item = image_json(job, image);
         let seed = self
             .seed
             .map(|base| if self.shared_seed { base } else { base.wrapping_add(i as u64) });
@@ -819,13 +828,23 @@ impl ImageBatch {
         item["node_id"] = json!(self.node_id);
         item["elapsed_seconds"] = json!(self.elapsed_seconds);
         item["generation_seconds"] = json!(self.generation_seconds);
-        item
+        Ok(item)
+    }
+
+    fn response(mut self, job: &ImageJob, mut files: Option<&mut FileBatch>) -> ApiResult<Output> {
+        let mut body = json!({ "created": now(), "output_format": "png" });
+        body["data"] = Value::Array(
+            (0..self.images.len())
+                .map(|i| self.item(job, i, files.as_deref_mut()))
+                .collect::<ApiResult<_>>()?,
+        );
+        Ok(Output::Full(ApiResponse::json(200, &body)))
     }
 }
 
 /// Runs an image request: one JSON response, or with `stream` server-sent events
 /// ([`stream_images`]). `event` is OpenAI's event prefix (`image_generation`, `image_edit`).
-fn run_images(api: &Arc<Api>, job: ImageJob, event: &'static str) -> ApiResult<Output> {
+fn run_images(api: &Arc<Api>, job: ImageJob, event: &'static str, files: &mut Option<FileBatch>) -> ApiResult<Output> {
     let panorama = api.models.check_image(&job.model)?;
     job.check_loras(api)?;
     if !job.control.images.is_empty()
@@ -858,9 +877,10 @@ fn run_images(api: &Arc<Api>, job: ImageJob, event: &'static str) -> ApiResult<O
     }
     if job.stream {
         let api = api.clone();
+        let files = files.take();
         return Ok(Output::Stream {
             content_type: "text/event-stream".into(),
-            producer: Box::new(move |sink| stream_images(&api, &job, event, sink)),
+            producer: Box::new(move |sink| stream_images(&api, &job, event, files, sink)),
         });
     }
     let started = std::time::Instant::now();
@@ -868,9 +888,7 @@ fn run_images(api: &Arc<Api>, job: ImageJob, event: &'static str) -> ApiResult<O
     let Loaded::Image(m) = lease.model() else { unreachable!() };
     let batch = ImageBatch::generate(api, m, &job, started, &mut |_, _, _| true)?;
     drop(lease);
-    let mut body = json!({ "created": now(), "output_format": "png" });
-    body["data"] = Value::Array((0..batch.images.len()).map(|i| batch.item(&job, i)).collect());
-    Ok(Output::Full(ApiResponse::json(200, &body)))
+    batch.response(&job, files.as_mut())
 }
 
 /// One server-sent event: `event: TYPE` and the JSON (which has the same `type`).
@@ -883,9 +901,9 @@ fn sse_event(sink: Sink, v: &Value) -> bool {
 /// its own): `{event}.progress` events while the request waits for the model, the model
 /// downloads or loads (`stage`: `waiting`, `downloading` with `file` / `done` / `total`,
 /// `loading`), then one per denoising step (`stage: "generating"`, `image_index` of `n`, `step`
-/// of `steps`); then `{event}.completed` per image with its `b64_json` (OpenAI's shape), or an
+/// of `steps`); then `{event}.completed` per image with its PNG or file descriptor, or an
 /// `error` event. The client going away stops the pipelines that can be stopped between steps.
-fn stream_images(api: &Arc<Api>, job: &ImageJob, event: &'static str, sink: Sink) {
+fn stream_images(api: &Arc<Api>, job: &ImageJob, event: &'static str, mut files: Option<FileBatch>, sink: Sink) {
     let t0 = std::time::Instant::now();
     let progress = format!("{event}.progress");
     let elapsed = || (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
@@ -934,20 +952,27 @@ fn stream_images(api: &Arc<Api>, job: &ImageJob, event: &'static str, sink: Sink
     let r = ImageBatch::generate(api, m, job, t0, &mut on_step);
     drop(lease);
     match r {
-        Ok(batch) => {
-            for (i, img) in batch.images.iter().enumerate() {
-                let mut v = batch.item(job, i);
+        Ok(mut batch) => {
+            for i in 0..batch.images.len() {
+                let img = &batch.images[i];
+                let alpha = img.2.len() == img.0 * img.1 * 4;
+                let mut v = match batch.item(job, i, files.as_mut()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        sse_event(sink, &json!({ "type": "error", "error": e.to_json()["error"] }));
+                        return;
+                    }
+                };
                 v["type"] = json!(format!("{event}.completed"));
                 v["created_at"] = json!(now());
                 v["output_format"] = json!("png");
                 v["quality"] = json!("auto");
-                v["background"] = json!(if img.2.len() == img.0 * img.1 * 4 {
-                    "transparent"
-                } else {
-                    "opaque"
-                });
+                v["background"] = json!(if alpha { "transparent" } else { "opaque" });
                 if !sse_event(sink, &v) {
                     return;
+                }
+                if let Some(files) = &mut files {
+                    files.commit();
                 }
             }
         }
@@ -2355,9 +2380,9 @@ mod tests {
         ] {
             let body = json!({"model":"q","prompt":"a","background":setting});
             let job = ImageJob::parse(&|k| body.get(k).cloned()).unwrap();
-            let pixels = qwen_pixels(image(a), job.transparent);
+            let mut pixels = qwen_pixels(image(a), job.transparent);
             assert_eq!(pixels.2, if channels == 4 { image(a).rgba } else { vec![1, 2, 3, 4, 5, 6] });
-            let json = image_json(&job, &pixels);
+            let json = image_json(&job, &mut pixels, None).unwrap();
             let png = crate::b64::decode(json["b64_json"].as_str().unwrap()).unwrap();
             assert_eq!(png[25], if channels == 4 { 6 } else { 2 });
         }
@@ -2472,7 +2497,7 @@ mod tests {
             let pipe = crate::flux::Pipeline::load(dir.to_str().unwrap(), &opts)?;
             let mut model = ImageModel::HunyuanWorld(pipe, WorldMode::Text);
             let mut calls = Vec::new();
-            let batch = ImageBatch::generate(&api, &mut model, &job, std::time::Instant::now(), &mut |i, k, n| {
+            let mut batch = ImageBatch::generate(&api, &mut model, &job, std::time::Instant::now(), &mut |i, k, n| {
                 calls.push((i, k, n));
                 true
             })
@@ -2481,7 +2506,7 @@ mod tests {
             assert_eq!(batch.images.len(), 1);
             let (w, h, rgb) = &batch.images[0];
             assert_eq!((*w, *h, rgb.len()), (128, 64, 128 * 64 * 3));
-            let item = batch.item(&job, 0);
+            let item = batch.item(&job, 0, None).unwrap();
             assert!(item["b64_json"].as_str().unwrap().starts_with("iVBOR"));
             assert_eq!(item["seed"], WorldMode::Text.options().seed);
             Ok(())
@@ -2502,10 +2527,10 @@ mod tests {
                 ..Default::default()
             };
             let mut model = ImageModel::Janus(crate::janus::Janus::load(dir.to_str().unwrap(), &opts)?);
-            let batch = ImageBatch::generate(&api, &mut model, &job, std::time::Instant::now(), &mut |_, _, _| true).unwrap();
+            let mut batch = ImageBatch::generate(&api, &mut model, &job, std::time::Instant::now(), &mut |_, _, _| true).unwrap();
             assert_eq!(batch.images.len(), 2);
             for i in 0..2 {
-                let item = batch.item(&job, i);
+                let item = batch.item(&job, i, None).unwrap();
                 assert_eq!(item["image_index"], i);
                 assert_eq!(item["seed"], u64::MAX);
                 assert_eq!(item["seed_str"], u64::MAX.to_string());

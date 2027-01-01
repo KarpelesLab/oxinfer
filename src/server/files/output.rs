@@ -4,13 +4,13 @@ use super::*;
 use crate::server::{Producer, Sink};
 use std::io::Write;
 
-struct Batch<'a> {
-    api: &'a Api,
+pub(in crate::server) struct Batch {
+    api: Arc<Api>,
     owner: Owner,
     unpublished: Vec<String>,
 }
 
-impl Drop for Batch<'_> {
+impl Drop for Batch {
     fn drop(&mut self) {
         if !self.unpublished.is_empty() {
             let mut entries = self.api.files.entries();
@@ -38,13 +38,22 @@ fn audio_type(item: &Value) -> &'static str {
     }
 }
 
-impl<'a> Batch<'a> {
-    fn new(api: &'a Api, owner: Owner) -> Self {
+impl Batch {
+    pub(super) fn new(api: &Arc<Api>, owner: Owner) -> Self {
         Self {
-            api,
+            api: api.clone(),
             owner,
             unpublished: Vec::new(),
         }
+    }
+
+    /// Publish only after the whole response or this event has succeeded.
+    pub(in crate::server) fn commit(&mut self) {
+        self.unpublished.clear();
+    }
+
+    pub(in crate::server) fn png(&mut self, bytes: Vec<u8>) -> ApiResult<Value> {
+        self.save(bytes, "image/png")
     }
 
     fn save(&mut self, bytes: Vec<u8>, mime: &str) -> ApiResult<Value> {
@@ -58,7 +67,7 @@ impl<'a> Batch<'a> {
         };
         let mut e = Entry::new(self.owner, &format!("output.{ext}"), mime, Some(bytes.len()))?;
         e.data = Some(Arc::new(bytes));
-        let file = create(self.api, e)?;
+        let file = create(&self.api, e)?;
         self.unpublished.push(file["file_id"].as_str().unwrap().into());
         Ok(file)
     }
@@ -148,7 +157,7 @@ fn append(buf: &mut Vec<u8>, chunk: &[u8], limit: usize) -> ApiResult<()> {
 
 // Native SSE has one JSON data line per event. Reassemble lines even when
 // forwarded chunks split a UTF-8 codepoint or contain several events.
-fn event(batch: &mut Batch<'_>, path: &str, pcm: &mut Vec<u8>, frame: &[u8], sink: Sink) -> ApiResult<bool> {
+fn event(batch: &mut Batch, path: &str, pcm: &mut Vec<u8>, frame: &[u8], sink: Sink) -> ApiResult<bool> {
     let mut offset = 0;
     for line in frame.split_inclusive(|b| *b == b'\n') {
         if let Some(data) = line.strip_prefix(b"data:") {
@@ -193,11 +202,10 @@ fn event(batch: &mut Batch<'_>, path: &str, pcm: &mut Vec<u8>, frame: &[u8], sin
     Ok(sink(frame))
 }
 
-fn stream(api: &Api, who: Owner, path: &str, producer: Producer, sink: Sink) {
+fn stream(mut batch: Batch, path: &str, producer: Producer, sink: Sink) {
     let mut frame = Vec::new();
     let mut pcm = Vec::new();
     let mut active = true;
-    let mut batch = Batch::new(api, who);
     let fail = |sink: Sink, e: ApiError| {
         let value = json!({"type":"error","error":e.to_json()["error"]});
         sink(format!("event: error\ndata: {value}\n\n").as_bytes());
@@ -214,7 +222,7 @@ fn stream(api: &Api, who: Owner, path: &str, producer: Producer, sink: Sink) {
                 let ok = event(&mut batch, path, &mut pcm, &frame, sink)?;
                 frame.clear();
                 if ok {
-                    batch.unpublished.clear();
+                    batch.commit();
                 }
                 Ok(ok)
             });
@@ -244,50 +252,60 @@ fn binary(ct: &str) -> bool {
         || ct.starts_with("application/octet-stream")
 }
 
-pub(super) fn respond(api: &Arc<Api>, path: &str, who: Owner, out: Output) -> ApiResult<Output> {
-    let r = match out {
-        Output::Full(r) if (200..300).contains(&r.status) => r,
-        Output::Stream { content_type, producer }
-            if content_type.starts_with("text/event-stream")
-                && matches!(
-                    path,
-                    "/v1/images/generations" | "/v1/images/edits" | "/v1/chat/completions" | "/v1/audio/speech"
-                ) =>
-        {
-            let api = api.clone();
-            let path = path.to_string();
-            return Ok(Output::Stream {
-                content_type,
-                producer: Box::new(move |sink| stream(&api, who, &path, producer, sink)),
-            });
+impl Batch {
+    pub(super) fn respond(mut self, path: &str, out: Output) -> ApiResult<Output> {
+        // A local image request already moved its PNGs into the store. Keep
+        // them only once the router has accepted the response (no late cancel).
+        if !self.unpublished.is_empty() {
+            if matches!(&out, Output::Full(r) if (200..300).contains(&r.status)) {
+                self.commit();
+            }
+            return Ok(out);
         }
-        Output::Stream { content_type, producer } if binary(&content_type) => {
-            let mut bytes = Vec::new();
-            let mut result = Ok(());
-            producer(&mut |b| {
-                if result.is_ok() {
-                    result = append(&mut bytes, b, MAX_BYTES);
-                }
-                result.is_ok()
-            });
-            result?;
-            ApiResponse::new(200, content_type, bytes)
-        }
-        other => return Ok(other),
-    };
-    let mut batch = Batch::new(api, who);
-    let value = if binary(&r.content_type) {
-        batch.save(r.body, &r.content_type)?
-    } else if r.content_type.starts_with("application/json") {
-        let mut v = serde_json::from_slice(&r.body).map_err(|_| malformed())?;
-        batch.transform(path, &mut v)?;
-        if batch.unpublished.is_empty() {
+        // Forwarded responses and other media still arrive in the wire format.
+        let r = match out {
+            Output::Full(r) if (200..300).contains(&r.status) => r,
+            Output::Stream { content_type, producer }
+                if content_type.starts_with("text/event-stream")
+                    && matches!(
+                        path,
+                        "/v1/images/generations" | "/v1/images/edits" | "/v1/chat/completions" | "/v1/audio/speech"
+                    ) =>
+            {
+                let path = path.to_string();
+                return Ok(Output::Stream {
+                    content_type,
+                    producer: Box::new(move |sink| stream(self, &path, producer, sink)),
+                });
+            }
+            Output::Stream { content_type, producer } if binary(&content_type) => {
+                let mut bytes = Vec::new();
+                let mut result = Ok(());
+                producer(&mut |b| {
+                    if result.is_ok() {
+                        result = append(&mut bytes, b, MAX_BYTES);
+                    }
+                    result.is_ok()
+                });
+                result?;
+                ApiResponse::new(200, content_type, bytes)
+            }
+            other => return Ok(other),
+        };
+        let value = if binary(&r.content_type) {
+            self.save(r.body, &r.content_type)?
+        } else if r.content_type.starts_with("application/json") {
+            let mut v = serde_json::from_slice(&r.body).map_err(|_| malformed())?;
+            self.transform(path, &mut v)?;
+            if self.unpublished.is_empty() {
+                return Ok(Output::Full(r));
+            }
+            v
+        } else {
             return Ok(Output::Full(r));
-        }
-        v
-    } else {
-        return Ok(Output::Full(r));
-    };
-    batch.unpublished.clear();
-    Ok(Output::Full(ApiResponse::json(r.status, &value)))
+        };
+        let response = ApiResponse::json(r.status, &value);
+        self.commit();
+        Ok(Output::Full(response))
+    }
 }

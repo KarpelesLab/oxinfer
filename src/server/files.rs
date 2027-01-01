@@ -375,14 +375,37 @@ pub(super) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult<O
 
 mod input;
 mod output;
+pub(super) use output::Batch;
+
+/// Only the authenticated gateway can create output files. A peer or a
+/// retried worker receives just the ordinary inference request.
+pub(super) struct Inference<'a> {
+    pub req: &'a ApiRequest,
+    pub files: Option<Batch>,
+}
+
+impl<'a> Inference<'a> {
+    pub fn plain(req: &'a ApiRequest) -> Self {
+        Self { req, files: None }
+    }
+}
 
 /// Resolve uploads once on the authenticated gateway. A worker needs only
 /// the ordinary inference request, never the caller's file credentials.
-pub(super) fn infer(api: &Arc<Api>, req: &ApiRequest, path: &str, run: impl FnOnce(&ApiRequest) -> ApiResult<Output>) -> ApiResult<Output> {
+pub(super) fn infer(
+    api: &Arc<Api>,
+    req: &ApiRequest,
+    path: &str,
+    run: impl FnOnce(&mut Inference<'_>) -> ApiResult<Output>,
+) -> ApiResult<Output> {
     let (prepared, save) = input::prepare(api, req, path)?;
-    let out = run(prepared.as_ref().unwrap_or(req))?;
-    match save {
-        Some(who) => output::respond(api, path, who, out),
+    let mut inference = Inference {
+        req: prepared.as_ref().unwrap_or(req),
+        files: save.map(|who| Batch::new(api, who)),
+    };
+    let out = run(&mut inference)?;
+    match inference.files {
+        Some(batch) => batch.respond(path, out),
         None => Ok(out),
     }
 }

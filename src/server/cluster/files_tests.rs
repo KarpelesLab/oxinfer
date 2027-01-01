@@ -237,6 +237,37 @@ fn image_loras_across_members_and_signed_file_edits() {
     let image = &generated["data"][0];
     assert_eq!(image["node_id"], glow.id());
     assert_eq!(image["loras"], pair);
+    // Both JSON and streamed results belong to the gateway, including
+    // when the generation ran remotely. Either listener can serve the PNG.
+    assert!(image["file_id"].as_str().unwrap().starts_with(&format!("file-{}_", ink.id())));
+    let png = call(&glow, "GET", image["download_url"].as_str().unwrap(), None, &[], 200);
+    for (loras, expected) in [(pair.clone(), glow.id()), (json!([{"id":"ink"}]), ink.id())] {
+        let body = json!({"model":"paint","prompt":"lake","steps":2,"size":"64x64","seed":11,"loras":loras,
+            "stream":true,"file_mode":"reference"});
+        let out = call(
+            &ink,
+            "POST",
+            "/v1/images/generations",
+            Some(&user),
+            body.to_string().as_bytes(),
+            200,
+        );
+        let event = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(|data| serde_json::from_str::<Value>(data).unwrap())
+            .find(|v| v["type"] == "image_generation.completed")
+            .unwrap();
+        assert_eq!(event["node_id"], expected);
+        assert!(event["file_id"].as_str().unwrap().starts_with(&format!("file-{}_", ink.id())));
+        assert!(event.get("b64_json").is_none() && event.get("url").is_none());
+        let bytes = call(&glow, "GET", event["download_url"].as_str().unwrap(), None, &[], 200);
+        assert!(bytes.starts_with(b"\x89PNG"));
+        if loras == pair {
+            assert!(bytes == png);
+        }
+    }
     let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oxinfer_edit_image","arguments":{
         "model":"paint","image":image["file_id"],"prompt":"hills","size":"64x64","steps":2,"strength":1.0,"seed":22,
         "file_mode":"reference","loras":[{"id":"ink","scale":-0.5}]
