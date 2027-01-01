@@ -29,6 +29,101 @@ inline float ca_tg_max(float v, uint sg, uint lane, threadgroup float* red) {
 inline float ca_amax4(float4 v) { v = abs(v); return max(max(v.x, v.y), max(v.z, v.w)); }
 inline float4 ca_silu4(float4 v) { return v / (1.0f + exp(-v)); }
 
+// ---- FastConformer subsampling. Each threadgroup processes a time-frequency
+// point with one thread per channel (two to eight SIMD groups). Store scaled
+// half rows for the pointwise GEMMs, including zeros up to the tile boundary.
+inline float ca_sub_scale(float m, device float* rs, uint r, uint c, uint ch, threadgroup float* red) {
+    m = simd_max(m);
+    if (c % 32 == 0) red[c / 32] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = 0; i < ch / 32; i++) m = max(m, red[i]);
+    float inv, scale = ca_row_scale(m, inv);
+    if (c == 0) rs[r] = inv;
+    return scale;
+}
+inline float ca_sub_silu(float v) { return v / (1.f + exp(-v)); }
+
+// Fuse the first 3x3 convolution and the next depthwise convolution. Their
+// overlapping windows cost less than materializing 100 MiB of intermediates
+// for 32 seconds. Filters are channel last, followed by each filter's bias.
+kernel void ca_sub_first(device const float* mel [[buffer(0)]], device const float* w [[buffer(1)]],
+                         device half* xh [[buffer(2)]], device float* rs [[buffer(3)]],
+                         constant int& valid [[buffer(4)]],
+                         uint r [[threadgroup_position_in_grid]], uint c [[thread_index_in_threadgroup]],
+                         uint ch [[threads_per_threadgroup]]) {
+    threadgroup float red[8];
+    const int t = int(r / 32), f = int(r % 32);
+    float a = 0.f;
+    if (4 * t < valid) {
+        float taps[9];
+        for (int i = 0; i < 9; i++) taps[i] = w[i * ch + c];
+        a = w[19 * ch + c];
+        for (int j = 0; j < 9; j++) {
+            int ti = 2 * t + j / 3 - 1, fi = 2 * f + j % 3 - 1;
+            if (ti < 0 || 2 * ti >= valid || fi < 0 || fi >= 64) continue;
+            float v = w[9 * ch + c];
+            for (int k = 0; k < 9; k++) {
+                int tm = 2 * ti + k / 3 - 1, fm = 2 * fi + k % 3 - 1;
+                if (tm >= 0 && tm < valid && fm >= 0 && fm < 128) v += mel[tm * 128 + fm] * taps[k];
+            }
+            a += w[(10 + j) * ch + c] * ca_sub_silu(v);
+        }
+    }
+    xh[r * ch + c] = half(a * ca_sub_scale(abs(a), rs, r, c, ch, red));
+}
+
+// Bias and activate the first pointwise projection while reading the second
+// depthwise convolution's input window. GEMM already undid the row scaling.
+kernel void ca_sub_next(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                        device half* xh [[buffer(2)]], device float* rs [[buffer(3)]],
+                        constant int& len [[buffer(4)]],
+                        uint r [[threadgroup_position_in_grid]], uint c [[thread_index_in_threadgroup]],
+                        uint ch [[threads_per_threadgroup]]) {
+    threadgroup float red[8];
+    const int t = int(r / 16), f = int(r % 16);
+    float a = 0.f;
+    if (2 * t < len) {
+        a = w[29 * ch + c];
+        for (int j = 0; j < 9; j++) {
+            int ti = 2 * t + j / 3 - 1, fi = 2 * f + j % 3 - 1;
+            if (ti >= 0 && ti < len && fi >= 0 && fi < 32) {
+                float v = x[(ti * 32 + fi) * ch + c] + w[30 * ch + c];
+                a += w[(20 + j) * ch + c] * ca_sub_silu(v);
+            }
+        }
+    }
+    xh[r * ch + c] = half(a * ca_sub_scale(abs(a), rs, r, c, ch, red));
+}
+
+// One thread per channel. Gather all sixteen frequencies, then write them
+// together for the output projection from channel-major rows.
+kernel void ca_sub_flat(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                        device half4* xh [[buffer(2)]], device float* rs [[buffer(3)]],
+                        constant uint& n [[buffer(4)]],
+                        uint t [[threadgroup_position_in_grid]], uint c [[thread_index_in_threadgroup]],
+                        uint ch [[threads_per_threadgroup]]) {
+    threadgroup float red[8];
+    float4 row[4];
+    float m = 0.f;
+    for (uint i = 0; i < 4; i++) {
+        float4 v = 0.f;
+        if (t < n) {
+            for (uint j = 0; j < 4; j++) v[j] = x[(t * 16 + 4 * i + j) * ch + c];
+            v = ca_silu4(v + w[31 * ch + c]);
+        }
+        row[i] = v;
+        m = max(m, ca_amax4(v));
+    }
+    float s = ca_sub_scale(m, rs, t, c, ch, red);
+    for (uint i = 0; i < 4; i++) xh[(t * ch + c) * 4 + i] = half4(row[i] * s);
+}
+
+kernel void ca_sub_bias(device float4* x [[buffer(0)]], device const float4* bias [[buffer(1)]],
+                        constant uint& d4 [[buffer(2)]], uint t [[threadgroup_position_in_grid]],
+                        uint c [[thread_index_in_threadgroup]]) {
+    for (uint i = c; i < d4; i += 256) x[t * d4 + i] += bias[i];
+}
+
 // x[r] += scale * (y[r] + b) (with `has_y`), then with `norm` x[r]'s RMSNorm (weight w) into
 // scaled half rows (xh, rs) or, with `to_f32`, f32 rows of `out`. Rows from n on: zero outputs.
 struct CohRN { uint d; uint n; float scale; float eps; uint has_y; uint norm; uint to_f32; uint _p; };

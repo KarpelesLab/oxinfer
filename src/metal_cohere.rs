@@ -11,7 +11,10 @@
 
 use super::decode::{FastEnc, Fns, MvMode, MvWeight, MvkPipe, NormParams, encode_mvk_t, mv_variant, run_concurrent};
 use super::*;
-use crate::gpu::cohere::{Cross, DecSession, Decoder, Encoder, Ffn, Lin, Session};
+use crate::gpu::cohere::{Cross, DecSession, Decoder, Encoder, Ffn, Lin, Session, Subsampler};
+
+#[path = "metal_cohere_sub.rs"]
+mod sub;
 
 pub(crate) const SRC: &str = include_str!("metal_cohere.metal");
 
@@ -28,6 +31,10 @@ fn skip_op(op: &str) -> bool {
 }
 
 struct Pipes {
+    sub_first: Id,
+    sub_next: Id,
+    sub_flat: Id,
+    sub_bias: Id,
     res_norm: Id,
     glu_half: Id,
     qk: Id,
@@ -119,6 +126,10 @@ impl MetalBackend {
         self.mma()?;
         let pipe = |n: &str| self.named_pipeline(n);
         let p = Pipes {
+            sub_first: pipe("ca_sub_first")?,
+            sub_next: pipe("ca_sub_next")?,
+            sub_flat: pipe("ca_sub_flat")?,
+            sub_bias: pipe("ca_sub_bias")?,
             res_norm: pipe("ca_res_norm")?,
             glu_half: pipe("ca_glu_half")?,
             qk: pipe("ca_qk")?,
@@ -313,6 +324,22 @@ impl MetalCohere {
 }
 
 impl Session for MetalCohere {
+    fn subsamples(&self) -> bool {
+        self.be.mma().is_some()
+    }
+
+    fn encode_features(
+        &mut self,
+        m: &Encoder,
+        sub: &Subsampler,
+        taps: &[usize],
+        out: &mut Vec<f32>,
+        tap_out: &mut Vec<(usize, Vec<f32>)>,
+    ) -> bool {
+        let Some(n) = self.subsample(sub, m.d) else { return false };
+        self.encode_rows(m, None, n, taps, out, tap_out)
+    }
+
     fn encode(
         &mut self,
         m: &Encoder,
@@ -322,9 +349,31 @@ impl Session for MetalCohere {
         out: &mut Vec<f32>,
         tap_out: &mut Vec<(usize, Vec<f32>)>,
     ) -> bool {
+        self.encode_rows(m, Some(x), n, taps, out, tap_out)
+    }
+}
+
+impl MetalCohere {
+    /// With no host rows, subsampling already filled B::X to the padded size.
+    fn encode_rows(
+        &mut self,
+        m: &Encoder,
+        x: Option<&[f32]>,
+        n: usize,
+        taps: &[usize],
+        out: &mut Vec<f32>,
+        tap_out: &mut Vec<(usize, Vec<f32>)>,
+    ) -> bool {
         let be = self.be;
         let (d, nh, hd, inter, kc) = (m.d, m.heads, m.head_dim, m.inter, m.kernel);
-        if n == 0 || x.len() != n * d || nh * hd != d || ![64, 128, 160, 256].contains(&hd) || d > 2048 || !d.is_multiple_of(4) {
+        if n == 0
+            || x.is_some_and(|x| x.len() != n * d)
+            || m.layers.is_empty()
+            || nh * hd != d
+            || ![64, 128, 160, 256].contains(&hd)
+            || d > 2048
+            || !d.is_multiple_of(4)
+        {
             return false;
         }
         if !inter.is_multiple_of(4) || kc == 0 || kc.is_multiple_of(2) || m.inv_freq.len() != hd / 2 {
@@ -408,9 +457,11 @@ impl Session for MetalCohere {
         let (cos, sin) = crate::kernels::rope_tables(&positions, m.inv_freq);
         // SAFETY: every buffer was sized above; the device is idle (the last pass was waited for).
         unsafe {
-            let xb = self.host(B::X);
-            std::ptr::copy_nonoverlapping(x.as_ptr(), xb, n * d);
-            std::ptr::write_bytes(xb.add(n * d), 0, (r - n) * d);
+            if let Some(x) = x {
+                let xb = self.host(B::X);
+                std::ptr::copy_nonoverlapping(x.as_ptr(), xb, n * d);
+                std::ptr::write_bytes(xb.add(n * d), 0, (r - n) * d);
+            }
             let rb = self.host(B::Rope);
             std::ptr::copy_nonoverlapping(cos.as_ptr(), rb, n * half);
             std::ptr::copy_nonoverlapping(sin.as_ptr(), rb.add(r * half), n * half);

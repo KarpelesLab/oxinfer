@@ -493,13 +493,34 @@ fn device_decoder_projects_chunk_cross_keys(be: &'static dyn crate::gpu::Backend
 #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 #[test]
 fn cuda_device_subsampling_matches_host() {
-    if cuda_backend().is_none() || std::env::var("OXINFER_COHERE_DEVICE").is_ok_and(|v| v == "0") {
+    if cuda_backend().is_some() {
+        device_subsampling_matches_host(32);
+    }
+}
+
+#[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+#[test]
+fn metal_device_subsampling_matches_host() {
+    if device_backend().is_some() && !crate::gpu::exact() {
+        device_subsampling_matches_host(64);
+    }
+}
+
+#[cfg(all(
+    feature = "gpu",
+    any(
+        not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")),
+        all(any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")
+    )
+))]
+fn device_subsampling_matches_host(small: usize) {
+    if std::env::var("OXINFER_COHERE_DEVICE").is_ok_and(|v| v == "0") {
         return;
     }
-    let dir = TinyDir(crate::testdir::path("cohere-tiny-cuda-sub"));
+    let dir = TinyDir(crate::testdir::path("cohere-tiny-device-sub"));
     // All eight residues of the three stride-two stages. Include one input
     // with the full model's channel count and a partial final tile.
-    for (channels, lengths) in [(32, &[1usize, 2, 3, 4, 5, 6, 7, 8, 111][..]), (256, &[73, 520][..])] {
+    for (channels, lengths) in [(small, &[1usize, 2, 3, 4, 5, 6, 7, 8, 111][..]), (256, &[73, 520][..])] {
         tiny::write_with_channels(&dir.0, (128, 2, 256, 3, 9), (32, 4, 2, 8, 48, 2), channels).unwrap();
         let m = CohereAsr::load(&dir.0, Quant::Bf16, Quant::Bf16, true).unwrap();
         let enc = &m.encoder;
@@ -511,7 +532,7 @@ fn cuda_device_subsampling_matches_host() {
             let host = crate::gpu::on_cpu(|| enc.forward(&x, frames, frames, &taps));
             let dev = enc
                 .forward_device(EncoderInput::Features(&x), host.n, &taps)
-                .expect("CUDA subsampling pass");
+                .expect("device subsampling pass");
             assert_eq!(dev.n, frames.div_ceil(8));
             assert_eq!(dev.taps.len(), host.taps.len());
             let check = |a: &[f32], b: &[f32]| {
