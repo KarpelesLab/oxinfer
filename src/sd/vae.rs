@@ -2,7 +2,7 @@
 //! resolution; the encoder (for image-to-image, inpainting and instruction edits) maps RGB to the
 //! latent distribution.
 
-use super::ops::{Conv, GroupNorm, Linear, Pre, Rng, Tensors, upsample2x};
+use super::ops::{Conv, GroupNorm, Linear, Pre, Rng, Tensors};
 use super::unet::Resnet;
 use crate::kernels::add_inplace;
 use anyhow::Result;
@@ -154,16 +154,13 @@ impl VaeDecoder {
         x = self.mid1.forward(&x, h, w, None);
         self.attn.forward(&mut x, h * w);
         x = self.mid2.forward(&x, h, w, None);
-        let mut c = self.conv_in.cout;
         for b in &self.ups {
             for r in &b.resnets {
                 x = r.forward(&x, h, w, None);
-                c = r.cout;
             }
             if let Some(u) = &b.up {
-                let up = upsample2x(&x, h, w, c);
+                x = u.forward_upsampled(&x, h, w);
                 (h, w) = (h * 2, w * 2);
-                x = u.forward(&up, h, w, 1).0;
             }
         }
         (self.conv_out.forward_pre(&x, h, w, 1, Pre::Group(&self.norm_out, true)).0, h, w)

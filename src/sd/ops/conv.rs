@@ -121,7 +121,7 @@ pub(super) fn pointwise(l: &Linear, x: &[f32], rows: usize, out: &mut [f32]) -> 
     true
 }
 
-pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut [f32]) -> bool {
+pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut [f32], upsample: bool) -> bool {
     let (h, w, cin, cout) = (g.h, g.w, g.cin, c.cout);
     let bias = c.lin.b.as_deref();
     let small_input = matches!(cin, 3 | 4) && cout.is_multiple_of(16);
@@ -154,10 +154,18 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
     // Cap packed weights at 16 MiB per call. Validate the input and
     // output lengths before handing any slices to a tile.
     let decode_max = crate::kernels::decode_max_tokens();
+    let (src_h, src_w) = if upsample {
+        if !h.is_multiple_of(2) || !w.is_multiple_of(2) {
+            return false;
+        }
+        (h / 2, w / 2)
+    } else {
+        (h, w)
+    };
     if pixels < 1024
         || chunk <= decode_max
         || weights.len() > (16 << 20) / 4
-        || h.checked_mul(w).and_then(|n| n.checked_mul(cin)) != Some(x.len())
+        || src_h.checked_mul(src_w).and_then(|n| n.checked_mul(cin)) != Some(x.len())
         || pixels.checked_mul(cout) != Some(out.len())
     {
         return false;
@@ -196,9 +204,19 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
             for (j, r) in input.chunks_exact_mut(pitch).enumerate() {
                 let iy = y * g.stride + j;
                 if (pad..pad + h).contains(&iy) {
-                    let start = ((iy - pad) * w + x0.saturating_sub(pad)) * cin;
+                    let ix = x0.saturating_sub(pad);
                     r[..left].fill(0.);
-                    r[left..right].copy_from_slice(&x[start..][..right - left]);
+                    if upsample {
+                        // The first halo pixel may be the second copy of a source pixel.
+                        let row = &x[((iy - pad) / 2) * src_w * cin..];
+                        for (i, pixel) in r[left..right].chunks_exact_mut(cin).enumerate() {
+                            let src = (ix + i) / 2 * cin;
+                            pixel.copy_from_slice(&row[src..][..cin]);
+                        }
+                    } else {
+                        let start = ((iy - pad) * w + ix) * cin;
+                        r[left..right].copy_from_slice(&x[start..][..right - left]);
+                    }
                     r[right..span * cin].fill(0.);
                 }
             }
@@ -226,7 +244,7 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
     // summation order. Recompute just those pixels to keep exactly the same bits.
     let tail = pixels % chunk;
     if !small_input && cout >= 8 && tail != 0 && tail <= decode_max {
-        c.unfold_into(x, g, tail, pixels - tail, out);
+        c.unfold_into(x, g, tail, pixels - tail, out, upsample);
     }
     true
 }
@@ -361,9 +379,9 @@ mod tests {
             // Reach the decode tail without allocating a full 64 MiB buffer.
             let chunk = (g.oh * g.ow - tail).min(2048);
             let mut direct = vec![f32::NAN; g.oh * g.ow * cout];
-            assert!(forward(&c, &input, g, chunk, &mut direct));
+            assert!(forward(&c, &input, g, chunk, &mut direct, false));
             let mut reference = vec![0.; direct.len()];
-            c.unfold_into(&input, g, chunk, 0, &mut reference);
+            c.unfold_into(&input, g, chunk, 0, &mut reference, false);
             for (i, (a, b)) in direct.iter().zip(reference).enumerate() {
                 assert_eq!(a.to_bits(), b.to_bits(), "{g:?}, {cout} outputs, at {i}: {a} vs {b}");
             }
@@ -389,6 +407,27 @@ mod tests {
         ] {
             compare(h, w, cin, cout, bias, tail, (1, 1));
         }
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[test]
+    fn upsampled_decode_tail_uses_the_same_source_coordinates() {
+        crate::gpu::on_cpu(|| {
+            let mut rng = Rng::new(537);
+            let c = Conv::from_kernel(&rng.normals(16 * 9 * 32), 16, 32, 3, None).unwrap();
+            if cpu_weights(&c.lin).is_none() {
+                return;
+            }
+            let x = rng.normals(16 * 17 * 32);
+            let g = c.geom(32, 34, 1);
+            let chunk = 32 * 34 - 1;
+            let mut out = vec![0.; 32 * 34 * 16];
+            assert!(!forward(&c, &x[1..], g, chunk, &mut out, true));
+            assert!(forward(&c, &x, g, chunk, &mut out, true));
+            let mut expected = vec![0.; out.len()];
+            c.unfold_into(&crate::sd::ops::upsample2x(&x, 16, 17, 32), g, chunk, 0, &mut expected, false);
+            assert_eq!(out, expected);
+        });
     }
 
     #[test]
@@ -440,20 +479,27 @@ mod tests {
             let weights = vec![0.; 32 * 32 * 9];
             let mut c = Conv::from_kernel(&weights, 32, 32, 3, None).unwrap();
             let g = c.geom(32, 32, 1);
-            assert!(!forward(&c, &x[1..], g, 1024, &mut out));
-            assert!(!forward(&c, &x, g, 1024, &mut out[1..]));
-            assert!(!forward(&c, &x, c.geom(32, 32, 3), 1024, &mut out));
+            assert!(!forward(&c, &x[1..], g, 1024, &mut out, false));
+            assert!(!forward(&c, &x, g, 1024, &mut out[1..], false));
+            assert!(!forward(&c, &x, c.geom(32, 32, 3), 1024, &mut out, false));
             c.lin.b = Some(vec![0.; 31]);
-            assert!(!forward(&c, &x, g, 1024, &mut out));
+            assert!(!forward(&c, &x, g, 1024, &mut out, false));
             c.lin.b = None;
             c = c.with_padding(0, 2);
-            assert!(!forward(&c, &x, c.geom(32, 32, 1), 1024, &mut out));
+            assert!(!forward(&c, &x, c.geom(32, 32, 1), 1024, &mut out, false));
             let split = Conv::from_kernel_exact(&weights, 32, 32, 3, None, true).unwrap();
-            assert!(!forward(&split, &x, g, 1024, &mut out));
+            assert!(!forward(&split, &x, g, 1024, &mut out, false));
             let exact = Conv::from_f32(&weights, 32, 32, 3, None).unwrap();
-            assert!(!forward(&exact, &x, g, 1024, &mut out));
+            assert!(!forward(&exact, &x, g, 1024, &mut out, false));
             let unaligned = Conv::from_kernel(&vec![0.; 31 * 32 * 9], 32, 31, 3, None).unwrap();
-            assert!(!forward(&unaligned, &x[..32 * 32 * 31], unaligned.geom(32, 32, 1), 1024, &mut out));
+            assert!(!forward(
+                &unaligned,
+                &x[..32 * 32 * 31],
+                unaligned.geom(32, 32, 1),
+                1024,
+                &mut out,
+                false
+            ));
             assert!(out.iter().all(|&x| x == 1.0));
         })
     }

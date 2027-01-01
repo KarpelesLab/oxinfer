@@ -6,7 +6,7 @@
 //! conditioning of `xl.rs`).
 
 use super::ops::{
-    Conv, GroupNorm, LayerNorm, Linear, Pre, Tensors, attention, concat_channels, gelu_slice, silu_inplace, timestep_embedding, upsample2x,
+    Conv, GroupNorm, LayerNorm, Linear, Pre, Tensors, attention, concat_channels, gelu_slice, silu_inplace, timestep_embedding,
 };
 use crate::kernels::{add_inplace, for_chunks};
 use anyhow::{Context, Result, bail};
@@ -648,9 +648,8 @@ impl Unet {
                 }
             }
             if let Some(u) = &b.up {
-                let up = upsample2x(&x, h, w, c);
+                x = u.forward_upsampled(&x, h, w);
                 (h, w) = (h * 2, w * 2);
-                x = u.forward(&up, h, w, 1).0;
             }
         }
         self.conv_out.forward_pre(&x, h, w, 1, Pre::Group(&self.norm_out, true)).0

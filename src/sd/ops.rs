@@ -732,25 +732,41 @@ impl Conv {
         self.forward(&xn, h, w, stride)
     }
 
+    /// A stride-one convolution after 2x nearest-neighbor upsampling.
+    /// CPU kernels can read the original frame, repeating pixels only
+    /// within their row panels or unfold chunks.
+    pub(super) fn forward_upsampled(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+        debug_assert_eq!(x.len(), h * w * self.cin);
+        if self.k == 3 && self.pad == (1, 1) && crate::gpu::active().is_none() {
+            self.convolve_cpu(x, self.geom(2 * h, 2 * w, 1), true)
+        } else {
+            self.forward(&upsample2x(x, h, w, self.cin), 2 * h, 2 * w, 1).0
+        }
+    }
+
     /// Direct 3x3 convolution where available, otherwise unfold into the shared matmul.
     fn forward_cpu(&self, x: &[f32], h: usize, w: usize, stride: usize) -> Vec<f32> {
         let g = self.geom(h, w, stride);
         if g.k == 1 && stride == 1 && g.pad == 0 {
             return self.lin.forward_untimed(x, h * w);
         }
+        self.convolve_cpu(x, g, false)
+    }
+
+    fn convolve_cpu(&self, x: &[f32], g: crate::gpu::ConvGeom, upsample: bool) -> Vec<f32> {
         let row = g.k * g.k * g.cin;
         let pixels = g.oh * g.ow;
         let chunk = (UNFOLD_BYTES / (row * 4)).max(g.ow).min(pixels);
         let mut out = vec![0f32; pixels * self.cout];
         #[cfg(has_simd)]
-        if conv::forward(self, x, g, chunk, &mut out) {
+        if conv::forward(self, x, g, chunk, &mut out, upsample) {
             return out;
         }
-        self.unfold_into(x, g, chunk, 0, &mut out);
+        self.unfold_into(x, g, chunk, 0, &mut out, upsample);
         out
     }
 
-    fn unfold_into(&self, x: &[f32], g: crate::gpu::ConvGeom, chunk: usize, mut p0: usize, out: &mut [f32]) {
+    fn unfold_into(&self, x: &[f32], g: crate::gpu::ConvGeom, chunk: usize, mut p0: usize, out: &mut [f32], upsample: bool) {
         let (k, cin, cout) = (g.k, g.cin, self.cout);
         let (h, w, stride, pad, oh, ow) = (g.h, g.w, g.stride, g.pad, g.oh, g.ow);
         let row = k * k * cin;
@@ -769,7 +785,12 @@ impl Conv {
                         if iy < 0 || ix < 0 || iy >= h as isize || ix >= w as isize {
                             dst.fill(0.0);
                         } else {
-                            let s = (iy as usize * w + ix as usize) * cin;
+                            let pixel = if upsample {
+                                (iy as usize / 2) * (w / 2) + ix as usize / 2
+                            } else {
+                                iy as usize * w + ix as usize
+                            };
+                            let s = pixel * cin;
                             dst.copy_from_slice(&x[s..s + cin]);
                         }
                     }
@@ -2282,6 +2303,28 @@ mod tests {
                 assert_eq!(got.to_bits(), expected.to_bits(), "input {v}");
             }
         }
+    }
+
+    #[test]
+    fn upsampling_inside_convolution_matches_a_materialized_frame() {
+        crate::gpu::on_cpu(|| {
+            let mut rng = Rng::new(402);
+            for (h, w, cin, cout, split) in [
+                (5, 9, 7, 13, false),
+                (16, 17, 32, 48, false),
+                (17, 21, 32, 32, true),
+                (8, 173, 256, 16, false),
+            ] {
+                let x = rng.normals(h * w * cin);
+                let conv = Conv::from_kernel_exact(&rng.normals(cout * 9 * cin), cout, cin, 3, Some(rng.normals(cout)), split).unwrap();
+                let expected = conv.forward(&upsample2x(&x, h, w, cin), 2 * h, 2 * w, 1).0;
+                let got = conv.forward_upsampled(&x, h, w);
+                assert_eq!(got.len(), expected.len());
+                for (a, b) in got.into_iter().zip(expected) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+        });
     }
 
     #[test]
