@@ -151,16 +151,23 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
     }
     let Some(weights) = cpu_weights(&c.lin) else { return false };
     let Some(pixels) = g.oh.checked_mul(g.ow) else { return false };
-    // Cap packed weights at 16 MiB per call and the three padded rows at
-    // 2 MiB per worker. Validate the slices before passing them to a tile.
+    // Cap packed weights at 16 MiB per call. Validate the input and
+    // output lengths before handing any slices to a tile.
     let decode_max = crate::kernels::decode_max_tokens();
     if pixels < 1024
         || chunk <= decode_max
         || weights.len() > (16 << 20) / 4
         || h.checked_mul(w).and_then(|n| n.checked_mul(cin)) != Some(x.len())
         || pixels.checked_mul(cout) != Some(out.len())
-        || 3 * (w + 2) * cin > (2 << 20) / 4
     {
+        return false;
+    }
+    // Split wide rows horizontally so three padded input rows fit in
+    // 1 MiB per worker. Prefer full register tiles at interior boundaries.
+    let budget = (1 << 18) / 3 / cin;
+    let max_width = budget.saturating_sub(3) / g.stride + 1;
+    let tile = if max_width >= g.ow { g.ow } else { max_width / 8 * 8 };
+    if tile == 0 {
         return false;
     }
     let t = timing::start(timing::CONV);
@@ -172,27 +179,45 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         _ => unreachable!(),
     };
-    let stride = (w + 2) * cin;
+    let padded = (tile - 1) * g.stride + 3;
+    let pitch = padded * cin;
     let pad = c.pad.0;
     for_chunks(out, g.ow * cout, true, |y, row| {
-        let mut input = vec![0f32; 3 * stride];
-        for (j, r) in input.chunks_exact_mut(stride).enumerate() {
-            let iy = y * g.stride + j;
-            if (pad..pad + h).contains(&iy) {
-                let start = (iy - pad) * w * cin;
-                r[pad * cin..][..w * cin].copy_from_slice(&x[start..][..w * cin]);
+        // Vertical padding stays zero across all panels of this output row.
+        let mut input = vec![0f32; 3 * pitch];
+        for (i, dst) in row.chunks_mut(tile * cout).enumerate() {
+            let width = dst.len() / cout;
+            let span = (width - 1) * g.stride + 3;
+            // Include neighboring pixels across panel boundaries. Only
+            // windows extending past the image edge read zero padding.
+            let x0 = i * tile * g.stride;
+            let left = pad.saturating_sub(x0) * cin;
+            let right = span.min(pad + w - x0) * cin;
+            for (j, r) in input.chunks_exact_mut(pitch).enumerate() {
+                let iy = y * g.stride + j;
+                if (pad..pad + h).contains(&iy) {
+                    let start = ((iy - pad) * w + x0.saturating_sub(pad)) * cin;
+                    r[..left].fill(0.);
+                    r[left..right].copy_from_slice(&x[start..][..right - left]);
+                    r[right..span * cin].fill(0.);
+                }
             }
-        }
-        // SAFETY: each padded row covers all input windows, since
-        // (ow-1)*stride+3 <= w+2. Output covers one complete row.
-        // Weights and bias match cin and cout.
-        // Packed blocks use NEON or AVX2 + FMA (AVX-512F for block=32).
-        unsafe {
-            match &kernel {
-                Kernel::Input(w) => small(&input, w, bias, g, cout, row),
-                Kernel::Dots(w) => dots(&input, w, bias, g, cout, row),
-                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-                Kernel::Packed(p) => p.stripe(&input, bias, g, cout, row),
+            // The last panel can be shorter while keeping the same pitch.
+            let panel = ConvGeom {
+                w: padded - 2,
+                ow: width,
+                ..g
+            };
+            // SAFETY: (width-1)*stride+3 <= padded. Each panel has a
+            // complete output slice, weights and bias match cin and cout,
+            // and cpu_weights validated the applicable SIMD features.
+            unsafe {
+                match &kernel {
+                    Kernel::Input(w) => small(&input, w, bias, panel, cout, dst),
+                    Kernel::Dots(w) => dots(&input, w, bias, panel, cout, dst),
+                    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                    Kernel::Packed(p) => p.stripe(&input, bias, panel, cout, dst),
+                }
             }
         }
     });
@@ -334,7 +359,7 @@ mod tests {
                 .with_padding(pad, 1);
             let g = c.geom(h, w, stride);
             // Reach the decode tail without allocating a full 64 MiB buffer.
-            let chunk = g.oh * g.ow - tail;
+            let chunk = (g.oh * g.ow - tail).min(2048);
             let mut direct = vec![f32::NAN; g.oh * g.ow * cout];
             assert!(forward(&c, &input, g, chunk, &mut direct));
             let mut reference = vec![0.; direct.len()];
@@ -364,6 +389,14 @@ mod tests {
         ] {
             compare(h, w, cin, cout, bias, tail, (1, 1));
         }
+    }
+
+    #[test]
+    fn wide_panels_keep_neighbors_and_clear_edge_padding() {
+        // The last output panel is short and contains the right border.
+        compare(16, 1367, 64, 3, true, 0, (1, 1));
+        compare(32, 1369, 64, 3, false, 0, (2, 0));
+        compare(16, 345, 256, 16, true, 0, (1, 1));
     }
 
     #[test]
