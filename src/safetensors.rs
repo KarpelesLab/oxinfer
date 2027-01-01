@@ -666,7 +666,7 @@ fn release_pages(addr: usize, len: usize) {
 /// platform has no positional read).
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn read_file_parallel(file: &File, len: usize, pad: usize) -> Result<PageVec<u64>> {
-    let mut buf = PageVec::<u64>::zeroed((pad + len).div_ceil(8));
+    let mut buf = PageVec::<u64>::zeroed_weight((pad + len).div_ceil(8));
     let bytes = unsafe { std::slice::from_raw_parts_mut((buf.as_mut_ptr() as *mut u8).add(pad), len) };
     #[cfg(any(unix, target_os = "fullrust"))]
     const CHUNK: usize = 32 << 20;
@@ -2784,6 +2784,23 @@ mod tests {
             out.extend(d.iter().flat_map(|v| v.to_le_bytes()));
         }
         std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn parallel_read_keeps_padding_zero_and_reports_short_files() {
+        let path = crate::testdir::path("parallel-read");
+        let data: Vec<_> = (0..(4 << 20) + 17).map(|i| (i * 29) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let file = File::open(&path).unwrap();
+        for pad in [0, 13] {
+            let buf = read_file_parallel(&file, data.len(), pad).unwrap();
+            assert_eq!(buf.as_ptr().align_offset(crate::quant::PAGE), 0);
+            let bytes = as_bytes(&buf);
+            assert!(bytes[..pad].iter().all(|&b| b == 0));
+            assert_eq!(&bytes[pad..pad + data.len()], data);
+            assert!(bytes[pad + data.len()..].iter().all(|&b| b == 0));
+        }
+        assert!(read_file_parallel(&file, data.len() + 1, 0).is_err());
     }
 
     #[test]

@@ -102,6 +102,19 @@ impl<T: Copy> PageVec<T> {
         }
         Self::zeroed(len)
     }
+    /// Large buffers filled by parallel reads or quantization tasks.
+    /// On Linux let each worker fault in its pages instead of clearing
+    /// the whole buffer on the loader thread. Mappings bypass HugeAlloc.
+    pub(crate) fn zeroed_weight(len: usize) -> Self {
+        if !cfg!(target_os = "linux") {
+            return Self::zeroed(len);
+        }
+        let v = Self::zeroed_state(len);
+        if crate::huge_alloc::hinted(v.bytes) {
+            crate::huge_alloc::advise(v.ptr.cast(), v.bytes);
+        }
+        v
+    }
     /// [`Self::zeroed`] in page-locked memory when a backend registered an allocator for it
     /// ([`set_pinned_alloc`]) and it has the memory; else as [`Self::zeroed`]. For buffers a
     /// device reads and writes every step (recurrent states). A clone is ordinary memory.
@@ -354,8 +367,8 @@ fn quantize_q8_from<T: WeightInput>(w: &[T], n_out: usize, n_in: usize) -> QMatr
     assert_eq!(w.len(), n_out * n_in);
     assert!(n_in.is_multiple_of(QBLOCK), "n_in must be a multiple of {QBLOCK}");
     let bpr = n_in / QBLOCK;
-    let mut q = PageVec::<i8>::zeroed(n_out * n_in);
-    let mut scales = PageVec::<f32>::zeroed(n_out * bpr);
+    let mut q = PageVec::<i8>::zeroed_weight(n_out * n_in);
+    let mut scales = PageVec::<f32>::zeroed_weight(n_out * bpr);
     let qp = SendPtr(q.as_mut_ptr());
     let sp = SendPtr(scales.as_mut_ptr());
     // Rows in chunks so each task is a few hundred KiB.
@@ -1729,8 +1742,8 @@ fn quantize_q4_from<T: WeightInput>(w: &[T], n_out: usize, n_in: usize) -> Q4Mat
     assert_eq!(w.len(), n_out * n_in);
     assert!(n_in.is_multiple_of(QBLOCK));
     let bpr = n_in / QBLOCK;
-    let mut q = PageVec::<u8>::zeroed(n_out * n_in / 2);
-    let mut scales = PageVec::<u16>::zeroed(n_out * bpr);
+    let mut q = PageVec::<u8>::zeroed_weight(n_out * n_in / 2);
+    let mut scales = PageVec::<u16>::zeroed_weight(n_out * bpr);
     let qp = SendPtr(q.as_mut_ptr());
     let sp = SendPtr(scales.as_mut_ptr());
     let rows_per_task = (256 * 1024 / (n_in * 2)).max(1);
@@ -1833,9 +1846,9 @@ fn affine_q4<'a, const MLX: bool>(
         assert_eq!(s.len(), rows * gpr);
         assert_eq!(b.len(), rows * gpr);
     }
-    let mut q = PageVec::<u8>::zeroed(n_weights / 2);
-    let mut sc = PageVec::<u16>::zeroed(n_out * bpr);
-    let mut off = PageVec::<u16>::zeroed(n_out * gpr);
+    let mut q = PageVec::<u8>::zeroed_weight(n_weights / 2);
+    let mut sc = PageVec::<u16>::zeroed_weight(n_out * bpr);
+    let mut off = PageVec::<u16>::zeroed_weight(n_out * gpr);
     let (qp, sp, op) = (SendPtr(q.as_mut_ptr()), SendPtr(sc.as_mut_ptr()), SendPtr(off.as_mut_ptr()));
     let per = (256 * 1024 / n_in).max(1);
     let tasks = rows.div_ceil(per);
@@ -1897,13 +1910,8 @@ pub(crate) fn from_symmetric_q4(
     assert_eq!(scales.len(), n / group * 2);
     let scales = scales.as_chunks::<2>().0;
     let invalid = std::sync::OnceLock::new();
-    // Every element is overwritten by the group workers. Let them fault
-    // in their own pages instead of zeroing the matrix on the loader.
-    let mut q = PageVec::<u8>::zeroed_state(n / 2);
-    let mut sc = PageVec::<u16>::zeroed_state(n / QBLOCK);
-    if crate::huge_alloc::hinted(q.alloc_bytes()) {
-        crate::huge_alloc::advise(q.as_mut_ptr(), q.alloc_bytes());
-    }
+    let mut q = PageVec::<u8>::zeroed_weight(n / 2);
+    let mut sc = PageVec::<u16>::zeroed_weight(n / QBLOCK);
     let (qp, sp) = (SendPtr(q.as_mut_ptr()), SendPtr(sc.as_mut_ptr()));
     let per = (256 * 1024 / group).max(1);
     let repeat = group / QBLOCK;
