@@ -475,14 +475,10 @@ struct FA { uint tq; uint tk; uint d; float scale; };
     simdgroup_load(dg, D, 8); \
     simdgroup_multiply(o0, dg, o0); simdgroup_multiply(o1, dg, o1); simdgroup_multiply(o2, dg, o2); simdgroup_multiply(o3, dg, o3); \
     simdgroup_multiply(o4, dg, o4); simdgroup_multiply(o5, dg, o5); simdgroup_multiply(o6, dg, o6); simdgroup_multiply(o7, dg, o7);
-kernel void flash_attn64(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]],
-                         device const float* v [[buffer(2)]], device float* o [[buffer(3)]], constant FA& p [[buffer(4)]],
-                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float Ks[32 * FLD];
-    threadgroup float Vs[32 * FLD];
-    threadgroup float Ss[4 * 8 * SLD];
-    threadgroup float Dg[4 * 64];
+template <bool BIAS>
+inline void flash64_body(device const float* q, device const float* k, device const float* v, device float* o, FA p,
+                         device const float* bias, uint hs, threadgroup float* Ks, threadgroup float* Vs,
+                         threadgroup float* Ss, threadgroup float* Dg, uint2 tg, uint tid, uint sg, uint lane) {
     uint q0 = tg.x * 32 + sg * 8;
     ulong hoff = (ulong)tg.y * 64;
     threadgroup float* S = Ss + sg * 8 * SLD;
@@ -495,6 +491,8 @@ kernel void flash_attn64(device const float* q [[buffer(0)]], device const float
     simdgroup_float8x8 o0(0.f), o1(0.f), o2(0.f), o3(0.f), o4(0.f), o5(0.f), o6(0.f), o7(0.f);
     simdgroup_float8x8 kt, vt, pa, dg;
     uint r = lane / 4, part = lane % 4;
+    // The bias depends only on head and key - query. Padded queries use the last row.
+    if (BIAS) bias += (ulong)tg.y * hs + p.tq - 1 - min(q0 + r, p.tq - 1);
     float m = -INFINITY, l = 0.0f;
     for (uint kb = 0; kb < p.tk; kb += 32) {
         for (uint i = tid; i < 32 * 16; i += 128) {
@@ -518,6 +516,7 @@ kernel void flash_attn64(device const float* q [[buffer(0)]], device const float
         for (uint j = 0; j < 8; j++) {
             uint col = part * 8 + j;
             x[j] = kb + col < p.tk ? S[r * SLD + col] * p.scale : -INFINITY;
+            if (BIAS && kb + col < p.tk) x[j] += bias[kb + col];
             bm = max(bm, x[j]);
         }
         bm = max(bm, simd_shuffle_xor(bm, 1));
@@ -543,6 +542,27 @@ kernel void flash_attn64(device const float* q [[buffer(0)]], device const float
     simdgroup_store(o0, os + 0, p.d); simdgroup_store(o1, os + 8, p.d); simdgroup_store(o2, os + 16, p.d); simdgroup_store(o3, os + 24, p.d);
     simdgroup_store(o4, os + 32, p.d); simdgroup_store(o5, os + 40, p.d); simdgroup_store(o6, os + 48, p.d); simdgroup_store(o7, os + 56, p.d);
 }
+
+kernel void flash_attn64(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]],
+                         device const float* v [[buffer(2)]], device float* o [[buffer(3)]], constant FA& p [[buffer(4)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float Ks[32 * FLD], Vs[32 * FLD], Ss[4 * 8 * SLD], Dg[4 * 64];
+    flash64_body<false>(q, k, v, o, p, q, 0, Ks, Vs, Ss, Dg, tg, tid, sg, lane);
+}
+
+// CLIP's causal mask (hs = 0) and T5's learned relative-position bias (hs = tq + tk - 1).
+struct T5FA { uint tq; uint tk; uint d; uint hs; float scale; uint _p0; uint _p1; uint _p2; };
+#if defined(MMA_UNITS) && !MMA_UNITS
+kernel void t5_flash64_sg(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]],
+                       device const float* v [[buffer(2)]], device float* o [[buffer(3)]], constant T5FA& p [[buffer(4)]],
+                       device const float* bias [[buffer(5)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float Ks[32 * FLD], Vs[32 * FLD], Ss[4 * 8 * SLD], Dg[4 * 64];
+    flash64_body<true>(q, k, v, o, FA{p.tq, p.tk, p.d, p.scale}, bias, p.hs, Ks, Vs, Ss, Dg, tg, tid, sg, lane);
+}
+#endif
 
 // ---- SAM's global attention (unlimited_ocr: Unlimited-OCR-2 / Unlimited-SVG) -------------------
 // flash_attn64 over q, k and v read from the qkv rows (p.sq floats apart: q at h * 64, k at

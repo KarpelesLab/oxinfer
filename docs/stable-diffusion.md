@@ -82,6 +82,13 @@ and the causal attention on f32 operands: SD 1.5's text context 0.07 -> 0.01 s (
 layer-by-layer encoder, the 20-step image 56.4 dB), SD-Turbo's OpenCLIP-H 0.10 -> 0.02 s (6.7e-4,
 58.6 dB), SDXL-Turbo's two encoders 0.19 -> 0.05 s (context 1.2e-4, pooled 2.4e-4, image 51.5 dB).
 
+On earlier Apple GPUs (M1–M4), the same CLIP and T5 plans use SIMD-group matrices.
+They keep 64-wide attention heads in f32 and apply CLIP's causal mask or T5's
+relative-position bias while computing attention. On an M3 Ultra, SD-Turbo's
+77-token CLIP pass took 10–11 ms warm across three prompts, down from 95–106 ms
+layer by layer. The relative RMS difference in the text context was 0.00060–0.00077.
+Use `OXINFER_CLIP_DEVICE_PASS=0` or `OXINFER_T5_DEVICE_PASS=0` to disable one plan.
+
 **Why FLUX.1's encoder is further off.** Against the encoder in float32 on the CPU (1024x1024,
 the same picture), stage by stage (both paths stopped after each down block and around the middle
 block in a debugging build; relative L2 of the activations):

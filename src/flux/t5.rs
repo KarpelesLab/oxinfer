@@ -227,7 +227,7 @@ impl T5Encoder {
     }
 
     /// Whether encodes run as one device pass where the device has a T5 plan (Metal with
-    /// matrix units; the default unless `OXINFER_T5_DEVICE_PASS=0`), else block by block with
+    /// matrix units or SIMD-group matrices, unless `OXINFER_T5_DEVICE_PASS=0`), else block by block with
     /// the matmuls on the device and the rest on the CPU.
     pub fn set_device_passes(&self, on: bool) {
         self.device_passes.store(on, std::sync::atomic::Ordering::Relaxed);

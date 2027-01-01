@@ -1,8 +1,8 @@
 //! Whole text-encoder passes on Metal: T5 v1.1 ([`T5Session`], `crate::flux::t5`) and CLIP
 //! ([`ClipSession`], `crate::sd::clip`). The residual stream stays in f32 device rows for all
-//! blocks; the projections run on the matrix-unit GEMMs of the diffusion-transformer plans
+//! blocks; the projections run on the matrix-unit or SIMD-group GEMMs of the diffusion-transformer plans
 //! (scaled half inputs; any weight format they take: bf16, q8 / q4, GGUF blocks); attention runs
-//! on f32 operands with an additive bias over key - query (`t5_flash64` in `metal_dit_mma.metal`:
+//! on f32 operands with an additive bias over key - query (`t5_flash64` or `t5_flash64_sg`:
 //! T5's relative-position bias, CLIP's causal mask); the norms, activations and residual adds are
 //! row kernels. One submission per encode, read back once.
 
@@ -14,6 +14,7 @@ use crate::gpu::dit::{ClipModel, ClipSession, Lin, T5Model, T5Session};
 struct Pipes {
     rms: Id,
     flash: Id,
+    simd: bool,
     ln: Id,
     act: Id,
     res: Id,
@@ -70,14 +71,15 @@ struct Cln {
 
 impl MetalBackend {
     fn text_session(&'static self) -> Option<MetalText> {
-        self.mma().filter(|m| m.units)?;
+        let mma = self.mma()?;
         let pipe = |n: &str| self.named_pipeline(n);
         Some(MetalText {
             be: self,
             f: Fns::new(self),
             p: Pipes {
                 rms: pipe("dit_rms_mod")?,
-                flash: pipe("t5_flash64")?,
+                flash: pipe(if mma.units { "t5_flash64" } else { "t5_flash64_sg" })?,
+                simd: !mma.units,
                 ln: pipe("clip_ln")?,
                 act: pipe("clip_act_half")?,
                 res: pipe("clip_res_add")?,
@@ -180,9 +182,9 @@ fn put(consts: &mut Vec<f32>, v: &[f32]) -> usize {
 
 /// Attention over the t rows of Q, K, V (heads of 64) into Att.
 #[allow(clippy::too_many_arguments)]
-fn attend(e: &FastEnc, pipe: Id, ids: &[Id; NTBUF], t: usize, d: usize, bias: (Id, usize), hs: usize, scale: f32) {
+fn attend(e: &FastEnc, p: &Pipes, ids: &[Id; NTBUF], t: usize, d: usize, bias: (Id, usize), hs: usize, scale: f32) {
     let id = |b: T| ids[b as usize];
-    e.pipe(pipe);
+    e.pipe(p.flash);
     e.buf(id(T::Q), 0, 0);
     e.buf(id(T::K), 0, 1);
     e.buf(id(T::V), 0, 2);
@@ -200,19 +202,20 @@ fn attend(e: &FastEnc, pipe: Id, ids: &[Id; NTBUF], t: usize, d: usize, bias: (I
     );
     e.buf(bias.0, bias.1, 5);
     if !super::skip_op("att") {
-        e.dispatch((t.div_ceil(64), d / 64), 128);
+        e.dispatch((t.div_ceil(if p.simd { 32 } else { 64 }), d / 64), 128);
     }
     e.barrier();
 }
 
 /// GEMM tiles of the encoder's projections: `OXINFER_T5_TILE=dense|mid|small` (128-, 64-, 32-token
 /// tiles; default by row count).
-fn tile_for(rows: usize) -> (Tile, usize) {
+fn tile_for(rows: usize, simd: bool) -> (Tile, usize) {
     match std::env::var("OXINFER_T5_TILE").as_deref() {
         Ok("dense") => (Tile::Dense, MMA_TM),
         Ok("mid") => (Tile::Mid, MMA_TM_S * 2),
         Ok("small") => (Tile::Small, MMA_TM_S),
-        _ if rows <= 512 => (Tile::Mid, MMA_TM_S * 2),
+        _ if simd && rows <= 128 => (Tile::Small, MMA_TM_S),
+        _ if simd || rows <= 512 => (Tile::Mid, MMA_TM_S * 2),
         _ => (Tile::Dense, MMA_TM),
     }
 }
@@ -222,7 +225,14 @@ fn tile_for(rows: usize) -> (Tile, usize) {
 #[allow(clippy::too_many_arguments)]
 fn gemm(e: &FastEnc, be: &MetalBackend, l: &Lin, x: Xh, rows: usize, y: (Id, usize), ldy: usize, add: bool, tile: (Tile, usize)) {
     let mw = l.dev.downcast_ref::<MetalWeight>().unwrap();
-    let (pipe, tn) = be.mma_pipe(&l.w, mw.offsets.is_some(), l.n_out, l.n_in, tile.0).unwrap();
+    let mma = be.mma.as_ref().unwrap();
+    // The 128-output SIMD-group kernel processes two 64-output tiles in series.
+    // A 77-token CLIP pass needs both in flight (M3 Ultra, 17.1 -> 10.3 ms).
+    let (pipe, tn) = if !mma.units && tile.0 == Tile::Small && matches!(l.w, WeightRef::Bf16(_)) {
+        (mma.bf_s[0], 64)
+    } else {
+        be.mma_pipe(&l.w, mw.offsets.is_some(), l.n_out, l.n_in, tile.0).unwrap()
+    };
     let (_, elem_bytes, scale_bytes) = format_index(&l.w);
     let s_off = match &l.w {
         WeightRef::Gguf(m) => gguf_s_off(m, mw),
@@ -281,13 +291,12 @@ impl T5Session for MetalText {
                 && b.ln1.len() == d
                 && b.ln2.len() == d
         });
-        let tile = tile_for(t);
+        let tile = tile_for(t, self.p.simd);
         let lins = m.blocks.iter().flat_map(|b| [&b.q, &b.k, &b.v, &b.o, &b.wi[0], &b.wi[1], &b.wo]);
         if !shapes_ok || m.final_ln.len() != d || !f.is_multiple_of(4) || !all_runnable(be, lins, tile.0) {
             return false;
         }
-        // Whole tiles of the largest kind (the attention and the row kernels read t rows only).
-        let rows = t.next_multiple_of(MMA_TM);
+        let rows = t.next_multiple_of(if self.p.simd { tile.1 } else { MMA_TM });
         let mut consts: Vec<f32> = Vec::with_capacity((2 * m.blocks.len() + 1) * d + bias.len() + 64 * (2 * m.blocks.len() + 2));
         let lns: Vec<[usize; 2]> = m
             .blocks
@@ -349,7 +358,7 @@ impl T5Session for MetalText {
                 }
                 e.barrier();
                 // T5: unscaled scores.
-                attend(e, p.flash, &ids, t, d, (cst, bo), 2 * t - 1, 1.0);
+                attend(e, p, &ids, t, d, (cst, bo), 2 * t - 1, 1.0);
                 en.to_half((id(T::Att), 0), d, d, t, xh);
                 if !skip("o") {
                     gm(e, &b.o, (id(T::H), 0), d, true);
@@ -404,12 +413,12 @@ impl ClipSession for MetalText {
                 && has(&b.fc2, d, f)
                 && b.ln1.iter().chain(&b.ln2).all(|v| v.len() == d)
         });
-        let tile = tile_for(t);
+        let tile = tile_for(t, self.p.simd);
         let lins = m.blocks.iter().flat_map(|b| [&b.q, &b.k, &b.v, &b.o, &b.fc1, &b.fc2]);
         if !shapes_ok || m.final_ln.iter().any(|v| v.len() != d) || !f.is_multiple_of(4) || !all_runnable(be, lins, tile.0) {
             return false;
         }
-        let rows = t.next_multiple_of(MMA_TM);
+        let rows = t.next_multiple_of(if self.p.simd { tile.1 } else { MMA_TM });
         let mut consts: Vec<f32> = Vec::new();
         // Per block: ln1 w, b, ln2 w, b, then the biases of q, k, v, o, fc1, fc2.
         let offs: Vec<[usize; 10]> = m
@@ -510,7 +519,7 @@ impl ClipSession for MetalText {
                 add_bias(e, T::K, d, o[5]);
                 add_bias(e, T::V, d, o[6]);
                 e.barrier();
-                attend(e, p.flash, &ids, t, d, (cst, mo), 0, scale);
+                attend(e, p, &ids, t, d, (cst, mo), 0, scale);
                 en.to_half((id(T::Att), 0), d, d, t, xh);
                 gm(e, &b.o, (id(T::Att), 0), d);
                 e.barrier();
@@ -543,5 +552,68 @@ impl ClipSession for MetalText {
             unsafe { par_copy(pv.as_mut_ptr(), self.host(T::Pen), t * d) };
         }
         true
+    }
+}
+
+/// The shared flash pass on 64-wide heads, with both kinds of position bias. Include
+/// partial final query and key tiles and more than one head for the bias stride.
+#[test]
+fn text_attention_matches_reference() {
+    let Ok(be) = MetalBackend::new() else { return };
+    let be: &'static MetalBackend = Box::leak(Box::new(be));
+    if be.mma().is_none() {
+        return;
+    }
+    let mut session = be.text_session().unwrap();
+    let (d, heads) = (128, 2);
+    let mut seed = 37u64;
+    let mut random = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 40) as f32 / (1u64 << 23) as f32 - 1.
+    };
+    for (t, causal) in [(77usize, true), (129, false), (1, true)] {
+        let (hs, scale) = if causal { (0, 0.125) } else { (2 * t - 1, 1.0) };
+        let bias: Vec<f32> = if causal {
+            (0..2 * t - 1).map(|i| if i < t { 0. } else { f32::NEG_INFINITY }).collect()
+        } else {
+            (0..hs * heads).map(|_| 2.0 * random()).collect()
+        };
+        let rows = t.next_multiple_of(MMA_TM);
+        let [q, k, v] = std::array::from_fn(|_| (0..rows * d).map(|_| random()).collect::<Vec<_>>());
+        assert!(session.prepare(rows, d, d, 1, &bias, &q, t, false));
+        for (buf, data) in [(T::Q, &q), (T::K, &k), (T::V, &v)] {
+            // SAFETY: prepare sized each buffer to rows * d floats. The device is idle.
+            unsafe { par_copy(session.host(buf), data.as_ptr(), data.len()) };
+        }
+        let ids = session.ids();
+        let (ok, _) = run_concurrent(be, &session.f, std::slice::from_ref(&(0..1)), |e, _| {
+            attend(e, &session.p, &ids, t, d, (ids[T::Consts as usize], 0), hs, scale);
+        });
+        assert!(ok);
+        // SAFETY: the completed pass wrote t rows of d floats.
+        let out = unsafe { std::slice::from_raw_parts(session.host(T::Att), t * d) };
+        for i in 0..t {
+            for h in 0..heads {
+                let row = i * d + h * 64;
+                let mut scores = (0..t)
+                    .map(|j| {
+                        let key = j * d + h * 64;
+                        let dot: f32 = (0..64).map(|c| q[row + c] * k[key + c]).sum();
+                        dot * scale + bias[hs * h + (t - 1 - i) + j]
+                    })
+                    .collect::<Vec<_>>();
+                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                scores.iter_mut().for_each(|s| *s = (*s - max).exp());
+                let sum = scores.iter().sum::<f32>();
+                for c in 0..64 {
+                    let expect = scores.iter().enumerate().map(|(j, s)| s * v[j * d + h * 64 + c]).sum::<f32>() / sum;
+                    assert!(
+                        (out[row + c] - expect).abs() < 2e-5,
+                        "t={t} i={i} h={h} c={c}: {} vs {expect}",
+                        out[row + c]
+                    );
+                }
+            }
+        }
     }
 }

@@ -24,7 +24,6 @@ kernel void dit_flash128_hilo(device const half* q [[buffer(0)]], device const h
 // f32 output; the online softmax of flash_attn128_body. One threadgroup (4 SIMD-groups) per 64
 // queries of one head.
 #if MMA_UNITS
-struct T5FA { uint tq; uint tk; uint d; uint hs; float scale; uint _p0; uint _p1; uint _p2; };
 kernel void t5_flash64(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]],
                        device const float* v [[buffer(2)]], device float* o [[buffer(3)]], constant T5FA& p [[buffer(4)]],
                        device const float* bias [[buffer(5)]],
