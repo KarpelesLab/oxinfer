@@ -1,6 +1,7 @@
 //! LoRA files merged into the UNet and text-encoder weights at load. Every targeted weight becomes
 //! `W + scale * alpha / rank * up @ down` in f32 before it is converted to bf16, so a merged model
-//! runs exactly like the base one, on the CPU and on the GPU backends.
+//! runs exactly like the base one, on the CPU and on the GPU backends. Rank-stabilized PEFT
+//! adapters (`use_rslora`) divide by `sqrt(rank)` instead of `rank`.
 //!
 //! Two key layouts are read:
 //! - kohya / A1111: `lora_unet_<module path with _>.lora_down.weight`, `.lora_up.weight` and
@@ -117,9 +118,18 @@ struct Module {
     alpha: Option<String>,
     /// The alpha from a PEFT `lora_adapter_metadata` header, for files without `.alpha` keys.
     meta_alpha: Option<f32>,
+    rank_stabilized: bool,
     /// 0 not looked up yet, 1 matches nothing, 2 tied to a base weight.
     state: AtomicU8,
     applied: AtomicBool,
+}
+
+impl Module {
+    fn strength(&self, scale: f32, rank: usize, alpha: Option<f32>) -> f32 {
+        let rank = rank as f32;
+        let alpha = alpha.or(self.meta_alpha).unwrap_or(rank);
+        scale * alpha / if self.rank_stabilized { rank.sqrt() } else { rank }
+    }
 }
 
 struct File {
@@ -169,20 +179,48 @@ fn target(prefix: &str) -> (Part, String, bool) {
     (part, path, false)
 }
 
-/// The alpha PEFT recorded for module `path` in a diffusers `lora_adapter_metadata` header: the
-/// matching `alpha_pattern` entry, else `lora_alpha`.
-fn peft_alpha(meta: &serde_json::Value, section: &str, path: &str) -> Option<f32> {
-    if let Some(pats) = meta.get(format!("{section}.alpha_pattern")).and_then(|v| v.as_object()) {
-        for (pat, v) in pats {
-            // PEFT's rule: `(.*\.)?(pattern)$` matched from the start of the module name.
-            if let Ok(re) = regex::Regex::new(&format!(r"^(.*\.)?({pat})$"))
-                && re.is_match(path)
-            {
-                return v.as_f64().map(|a| a as f32);
+/// Read PEFT settings for each component of one file. Diffusers headers use flattened
+/// keys (`unet.lora_alpha`) or nested objects (`{"unet":{"lora_alpha":...}}`).
+fn peft_metadata(meta: &serde_json::Value, modules: &mut [Module], targets: &[(Part, String, bool)]) {
+    for part in [Part::Unet, Part::Text, Part::Text2] {
+        let section = part.section();
+        let get = |k: &str| meta.get(format!("{section}.{k}")).or_else(|| meta.get(section)?.get(k));
+        let alpha = get("lora_alpha").and_then(|v| v.as_f64()).map(|a| a as f32);
+        let rs = get("use_rslora").and_then(|v| v.as_bool()).unwrap_or(false);
+        let patterns = get("alpha_pattern").and_then(|v| v.as_object()).filter(|p| !p.is_empty());
+        let mut pending = Vec::new();
+        for (m, (p, path, _)) in modules.iter_mut().zip(targets) {
+            if *p != part {
+                continue;
+            }
+            m.rank_stabilized = rs;
+            if m.alpha.is_none() {
+                m.meta_alpha = alpha;
+                if patterns.is_some() {
+                    pending.push((path, m));
+                }
             }
         }
+        let Some(patterns) = patterns else { continue };
+        // PEFT takes the first matching suffix. Compile each regex once across all layers,
+        // then release it before the next one, even for large pattern lists.
+        for (pat, v) in patterns {
+            if pending.is_empty() {
+                break;
+            }
+            let Ok(re) = regex::Regex::new(&format!(r"^(.*\.)?({pat})$")) else {
+                continue;
+            };
+            pending.retain_mut(|(path, m)| {
+                if re.is_match(path) {
+                    m.meta_alpha = v.as_f64().map(|a| a as f32);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
     }
-    meta.get(format!("{section}.lora_alpha")).and_then(|v| v.as_f64()).map(|a| a as f32)
 }
 
 impl Loras {
@@ -213,20 +251,18 @@ impl Loras {
                 };
                 *slot = Some(k.clone());
             }
-            for (prefix, mut m) in by_prefix {
+            let start = modules.len();
+            for (prefix, m) in by_prefix {
                 if m.down.is_none() || m.up.is_none() {
                     // An alpha without its pair belongs to an unsupported module kind.
                     odd.extend([m.down, m.up, m.alpha].into_iter().flatten());
                     continue;
                 }
-                let (part, path, kohya) = target(&prefix);
-                if let Some(meta) = &meta
-                    && m.alpha.is_none()
-                {
-                    m.meta_alpha = peft_alpha(meta, part.section(), &path);
-                }
-                targets.push((part, path, kohya));
+                targets.push(target(&prefix));
                 modules.push(m);
+            }
+            if let Some(meta) = &meta {
+                peft_metadata(meta, &mut modules[start..], &targets[start..]);
             }
             odd.sort();
             unsupported.push(odd);
@@ -391,10 +427,10 @@ impl Patches {
             let up = f.t.f32(m.up.as_ref().unwrap())?;
             let rank = down.len() / rest;
             let alpha = match &m.alpha {
-                Some(a) => f.t.f32(a)?.first().copied().unwrap_or(rank as f32),
-                None => m.meta_alpha.unwrap_or(rank as f32),
+                Some(a) => f.t.f32(a)?.first().copied(),
+                None => None,
             };
-            let s = f.scale * alpha / rank as f32;
+            let s = m.strength(f.scale, rank, alpha);
             add_update(w, rest, rank, &up, &down, s);
             m.applied.store(true, Ordering::Relaxed);
         }
@@ -452,6 +488,38 @@ mod tests {
                     assert_eq!(got[i].to_bits(), v.to_bits(), "{rows}x{cols} rank {rank} at {i}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn peft_strengths_are_component_specific() {
+        let meta = serde_json::json!({
+            "unet": {
+                "lora_alpha": 6, "use_rslora": true,
+                "alpha_pattern": { "[": 30, "attn.to_[qv]": 8, "to_q": 12 },
+            },
+            "text_encoder.lora_alpha": 16,
+            "text_encoder.alpha_pattern": { "to_q": 4 },
+            "text_encoder_2.use_rslora": true,
+        });
+        let targets = [
+            "unet.block.attn.to_q",
+            "unet.attn.to_v",
+            "unet.attn.to_k",
+            "text_encoder.attn.to_q",
+            "text_encoder.attn.to_k",
+            "text_encoder_2.attn.to_k",
+            "unet.attn.to_q",
+        ]
+        .map(target);
+        let mut modules = targets.each_ref().map(|_| Module::default());
+        modules[6].alpha = Some("unet.attn.to_q.alpha".into());
+        peft_metadata(&meta, &mut modules, &targets);
+        // Rank 4: UNet and text encoder 2 use sqrt(4), text encoder 1 uses 4.
+        // Invalid patterns are ignored, the first matching pattern wins, and explicit
+        // alpha tensors take precedence without disabling rank stabilization.
+        for (m, want) in modules.iter().zip([2.0, 2.0, 1.5, 0.5, 2.0, 1.0, 0.75]) {
+            assert_eq!(m.strength(0.5, 4, m.alpha.as_ref().map(|_| 3.0)), want);
         }
     }
 
