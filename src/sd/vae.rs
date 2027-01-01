@@ -34,15 +34,15 @@ impl MidAttn {
     /// `x += attn(norm(x))` over the `n` pixels.
     fn forward(&self, x: &mut [f32], n: usize) {
         let pre = Pre::Group(&self.norm, false);
-        let (q, k, v) = if self.q.on_device(n) {
-            (
+        let [q, k, v] = if self.q.on_device(n) {
+            [
                 self.q.forward_pre(x, n, pre),
                 self.k.forward_pre(x, n, pre),
                 self.v.forward_pre(x, n, pre),
-            )
+            ]
         } else {
             let y = pre.apply(x, n);
-            (self.q.forward(&y, n), self.k.forward(&y, n), self.v.forward(&y, n))
+            Linear::projections([&self.q, &self.k, &self.v], &y, n)
         };
         let c = self.q.n_out;
         // In query chunks (a 1 GB score matrix at 1024x1024 otherwise).

@@ -537,33 +537,38 @@ impl Linear {
         self.forward_untimed(x, rows)
     }
 
-    /// CLIP projects the same normalized rows three times. Share the CPU
-    /// activation pack and let each matmul job apply its own slice of bias.
-    pub(super) fn qkv(q: &Self, k: &Self, v: &Self, x: &[f32], rows: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        let layers = [q, k, v];
-        if rows > 256
+    /// Attention projects the same rows two or three times. Pack them once
+    /// on CPU and apply any biases in the matmul jobs. Leave large images
+    /// on the pointwise path, which can avoid packing the frame entirely.
+    pub(super) fn projections<const N: usize>(layers: [&Self; N], x: &[f32], rows: usize) -> [Vec<f32>; N] {
+        let n_in = layers[0].n_in;
+        if rows >= 4096
             || crate::gpu::active().is_some()
             || layers
                 .iter()
-                .any(|l| l.n_in != q.n_in || l.lo.is_some() || l.b.as_ref().is_some_and(|b| b.len() != l.n_out))
+                .any(|l| l.n_in != n_in || l.lo.is_some() || l.b.as_ref().is_some_and(|b| b.len() != l.n_out))
         {
-            return (q.forward(x, rows), k.forward(x, rows), v.forward(x, rows));
+            return layers.map(|l| l.forward(x, rows));
         }
         let _t = timing::start(timing::LINEAR);
-        let [mut q_out, mut k_out, mut v_out] = layers.map(|l| vec![0.; rows * l.n_out]);
-        let mut jobs = [
-            (&q.w, q.n_out, q_out.as_mut_slice()),
-            (&k.w, k.n_out, k_out.as_mut_slice()),
-            (&v.w, v.n_out, v_out.as_mut_slice()),
-        ];
-        crate::model::linear_multi_post(&mut jobs, q.n_in, x, rows, &|j, _, start, values| {
-            if let Some(bias) = &layers[j].b {
-                for (o, &add) in values.iter_mut().zip(&bias[start..]) {
-                    *o += add;
+        let mut out = layers.map(|l| vec![0.; rows * l.n_out]);
+        let mut jobs: Vec<_> = layers
+            .iter()
+            .zip(&mut out)
+            .map(|(l, y)| (&l.w, l.n_out, y.as_mut_slice()))
+            .collect();
+        if layers.iter().all(|l| l.b.is_none()) {
+            crate::model::linear_multi(&mut jobs, n_in, x, rows);
+        } else {
+            crate::model::linear_multi_post(&mut jobs, n_in, x, rows, &|j, _, start, values| {
+                if let Some(bias) = &layers[j].b {
+                    for (o, &add) in values.iter_mut().zip(&bias[start..]) {
+                        *o += add;
+                    }
                 }
-            }
-        });
-        (q_out, k_out, v_out)
+            });
+        }
+        out
     }
 
     fn forward_untimed(&self, x: &[f32], rows: usize) -> Vec<f32> {
@@ -2301,7 +2306,7 @@ mod tests {
     }
 
     #[test]
-    fn clip_qkv_matches_separate_projections_with_bias_and_split_weights() {
+    fn attention_projections_match_separate_jobs_with_bias_and_split_weights() {
         crate::gpu::on_cpu(|| {
             let mut rng = Rng::new(734);
             let (cin, cout) = (128, 96);
@@ -2309,10 +2314,10 @@ mod tests {
             let kw = rng.normals(cin * cout);
             let k = Linear::from_parts(&kw, cout, cin, None).unwrap();
             let v = Linear::from_parts(&rng.normals(cin * cout), cout, cin, Some(rng.normals(cout))).unwrap();
-            let x = rng.normals(77 * cin);
+            let x = rng.normals(1024 * cin);
             let check = |k: &Linear, t| {
                 let input = &x[..t * cin];
-                let (a, b, c) = Linear::qkv(&q, k, &v, input, t);
+                let [a, b, c] = Linear::projections([&q, k, &v], input, t);
                 for (l, got) in [(&q, a), (k, b), (&v, c)] {
                     for (actual, expected) in got.iter().zip(l.forward(input, t)) {
                         assert_eq!(actual.to_bits(), expected.to_bits());
@@ -2321,6 +2326,12 @@ mod tests {
             };
             check(&k, 1);
             check(&k, 77);
+            check(&k, 1024);
+            let u = Linear::from_parts(&rng.normals(cin * 64), 64, cin, None).unwrap();
+            let input = &x[..77 * cin];
+            let [keys, values] = Linear::projections([&k, &u], input, 77);
+            assert_eq!(keys, k.forward(input, 77));
+            assert_eq!(values, u.forward(input, 77));
             check(&k.with_residual(&kw).unwrap(), 77);
         });
     }

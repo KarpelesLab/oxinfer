@@ -501,7 +501,7 @@ impl ClipText {
     fn layer_masked(&self, l: &Layer, x: &mut [f32], t: usize, key_bias: Option<&[f32]>) {
         let h = self.hidden;
         let y = l.ln1.forward(x, t);
-        let (q, k, v) = Linear::qkv(&l.q, &l.k, &l.v, &y, t);
+        let [q, k, v] = Linear::projections([&l.q, &l.k, &l.v], &y, t);
         let a = match key_bias {
             Some(kb) => attention_key_bias(&q, &k, &v, t, self.heads, h / self.heads, kb),
             None => attention(&q, &k, &v, t, t, self.heads, h / self.heads, true),

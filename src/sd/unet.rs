@@ -102,7 +102,7 @@ impl Resnet {
 }
 
 /// A cross-attention's keys and values of one text context.
-type TextKv = (Vec<f32>, Vec<f32>);
+type TextKv = [Vec<f32>; 2];
 
 /// Each entry owns its cross-attention projections, one per block in pass
 /// order. A running pass keeps its entry even when another caller clears or
@@ -158,13 +158,14 @@ impl Attn {
             }
         } else {
             let xn = pre.apply(x, n);
-            q = self.q.forward(&xn, n);
-            if text.is_none() {
-                (k, v) = (self.k.forward(&xn, n), self.v.forward(&xn, n));
+            if text.is_some() {
+                q = self.q.forward(&xn, n);
+            } else {
+                [q, k, v] = Linear::projections([&self.q, &self.k, &self.v], &xn, n);
             }
         }
         let (k, v) = match text {
-            Some(t) => (&t.0, &t.1),
+            Some([tk, tv]) => (tk, tv),
             None => (&k, &v),
         };
         let d = self.q.n_out;
@@ -195,7 +196,7 @@ impl<'a> TextCtx<'a> {
         self.slots
             .next()
             .expect("one text slot per block")
-            .get_or_init(|| (a.k.forward(self.x, self.m), a.v.forward(self.x, self.m)))
+            .get_or_init(|| Linear::projections([&a.k, &a.v], self.x, self.m))
     }
 }
 
@@ -970,8 +971,8 @@ mod tests {
             let cached = second.context().next_kv(a);
             let original = pass.next_kv(a);
             assert_ne!(original, cached);
-            assert_eq!(original.0, a.k.forward(&prompt(1.), 3));
-            assert_eq!(cached.1, a.v.forward(&prompt(2.), 3));
+            assert_eq!(original[0], a.k.forward(&prompt(1.), 3));
+            assert_eq!(cached[1], a.v.forward(&prompt(2.), 3));
             assert!(std::ptr::eq(second.context().next_kv(a), cached));
 
             for i in 0..TEXTS_KEPT {
