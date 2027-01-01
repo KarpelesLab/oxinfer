@@ -1270,9 +1270,10 @@ impl<'a> Loader<'a, '_> {
     }
 
     pub fn lin(&self, full: &str, n_out: usize, n_in: usize) -> Result<Lin<'a>> {
-        // MLX Qwen4 keeps the dense projections and head in eight bits.
-        // Use their decoded BF16 values without a second Q4 quantization.
-        let q = if self.cfg.is_exp() && self.files.mlx(full).is_some_and(|m| m.bits == 8) {
+        // Mixed-width MLX checkpoints (Qwen4, Ajax) keep some projections
+        // in eight bits, including the head. Preserve those values even
+        // when the whole checkpoint defaults to Q4.
+        let q = if self.files.mlx(full).is_some_and(|m| m.bits == 8) {
             Quant::Bf16
         } else {
             self.quant
@@ -1283,7 +1284,11 @@ impl<'a> Loader<'a, '_> {
     /// An RMSNorm weight of `n` as applied (`1 + w` when zero-centered), read in f32 (GGUF stores
     /// norms as f32 with the 1 folded in).
     pub fn norm(&self, full: &str, n: usize) -> Result<Vec<f32>> {
-        Ok(norm_weight(self.getf(full, &[n])?, self.cfg.zero_centered_norm))
+        // MLX-LM / MLX-VLM fold the 1 into Qwen3.5's RMSNorm weights.
+        // Use the source of this layer: an HF MTP sidecar on an MLX
+        // backbone still carries zero-centered weights.
+        let folded = self.files.is_mlx() && self.cfg.attn_output_gate && !self.cfg.is_exp();
+        Ok(norm_weight(self.getf(full, &[n])?, self.cfg.zero_centered_norm && !folded))
     }
 
     /// The gated MLP under `p`: `gate_proj` / `up_proj` / `down_proj`, or a fused `gate_up_proj`

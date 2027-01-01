@@ -815,6 +815,8 @@ impl<'a> Qwen35Tower<'a> {
             "model.visual."
         } else if files.has("visual.patch_embed.proj.weight") {
             "visual."
+        } else if files.is_mlx() && files.has("model.vision_tower.patch_embed.proj.weight") {
+            "model.vision_tower."
         } else {
             bail!("the checkpoint has no vision tower (model.visual.*)");
         };

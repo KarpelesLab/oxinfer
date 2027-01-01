@@ -60,6 +60,10 @@ fn mlx_canonical(n: &str) -> String {
         }
         return format!("model.language_model.{r}");
     }
+    // Per-module overrides name the head without its tensor suffix.
+    if n == "language_model.lm_head" {
+        return "lm_head".into();
+    }
     if let Some(r) = n.strip_prefix("language_model.lm_head.") {
         return format!("lm_head.{r}");
     }

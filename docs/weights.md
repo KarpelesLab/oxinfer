@@ -754,6 +754,21 @@ formats. The MLX names (`language_model.model.*`,
 `vision_tower.*`) map to the transformers ones, and channels-last
 convolution weights are permuted back.
 
+Qwen's 8-bit MLX linear layers, including the output head, expand to
+BF16 in memory to preserve their precision. Budget two bytes per
+expanded weight. Mixed-width checkpoints retain the 4-bit matrices
+in affine Q4. The Qwen3.5 loader uses MLX's already shifted RMSNorm
+weights on the backbone and applies the shift to zero-centered
+weights in a separate Hugging Face MTP file. [MLX LoRA adapters](lora.md#mlx-adapters)
+can be loaded directly on the same models.
+
+On an M3 Ultra with Metal, both Ajax-9B MLX releases with the bundled
+rank-32 adapter returned the same top ten token IDs as `mlx-vlm==0.8.6`
+for the raw prompt `The capital of France is`. Across the 248,320
+last-token logits the mean absolute differences were 0.0188 (4-bit)
+and 0.0152 (8-bit). The corresponding KL divergences from the MLX
+distributions were 0.000260 and 0.000128.
+
 ```sh
 ./target/release/oxinfer --model mlx-community/gemma-4-e2b-it-4bit -p "Hello"
 ./target/release/oxinfer --model mlx-community/gemma-4-e2b-it-4bit --audio clip.wav -p "Transcribe this."

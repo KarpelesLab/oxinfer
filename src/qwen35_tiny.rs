@@ -1041,6 +1041,70 @@ mod tests {
     use crate::safetensors::ModelFiles;
     use crate::sampler::{Sampler, argmax};
 
+    #[test]
+    fn mlx_qwen35_preserves_norms_and_8bit_linears_beside_a_pt_draft() -> anyhow::Result<()> {
+        use crate::model::Weight;
+        use crate::qwen::Loader;
+        use serde_json::json;
+        let dir = crate::testdir::TestDir::new("mlx-qwen35");
+        super::write(&dir, false, true)?;
+        let cfg = QwenConfig::load(&dir)?;
+        let pt = ModelFiles::open(&dir, true)?;
+        let mtp_name = "mtp.norm.weight";
+        let draft = Loader {
+            cfg: &cfg,
+            files: &pt,
+            quant: Quant::Bf16,
+        };
+        let delta = pt.f32(mtp_name)?;
+        assert_eq!(draft.norm(mtp_name, delta.len())?, delta.iter().map(|v| 1. + v).collect::<Vec<_>>());
+
+        // MLX-VLM already applied the offset, and packed the head at
+        // eight bits even though the other weights are four-bit.
+        let head = "language_model.lm_head";
+        let header = json!({
+            "__metadata__": { "format": "mlx" },
+            "language_model.model.norm.weight": {"dtype":"BF16","shape":[2],"data_offsets":[0,4]},
+            "language_model.lm_head.weight": {"dtype":"U32","shape":[1,16],"data_offsets":[4,68]},
+            "language_model.lm_head.scales": {"dtype":"BF16","shape":[1,1],"data_offsets":[68,70]},
+            "language_model.lm_head.biases": {"dtype":"BF16","shape":[1,1],"data_offsets":[70,72]},
+        });
+        let h = serde_json::to_vec(&header)?;
+        let mut file = (h.len() as u64).to_le_bytes().to_vec();
+        file.extend(h);
+        let bf16 = |x| half::bf16::from_f32(x).to_bits().to_le_bytes();
+        file.extend(bf16(0.75));
+        file.extend(bf16(1.25));
+        file.extend(0u8..64);
+        file.extend(bf16(0.5));
+        file.extend(bf16(-1.));
+        let mlx_dir = dir.join("mlx");
+        std::fs::create_dir(&mlx_dir)?;
+        std::fs::write(mlx_dir.join("model.safetensors"), file)?;
+        std::fs::write(
+            mlx_dir.join("config.json"),
+            json!({
+                "model_type":"qwen3_5", "quantization":{"bits":4, "group_size":64, (head):{"bits":8}}
+            })
+            .to_string(),
+        )?;
+        let mlx = ModelFiles::open(&mlx_dir, true)?;
+        let ld = Loader {
+            cfg: &cfg,
+            files: &mlx,
+            quant: Quant::Q4,
+        };
+        assert_eq!(ld.norm("model.language_model.norm.weight", 2)?, [0.75, 1.25]);
+        let layer = ld.lin("lm_head.weight", 1, 64)?;
+        let Weight::Bf16(w, _) = &layer.w else {
+            panic!("8-bit MLX head was requantized")
+        };
+        for (i, &v) in w.iter().enumerate() {
+            assert_eq!(half::bf16::from_bits(v).to_f32(), i as f32 * 0.5 - 1.);
+        }
+        Ok(())
+    }
+
     fn load(tag: &str, moe: bool, mtp: bool) -> (&'static QwenModel<'static>, &'static ModelFiles) {
         let dir = crate::testdir::path(&format!("q35-tiny-{tag}"));
         super::write(&dir, moe, mtp).unwrap();
