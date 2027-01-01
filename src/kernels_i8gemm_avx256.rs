@@ -4,6 +4,7 @@
 //! and the input's +128 bias are the same as on AVX-512.
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::{QBLOCK, R, T, Tile};
+use crate::kernels::simd::transpose8;
 use std::arch::x86_64::*;
 
 #[target_feature(enable = "avx2,fma")]
@@ -31,7 +32,7 @@ pub(super) unsafe fn quantize_group<const NP: usize>(
         let r = _mm_max_ps(r, _mm_permute_ps::<0xee>(r));
         _mm_cvtss_f32(_mm_max_ps(r, _mm_permute_ps::<0xb1>(r)))
     };
-    let mut quads = [[[0u32; 8]; T]; NP];
+    let mut quads = [[zero; T]; NP];
     for b in blocks {
         for c in 0..tokens {
             let src = x.add(c * n_in + b * 32);
@@ -74,7 +75,7 @@ pub(super) unsafe fn quantize_group<const NP: usize>(
                 let b = _mm256_packs_epi32(ints[2], ints[3]);
                 let packed = _mm256_packs_epi16(a, b);
                 let v = _mm256_permutevar8x32_epi32(packed, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
-                _mm256_storeu_si256(quad[c].as_mut_ptr().cast(), _mm256_xor_si256(v, _mm256_set1_epi8(-128)));
+                quad[c] = _mm256_castsi256_ps(_mm256_xor_si256(v, _mm256_set1_epi8(-128)));
             }
         }
         for c in tokens..T {
@@ -89,11 +90,14 @@ pub(super) unsafe fn quantize_group<const NP: usize>(
                 *h.add(T * (2 * b + 1) + c) = 0.;
             }
         }
+        // Transpose four-byte words as opaque lanes. Each eight-token
+        // half is now ready for the kernel's 256-bit input loads.
         for (p, quad) in quads.iter().enumerate() {
-            let dst = q.add((b * NP + p) * T * QBLOCK).cast::<u32>();
-            for j in 0..8 {
-                for c in 0..T {
-                    *dst.add(j * T + c) = quad[c][j];
+            let dst = q.add((b * NP + p) * T * QBLOCK).cast::<f32>();
+            for c in [0, 8] {
+                let row = std::array::from_fn(|i| quad[c + i]);
+                for (j, v) in transpose8(row).into_iter().enumerate() {
+                    _mm256_storeu_ps(dst.add(j * T + c), v);
                 }
             }
         }
@@ -193,11 +197,32 @@ pub(super) unsafe fn kern<const NP: usize, const S16: bool, const MIN: bool>(
         }
     }
 }
+
+/// Convert 8-row x 16-token accumulators back to contiguous output
+/// rows. The scratch tile is padded along both axes. The destination
+/// may be an unaligned subrange assigned to one worker.
+#[target_feature(enable = "avx2")]
 pub(super) unsafe fn store_rows(acc: &[f32], y: *mut f32, n_out: usize, rows: usize, tokens: usize) {
     let ng = tokens.div_ceil(T);
-    for c in 0..tokens {
-        for r in 0..rows {
-            *y.add(c * n_out + r) = acc[((r / R * ng + c / T) * R + r % R) * T + c % T];
+    let nrg = rows.div_ceil(R);
+    debug_assert_eq!(acc.len(), nrg * ng * R * T);
+    for c in (0..tokens).step_by(8) {
+        let nt = (tokens - c).min(8);
+        for rg in 0..nrg {
+            let a = acc.as_ptr().add((rg * ng + c / T) * R * T + c % T);
+            let nr = (rows - rg * R).min(R);
+            let dst = y.add(c * n_out + rg * R);
+            if nt == 1 {
+                for i in 0..nr {
+                    *dst.add(i) = *a.add(i * T);
+                }
+                continue;
+            }
+            let tile = std::array::from_fn(|i| _mm256_loadu_ps(a.add(i * T)));
+            let mask = _mm256_cmpgt_epi32(_mm256_set1_epi32(nr as i32), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+            for (i, v) in transpose8(tile).into_iter().take(nt).enumerate() {
+                _mm256_maskstore_ps(dst.add(i * n_out), mask, v);
+            }
         }
     }
 }

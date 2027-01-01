@@ -1125,12 +1125,9 @@ mod tests {
 
     #[test]
     fn stores_leave_other_rows_and_tokens_untouched() {
-        if !is_x86_feature_detected!("avx512f") {
-            return;
-        }
         let (n_out, r0, yc0) = (41, 3, 7);
         for rows in [1usize, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33] {
-            for tokens in [1usize, 3, 11, 16, 17, 32, 35] {
+            for tokens in [1usize, 3, 7, 8, 9, 11, 16, 17, 24, 32, 35] {
                 let ng = tokens.div_ceil(T);
                 let mut acc = vec![-1.0; rows.div_ceil(R) * ng * R * T];
                 let mut want = vec![-2.0; (yc0 + tokens + 1) * n_out];
@@ -1143,10 +1140,17 @@ mod tests {
                         want[dst] = dst as f32;
                     }
                 }
-                // SAFETY: checked AVX-512F. Both scratch and the
-                // non-aligned output window above cover the entire job.
-                unsafe { store_rows(&acc, got.as_mut_ptr().add(yc0 * n_out + r0), n_out, rows, tokens) };
-                assert_eq!(got, want, "rows={rows}, tokens={tokens}");
+                // SAFETY: check the instructions required by each store.
+                // Scratch and the unaligned output window cover the job.
+                if is_x86_feature_detected!("avx2") {
+                    unsafe { avx256::store_rows(&acc, got.as_mut_ptr().add(yc0 * n_out + r0), n_out, rows, tokens) };
+                    assert_eq!(got, want, "AVX2 rows={rows}, tokens={tokens}");
+                    got.fill(-2.0);
+                }
+                if is_x86_feature_detected!("avx512f") {
+                    unsafe { store_rows(&acc, got.as_mut_ptr().add(yc0 * n_out + r0), n_out, rows, tokens) };
+                    assert_eq!(got, want, "AVX-512 rows={rows}, tokens={tokens}");
+                }
             }
         }
     }
