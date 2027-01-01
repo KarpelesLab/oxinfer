@@ -3124,7 +3124,7 @@ pub(crate) fn i8_planes_ref(x: &[f32; 32], np: usize) -> Vec<(f32, [i8; 32])> {
     (0..np)
         .map(|p| {
             let (sp, ip) = i8_plane_step(s1, inv, p);
-            let q: [i8; 32] = std::array::from_fn(|i| f64::from(e[i] * ip).round().clamp(-128.0, 127.0) as i8);
+            let q: [i8; 32] = std::array::from_fn(|i| crate::quant::round_quant(e[i] * ip).clamp(-128.0, 127.0) as i8);
             for (e, &q) in e.iter_mut().zip(&q) {
                 *e = reference_fma(-(q as f32), sp, *e);
             }
