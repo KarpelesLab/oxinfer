@@ -101,7 +101,8 @@ async function smoke(page, url) {
           model: body.model, status: 'ok', route: { accepted: 'fast', reason: 'fast_default' }, timing_ms: { server_total: 123.4 },
           plan: body.step ? { actions: [], terminal: 'finished', terminal_message: 'All done' } : {
             coordinate_protocol: 'normalized_0_1', actions: [
-              { kind: 'click', point: [0.25, 0.5] }, { kind: 'type', text: '<a href="/bad">Example</a>' },
+              { kind: 'click', point: [0.25, 0.5], end_point: null, keys: [], clear: false, repeat: 1 },
+              { kind: 'type', text: '<a href="/bad">Example</a>' }, { kind: 'select', index: 0 },
             ],
           },
         });
@@ -279,6 +280,8 @@ async function smoke(page, url) {
   assert.equal(first.history, undefined);
   assert.match(first.episode_id, /^[a-f0-9]{32}$/);
   assert.match(await actions.innerText(), /<a href=/);
+  assert.doesNotMatch(await actions.innerText(), /null|false|keys|repeat/);
+  assert.match(await actions.innerText(), /index 0/);
   assert.equal(await actions.locator('a').count(), 0);
   assert.equal(await page.locator('figure circle').getAttribute('cx'), '25%');
   await label('Show action markers').uncheck();

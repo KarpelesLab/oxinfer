@@ -101,7 +101,10 @@ function record() {
 
 function details(action) {
   return Object.entries(action)
-    .filter(([k, v]) => k !== 'kind' && k !== 'raw_args' && !(k === 'repeat' && v === 1))
+    // The v1 server serializes all optional action fields. Keep zero-valued
+    // arguments such as the first tab index, and hide unused defaults.
+    .filter(([k, v]) => k !== 'kind' && k !== 'raw_args' && v != null && v !== false
+      && !(Array.isArray(v) && !v.length) && !(k === 'repeat' && v === 1))
     .map(([k, v]) => {
       if ((k === 'point' || k === 'end_point') && validPoint(v)) {
         return (k === 'point' ? 'at' : 'to') + ' (' + v.map((n) => +(100 * n).toFixed(2) + '%').join(', ') + ')';
