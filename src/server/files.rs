@@ -71,7 +71,24 @@ struct Entry {
     data: Option<Arc<Vec<u8>>>,
 }
 
+/// Hold an immutable upload while decoding it, without keeping the store
+/// locked or making another copy for local file-ID inputs.
+struct Content {
+    mime: String,
+    bytes: Arc<Vec<u8>>,
+}
+
 impl Entry {
+    fn content(&self) -> ApiResult<Content> {
+        Ok(Content {
+            mime: self.mime.clone(),
+            bytes: self
+                .data
+                .clone()
+                .ok_or_else(|| ApiError::new(409, "file upload is pending").code("file_pending"))?,
+        })
+    }
+
     fn new(owner: Owner, filename: &str, mime: &str, expected: Option<usize>) -> ApiResult<Self> {
         // Only printable basenames and simple media types. These fields may
         // later be used in a multipart part header, never as filesystem paths.
@@ -105,6 +122,11 @@ struct Entries {
 }
 
 impl Entries {
+    fn lookup(&mut self, id: &str, who: Option<Owner>) -> ApiResult<&Entry> {
+        self.prune();
+        self.items.get(id).filter(|e| who.is_none_or(|o| o == e.owner)).ok_or_else(missing)
+    }
+
     fn prune(&mut self) {
         let time = now();
         let instant = Instant::now();
@@ -296,20 +318,11 @@ pub(super) fn local(api: &Arc<Api>, req: &ApiRequest, who: Option<Owner>) -> Api
         return Err(too_large());
     }
     let mut entries = store.entries();
-    entries.prune();
-    let e = entries
-        .items
-        .get(id)
-        .filter(|e| who.is_none_or(|o| o == e.owner))
-        .ok_or_else(missing)?;
+    let e = entries.lookup(id, who)?;
     if get && content {
-        let data = e
-            .data
-            .clone()
-            .ok_or_else(|| ApiError::new(409, "file upload is pending").code("file_pending"))?;
-        let mime = e.mime.clone();
+        let data = e.content()?;
         drop(entries);
-        return Ok(Output::Full(ApiResponse::new(200, mime, data.as_ref().clone())));
+        return Ok(Output::Full(ApiResponse::new(200, data.mime, data.bytes.as_ref().clone())));
     }
     if get {
         return Ok(Output::Full(ApiResponse::json(200, &store.describe(id, e))));
@@ -339,10 +352,14 @@ pub(super) fn local(api: &Arc<Api>, req: &ApiRequest, who: Option<Owner>) -> Api
     ))
 }
 
+fn here(api: &Api, node: &str) -> bool {
+    node == api.files.standalone || cluster::files::node(api).as_deref() == Some(node)
+}
+
 fn route_id(api: &Arc<Api>, req: &ApiRequest, who: Option<Owner>) -> ApiResult<Output> {
     let (id, _) = target(&req.path)?;
     let node = node_of(id).ok_or_else(missing)?;
-    if node == api.files.standalone || cluster::files::node(api).as_deref() == Some(node) {
+    if here(api, node) {
         local(api, req, who)
     } else {
         if !api.cluster.enabled() {
@@ -375,18 +392,24 @@ pub(super) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult<O
 
 mod input;
 mod output;
+pub(super) use input::ImageInputs;
 pub(super) use output::Batch;
 
 /// Only the authenticated gateway can create output files. A peer or a
 /// retried worker receives just the ordinary inference request.
 pub(super) struct Inference<'a> {
     pub req: &'a ApiRequest,
+    pub images: ImageInputs,
     pub files: Option<Batch>,
 }
 
 impl<'a> Inference<'a> {
     pub fn plain(req: &'a ApiRequest) -> Self {
-        Self { req, files: None }
+        Self {
+            req,
+            images: Default::default(),
+            files: None,
+        }
     }
 }
 
@@ -398,9 +421,10 @@ pub(super) fn infer(
     path: &str,
     run: impl FnOnce(&mut Inference<'_>) -> ApiResult<Output>,
 ) -> ApiResult<Output> {
-    let (prepared, save) = input::prepare(api, req, path)?;
+    let (prepared, save, images) = input::prepare(api, req, path)?;
     let mut inference = Inference {
         req: prepared.as_ref().unwrap_or(req),
+        images,
         files: save.map(|who| Batch::new(api, who)),
     };
     let out = run(&mut inference)?;

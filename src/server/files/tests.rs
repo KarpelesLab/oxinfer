@@ -136,6 +136,45 @@ fn upload(api: &Arc<Api>, mime: &str, data: &[u8]) -> String {
 }
 
 #[test]
+fn image_inputs_borrow_authorized_bytes_and_only_expand_for_workers() {
+    let dir = TestDir::new("file-inputs");
+    let bytes = vec![31; 256];
+    let url = format!("data:image/png;base64,{}", crate::b64::encode(&bytes));
+    let inline = json!({"images":[url,{"url":url},"inline"], "mask":url, "control_image":[url], "prompt":"x"});
+    let mut opts = ServerOptions::from_pairs(&format!("keys_dir={}/keys;api_key=boot;update_check=0;log=0", dir.path().display())).unwrap();
+    // Four references fit exactly at the old expanded request limit.
+    opts.max_body = inline.to_string().len();
+    let api = Api::new(opts).unwrap();
+    let id = upload(&api, "image/png", &bytes);
+    let path = "/v1/images/edits";
+    let mut body = json!({"images":[id,{"url":{"file_id":id}},"inline"], "mask":{"file_id":id},
+        "control_image":[id], "prompt":"x", "file_mode":"reference"});
+    let request = |body: &Value| ApiRequest::post_json(path, &body.to_string()).with_authorization("Bearer boot");
+    let (prepared, save, images) = input::prepare(&api, &request(&body), path).unwrap();
+    assert!(save.is_some());
+    let local = prepared.unwrap();
+    assert_eq!(json_body(&local).unwrap()["mask"], id);
+    assert!(local.body.len() < api.opts.max_body);
+    let stored = api.files.entries().items[&id].data.as_ref().unwrap().clone();
+    assert!(std::ptr::eq(images.bytes(&id).unwrap(), stored.as_slice()));
+    let peer = images.for_peer(&local, api.opts.max_body).unwrap().unwrap();
+    assert_eq!(json_body(&peer).unwrap(), inline);
+    assert_eq!(peer.body.len(), api.opts.max_body);
+    body["prompt"] = json!("xx");
+    assert_eq!(input::prepare(&api, &request(&body), path).err().unwrap().status, 413);
+    let user = api.add_key(None, KeyRole::User).unwrap();
+    call(&api, "POST", path, &user, body.to_string().as_bytes(), 404);
+    call(&api, "DELETE", &format!("/v1/files/{id}"), "boot", b"", 200);
+    // A validated, in-flight request keeps the same bytes even if the
+    // owner removes the upload. Later requests no longer resolve the ID.
+    assert_eq!(
+        json_body(&images.for_peer(&local, api.opts.max_body).unwrap().unwrap()).unwrap(),
+        inline
+    );
+    assert_eq!(input::prepare(&api, &request(&body), path).err().unwrap().status, 404);
+}
+
+#[test]
 fn typed_inputs_only_and_multipart_reassembly() {
     let dir = TestDir::new("file-requests");
     let api = server(&dir);

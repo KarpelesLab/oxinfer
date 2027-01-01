@@ -10,6 +10,7 @@ struct Resolver<'a> {
     req: &'a ApiRequest,
     remaining: usize,
     count: usize,
+    images: Option<&'a mut ImageInputs>,
 }
 
 fn invalid() -> ApiError {
@@ -42,62 +43,132 @@ fn id(v: &Value) -> ApiResult<Option<&str>> {
     Ok(None)
 }
 
-impl Resolver<'_> {
-    fn get(&mut self, id: &str) -> ApiResult<ApiResponse> {
-        if node_of(id).is_none() {
-            return Err(invalid());
+const IMAGE_FIELDS: &[&str] = &["image", "images", "mask", "control_image"];
+
+/// JSON image requests carry their already-authorized bytes alongside
+/// the request. Only a remote inference worker needs the inline form.
+#[derive(Default)]
+pub(in crate::server) struct ImageInputs {
+    files: HashMap<String, Content>,
+    id_bytes: usize,
+    inline_bytes: usize,
+}
+
+impl ImageInputs {
+    fn record(&mut self, id: &str, file: Content) -> String {
+        self.id_bytes += id.len();
+        // MIME and base64 use no JSON escapes. Apply the same body limit
+        // whether this job stays on the gateway or goes to another node.
+        self.inline_bytes += file.encoded_len();
+        self.files.insert(id.into(), file);
+        id.into()
+    }
+
+    pub(in crate::server) fn bytes(&self, id: &str) -> Option<&[u8]> {
+        // Avoid hashing a large inline image in a mixed request.
+        node_of(id)?;
+        self.files.get(id).map(|f| f.bytes.as_slice())
+    }
+
+    pub(in crate::server) fn for_peer(&self, req: &ApiRequest, limit: usize) -> ApiResult<Option<ApiRequest>> {
+        if self.files.is_empty() {
+            return Ok(None);
         }
+        let mut body = json_body(req)?;
+        for &key in IMAGE_FIELDS {
+            if let Some(value) = body.get_mut(key) {
+                media_slot(value, |id| self.files.get(id).map(Content::encoded).ok_or_else(invalid))?;
+            }
+        }
+        let mut wire = req.clone();
+        wire.body = body.to_string().into_bytes();
+        if wire.body.len() > limit {
+            return Err(too_large());
+        }
+        Ok(Some(wire))
+    }
+}
+
+impl Content {
+    fn encoded_len(&self) -> usize {
+        "data:;base64,".len() + self.mime.len() + self.bytes.len().div_ceil(3) * 4
+    }
+
+    fn encoded(&self) -> String {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        write!(out, "data:{};base64,", self.mime).unwrap();
+        crate::b64::encode_into(&self.bytes, &mut out);
+        String::from_utf8(out).expect("ASCII MIME and base64")
+    }
+}
+
+fn media_slot(slot: &mut Value, mut encode: impl FnMut(&str) -> ApiResult<String>) -> ApiResult<()> {
+    let entries = match slot {
+        Value::Array(a) => a.as_mut_slice(),
+        _ => std::slice::from_mut(slot),
+    };
+    for item in entries {
+        if let Some(file) = id(item)? {
+            let data = encode(file)?;
+            // Keep the strength of an LTX conditioning object.
+            if item.get("strength").is_some() {
+                item.as_object_mut().unwrap().remove("file_id");
+                item["url"] = Value::String(data);
+            } else {
+                *item = Value::String(data);
+            }
+        } else {
+            for k in ["url", "image_url", "video_url", "audio_url", "b64_json"] {
+                if let Some(field) = item.get_mut(k)
+                    && let Some(file) = id(field)?
+                {
+                    *field = Value::String(encode(file)?);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Resolver<'_> {
+    fn get(&mut self, id: &str) -> ApiResult<Content> {
+        let node = node_of(id).ok_or_else(invalid)?;
         self.count += 1;
         if self.count > 64 || self.remaining == 0 {
             return Err(too_large());
         }
         let who = owner(self.api, self.req)?;
-        let lookup = ApiRequest::new("GET", &format!("/v1/files/{id}/content"), None, vec![]);
-        let res = route_id(self.api, &lookup, Some(who))?.collect();
-        if res.status != 200 {
-            return Err(match res.status {
-                404 => missing(),
-                409 => ApiError::new(409, "file upload is pending").code("file_pending"),
-                _ => ApiError::new(res.status, "file content unavailable").param("file_id"),
-            });
-        }
-        self.remaining = self.remaining.checked_sub(res.body.len()).ok_or_else(too_large)?;
-        Ok(res)
+        let file = if here(self.api, node) {
+            self.api.files.entries().lookup(id, Some(who))?.content()?
+        } else {
+            let lookup = ApiRequest::new("GET", &format!("/v1/files/{id}/content"), None, vec![]);
+            let res = route_id(self.api, &lookup, Some(who))?.collect();
+            if res.status != 200 {
+                return Err(match res.status {
+                    404 => missing(),
+                    409 => ApiError::new(409, "file upload is pending").code("file_pending"),
+                    _ => ApiError::new(res.status, "file content unavailable").param("file_id"),
+                });
+            }
+            Content {
+                mime: res.content_type,
+                bytes: Arc::new(res.body),
+            }
+        };
+        self.remaining = self.remaining.checked_sub(file.bytes.len()).ok_or_else(too_large)?;
+        Ok(file)
     }
 
     fn encoded(&mut self, id: &str) -> ApiResult<String> {
         let file = self.get(id)?;
-        let mut out = format!("data:{};base64,", file.content_type).into_bytes();
-        crate::b64::encode_into(&file.body, &mut out);
-        Ok(String::from_utf8(out).expect("ASCII MIME and base64"))
+        match &mut self.images {
+            Some(images) => Ok(images.record(id, file)),
+            None => Ok(file.encoded()),
+        }
     }
 
     fn media(&mut self, slot: &mut Value) -> ApiResult<()> {
-        let entries = match slot {
-            Value::Array(a) => a.as_mut_slice(),
-            _ => std::slice::from_mut(slot),
-        };
-        for item in entries {
-            if let Some(file) = id(item)? {
-                let data = self.encoded(file)?;
-                // Keep the strength of an LTX conditioning object.
-                if item.get("strength").is_some() {
-                    item.as_object_mut().unwrap().remove("file_id");
-                    item["url"] = Value::String(data);
-                } else {
-                    *item = Value::String(data);
-                }
-            } else {
-                for k in ["url", "image_url", "video_url", "audio_url", "b64_json"] {
-                    if let Some(field) = item.get_mut(k)
-                        && let Some(file) = id(field)?
-                    {
-                        *field = Value::String(self.encoded(file)?);
-                    }
-                }
-            }
-        }
-        Ok(())
+        media_slot(slot, |id| self.encoded(id))
     }
 
     fn part(&mut self, p: &mut Value) -> ApiResult<()> {
@@ -125,11 +196,11 @@ impl Resolver<'_> {
                 };
                 if let Some(file) = file {
                     let attachment = self.get(file)?;
-                    let data = crate::b64::encode(&attachment.body);
+                    let data = crate::b64::encode(&attachment.bytes);
                     let format = a["format"]
                         .as_str()
                         .map(String::from)
-                        .unwrap_or_else(|| media::extension(&attachment.body, Some(&attachment.content_type), None));
+                        .unwrap_or_else(|| media::extension(&attachment.bytes, Some(&attachment.mime), None));
                     p.as_object_mut().unwrap().remove("file_id");
                     p["input_audio"] = json!({"data":data,"format":format});
                 }
@@ -261,14 +332,15 @@ impl Resolver<'_> {
                 }
                 p.name = "file".into();
             }
+            let mut shared = None;
             if p.filename.is_none() && p.data.len() <= 128 && fields.contains(&p.name.trim_end_matches("[]")) {
                 let text = p.text();
                 if node_of(&text).is_some() {
                     let file = self.get(&text)?;
-                    let ext = media::extension(&file.body, Some(&file.content_type), None);
+                    let ext = media::extension(&file.bytes, Some(&file.mime), None);
                     p.filename = Some(format!("file.{ext}"));
-                    p.content_type = Some(file.content_type);
-                    p.data = Cow::Owned(file.body);
+                    p.content_type = Some(file.mime);
+                    shared = Some(file.bytes);
                 }
             }
             if [&p.name]
@@ -287,7 +359,7 @@ impl Resolver<'_> {
                 write!(out, "\r\nContent-Type: {mime}").unwrap();
             }
             out.extend_from_slice(b"\r\n\r\n");
-            out.extend_from_slice(&p.data);
+            out.extend_from_slice(shared.as_deref().map_or(p.data.as_ref(), Vec::as_slice));
             out.extend_from_slice(b"\r\n");
             if out.len() > self.api.opts.max_body {
                 return Err(too_large());
@@ -338,7 +410,7 @@ fn fields(path: &str) -> Option<&'static [&'static str]> {
         | "/v1/messages"
         | "/v1/messages/count_tokens"
         | "/v1/embeddings" => &[],
-        "/v1/images/generations" | "/v1/images/edits" => &["image", "images", "mask", "control_image"],
+        "/v1/images/generations" | "/v1/images/edits" => IMAGE_FIELDS,
         "/v1/audio/transcriptions" | "/v1/audio/translations" | "/v1/audio/isolations" => &["file"],
         "/v1/audio/speech" => &["voice_reference"],
         "/v1/images/world" => &["image", "foreground_masks", "sky_mask", "depth_map"],
@@ -372,8 +444,15 @@ fn mode(current: &mut Option<String>, next: &str) -> ApiResult<()> {
     Ok(())
 }
 
-pub(in crate::server) fn prepare(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult<(Option<ApiRequest>, Option<Owner>)> {
-    let Some(fields) = fields(path) else { return Ok((None, None)) };
+pub(in crate::server) fn prepare(
+    api: &Arc<Api>,
+    req: &ApiRequest,
+    path: &str,
+) -> ApiResult<(Option<ApiRequest>, Option<Owner>, ImageInputs)> {
+    let mut images = ImageInputs::default();
+    let Some(fields) = fields(path) else {
+        return Ok((None, None, images));
+    };
     let mut setting = None;
     let mut query = Vec::new();
     if !req.query.is_empty() {
@@ -395,6 +474,7 @@ pub(in crate::server) fn prepare(api: &Arc<Api>, req: &ApiRequest, path: &str) -
             req,
             remaining: api.opts.max_body,
             count: 0,
+            images: matches!(path, "/v1/images/generations" | "/v1/images/edits").then_some(&mut images),
         };
         if req.content_type.as_deref().is_some_and(|ct| ct.starts_with("multipart/")) {
             let parts = media::multipart(req.content_type.as_deref(), &req.body)?;
@@ -429,16 +509,21 @@ pub(in crate::server) fn prepare(api: &Arc<Api>, req: &ApiRequest, path: &str) -
         None
     };
     if replacement.is_none() && setting.is_none() {
-        return Ok((None, out));
+        return Ok((None, out, images));
     }
     let mut sub = req.clone();
     if let Some((ct, bytes)) = replacement {
-        if bytes.len() > api.opts.max_body {
+        if bytes
+            .len()
+            .checked_sub(images.id_bytes)
+            .and_then(|len| len.checked_add(images.inline_bytes))
+            .is_none_or(|size| size > api.opts.max_body)
+        {
             return Err(too_large());
         }
         sub.body = bytes;
         sub.content_type = Some(ct);
     }
     sub.query = query.join("&");
-    Ok((Some(sub), out))
+    Ok((Some(sub), out, images))
 }

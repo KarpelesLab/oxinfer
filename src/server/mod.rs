@@ -2110,6 +2110,7 @@ impl Api {
         // what it cannot unload now.
         let pass = |status: u16| status == 507 || (plan.auto && status == 404);
         let mut last: Option<ApiError> = None;
+        let mut expanded = None;
         let mut gave_up = gave_up;
         for n in from..plan.order.len() {
             let at = plan.order[n];
@@ -2157,8 +2158,13 @@ impl Api {
                 }
                 continue;
             }
+            // Expand file IDs at most once, and only for a worker that
+            // needs an ordinary inline request on the wire.
+            if expanded.is_none() {
+                expanded = inference.images.for_peer(req, self.opts.max_body)?;
+            }
             let guard = self.peers.begin(plan, at);
-            match self.peers.forward(plan, at, req, path, rest(self)) {
+            match self.peers.forward(plan, at, expanded.as_ref().unwrap_or(req), path, rest(self)) {
                 Ok(Output::Full(r)) if more && pass(r.status) => {
                     let msg = serde_json::from_slice::<Value>(&r.body)
                         .ok()
@@ -2464,8 +2470,8 @@ impl Api {
             "/v1/perturbations" if post => openai::perturbations(self, &json_body(req)?),
             "/v1/decide" if post => systemone::decide(self, &json_body(req)?),
             "/v1/systemone" if post => systemone::systemone(self, &json_body(req)?),
-            "/v1/images/generations" if post => media::image_generations(self, &json_body(req)?, &mut inference.files),
-            "/v1/images/edits" if post => media::image_edits(self, req, &mut inference.files),
+            "/v1/images/generations" if post => media::image_generations(self, &json_body(req)?, inference),
+            "/v1/images/edits" if post => media::image_edits(self, inference),
             "/v1/audio/transcriptions" if post => media::transcriptions(self, req, false),
             "/v1/audio/translations" if post => media::transcriptions(self, req, true),
             "/v1/audio/speech" if post => media::speech(self, &json_body(req)?),

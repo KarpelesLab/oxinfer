@@ -1,6 +1,6 @@
 //! Only the server's model configuration can select ControlNet or LoRA weights.
 //! A request carries condition pixels and, for Qwen, a scale and schedule.
-use super::{ApiError, ApiResult, ImageJob, RgbImage, inline_image};
+use super::{ApiError, ApiResult, ImageInputs, ImageJob, RgbImage, input_image};
 use serde_json::Value;
 
 #[derive(Default)]
@@ -55,7 +55,7 @@ impl Controls {
         })
     }
 
-    pub fn json(body: &Value) -> ApiResult<Self> {
+    pub fn json(body: &Value, inputs: &ImageInputs) -> ApiResult<Self> {
         let controls = match &body["control_image"] {
             Value::Null => &[][..],
             Value::Array(v) if v.is_empty() => return Err(ApiError::bad("control_image must not be empty").param("control_image")),
@@ -64,7 +64,7 @@ impl Controls {
         };
         let images = controls
             .iter()
-            .map(|v| inline_image(v, "control_image"))
+            .map(|v| input_image(v, "control_image", inputs))
             .collect::<ApiResult<_>>()?;
         Self::parse(images, &|k| body.get(k).cloned())
     }
@@ -143,7 +143,7 @@ mod tests {
         ] {
             assert!(parse(bad).is_err());
         }
-        assert!(Controls::json(&json!({"control_scale":1})).is_err());
-        assert!(Controls::json(&json!({"control_image":"file:///tmp/test"})).is_err());
+        assert!(Controls::json(&json!({"control_scale":1}), &ImageInputs::default()).is_err());
+        assert!(Controls::json(&json!({"control_image":"file:///tmp/test"}), &ImageInputs::default()).is_err());
     }
 }
