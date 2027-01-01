@@ -398,6 +398,9 @@ kernel void cd_attn(device const float* q [[buffer(0)]], device const float* kc 
     const float inv = 1.0f / sum;
     for (uint dd = i; dd < hd; dd += nt) {
         float a = 0.f;
+        // Let the GPU fetch several strided value rows in flight. Keep one
+        // accumulator so all heads, including partial tails, sum in key order.
+        #pragma unroll 16
         for (uint j = 0; j < len; j++) a += sc[j] * V[(ulong)j * kvd + dd];
         out[(ulong)t * p.nh * hd + h * hd + dd] = a * inv;
     }
