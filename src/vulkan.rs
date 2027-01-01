@@ -671,6 +671,9 @@ struct State {
     cmd: Ptr,
     pools: Vec<H>,
     sets: Vec<H>,
+    /// Identity of the decoder session whose buffers are in these sets.
+    /// An opaque marker never retains the plan or its device allocations.
+    decode_bindings: Option<Arc<()>>,
     /// Activations and results in host-visible memory (mapped), and on the device when staged.
     xh: Buf,
     yh: Buf,
@@ -685,6 +688,7 @@ struct Stats {
     calls: AtomicU64,
     gemv: AtomicU64,
     steps: AtomicU64,
+    bindings: AtomicU64,
     copy_in_ns: AtomicU64,
     gpu_ns: AtomicU64,
     copy_out_ns: AtomicU64,
@@ -991,6 +995,7 @@ impl VulkanBackend {
                 cmd: std::ptr::null_mut(),
                 pools: Vec::new(),
                 sets: Vec::new(),
+                decode_bindings: None,
                 xh: Buf::default(),
                 yh: Buf::default(),
                 xd: Buf::default(),
@@ -1388,7 +1393,10 @@ impl VulkanBackend {
         true
     }
 
-    fn update_sets(&self, st: &State, infos: &[DescriptorBufferInfo]) {
+    fn update_sets(&self, st: &mut State, infos: &[DescriptorBufferInfo]) {
+        // Individual matmuls also use the start of this descriptor pool.
+        st.decode_bindings = None;
+        self.stats.bindings.fetch_add(1, Ordering::Relaxed);
         let vk = &self.core.vk;
         let writes: Vec<WriteDescriptorSet> = infos
             .iter()
@@ -1592,9 +1600,10 @@ impl Backend for VulkanBackend {
         }
         let ms = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e6;
         Some(format!(
-            "{n} submissions ({} GEMV, {} whole steps): copy-in {:.1} ms, gpu {:.1} ms, copy-out {:.1} ms",
+            "{n} submissions ({} GEMV, {} whole steps, {} descriptor updates): copy-in {:.1} ms, gpu {:.1} ms, copy-out {:.1} ms",
             self.stats.gemv.load(Ordering::Relaxed),
             self.stats.steps.load(Ordering::Relaxed),
+            self.stats.bindings.load(Ordering::Relaxed),
             ms(&self.stats.copy_in_ns),
             ms(&self.stats.gpu_ns),
             ms(&self.stats.copy_out_ns)
@@ -1828,7 +1837,7 @@ mod tests {
             WeightRef::Gguf(m) => WeightRef::Gguf(m),
         }
     }
-    fn run_matmul(be: &VulkanBackend, w: &WeightRef, n_out: usize, n_in: usize, x: &[f32], t: usize) -> Vec<f32> {
+    pub(super) fn run_matmul(be: &VulkanBackend, w: &WeightRef, n_out: usize, n_in: usize, x: &[f32], t: usize) -> Vec<f32> {
         let dev = be.upload(w, n_out, n_in).expect("upload");
         let mut y = vec![f32::NAN; t * n_out];
         let mut jobs = [Job {

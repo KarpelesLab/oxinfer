@@ -142,6 +142,8 @@ fn session_fits(layers: &[Layer], state_len: usize, cap: usize, half: bool, max_
 
 pub(crate) struct Session {
     owner: Arc<()>,
+    // A fresh marker for every allocation, including growth and KV changes.
+    bindings: Arc<()>,
     layers: Vec<Allocation>,
     history: Option<Allocation>,
     half: bool,
@@ -753,6 +755,7 @@ impl<'a> Plan<'a> {
                 .collect::<Option<_>>()?;
             slot.0 = Some(Box::new(Session {
                 owner: self.owner.clone(),
+                bindings: Arc::new(()),
                 half,
                 layers,
                 history: if self.state_len > 0 {
@@ -1001,7 +1004,14 @@ impl DecodePlan for Plan<'_> {
         } else {
             &self.ops[..self.head_from]
         };
-        be.update_sets(&st, &self.descriptors(ops, session));
+        // Every dispatch binds only plan and session allocations. Token
+        // positions and lengths live in push constants. Bind the optional
+        // head too so alternating hidden-only and full steps reuse the sets.
+        if !st.decode_bindings.as_ref().is_some_and(|id| Arc::ptr_eq(id, &session.bindings)) {
+            let infos = self.descriptors(&self.ops, session);
+            be.update_sets(&mut st, &infos);
+            st.decode_bindings = Some(session.bindings.clone());
+        }
         if !be.begin(&st) {
             return false;
         }
@@ -1584,11 +1594,12 @@ mod tests {
                 plan
             };
             let mut slot = Slot(None);
-            for (t, head, sign) in [(2, true, -1.), (1, true, 1.), (1, false, -1.)] {
+            let mut other = Slot(None);
+            let run = |slot: &mut Slot, t, head: bool, sign: f32| {
                 let mut hidden = [0.; 64];
                 let mut logits = [0.; 64];
                 let ok = plan.step(
-                    &mut slot,
+                    slot,
                     Step {
                         pos: 0,
                         t,
@@ -1611,7 +1622,23 @@ mod tests {
                     assert!((y - expected).abs() < 1e-6, "{y} vs {expected}");
                     assert_eq!(l, if head { y } else { 0. });
                 }
-            }
+            };
+            let updates = || be.stats.bindings.load(Ordering::Relaxed);
+            run(&mut slot, 2, true, -1.);
+            assert_eq!(updates(), 0);
+            run(&mut slot, 1, false, -1.);
+            run(&mut slot, 1, true, 1.);
+            run(&mut slot, 1, false, -1.);
+            assert_eq!(updates(), 1);
+            run(&mut other, 1, true, 1.);
+            run(&mut slot, 1, true, -1.);
+            assert_eq!(updates(), 3);
+            // An unrelated matrix product overwrites the descriptor prefix.
+            let w = vec![0x3f80; n * n];
+            super::super::tests::run_matmul(&be, &WeightRef::Bf16(&w), n, n, &[1.; 64], 1);
+            assert_eq!(updates(), 4);
+            run(&mut slot, 1, true, 1.);
+            assert_eq!(updates(), 5);
         }
     }
 }
