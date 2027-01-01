@@ -79,6 +79,9 @@ pub(crate) struct I8Act {
     /// The bytes from `qo` on (a multiple of 64 bytes in memory: whole cache lines per load).
     q: Vec<u8>,
     qo: usize,
+    /// Physical group starts, in token slots, with an end sentinel.
+    /// Empty when every group occupies T slots.
+    slots: Vec<usize>,
     s: Vec<f32>,
     f: Vec<f32>,
     /// The exact f32 sums per group, block and half block of 16 (`[group][block][2][16]`),
@@ -121,32 +124,52 @@ impl Drop for I8Act {
 }
 
 impl I8Act {
+    fn slot(&self, g: usize) -> usize {
+        if self.slots.is_empty() { g * T } else { self.slots[g] }
+    }
+
     /// The activations in `np` planes (1 to [`MAX_PLANES`]).
     pub(crate) fn new(x: &[f32], t: usize, n_in: usize, np: usize, sums: Sums) -> Self {
         assert_eq!(x.len(), t * n_in);
         let groups: Vec<(usize, usize)> = (0..t.div_ceil(T)).map(|g| (T * g, (t - T * g).min(T))).collect();
-        Self::groups(x, n_in, &groups, np, sums)
+        Self::groups(x, n_in, &groups, np, sums, Vec::new())
     }
 
     /// The row segments `(first row, rows)` of `x` (`[_, n_in]`), each in groups of 16 of its
-    /// own (a grouped matmul's segments start anywhere): the activations, and the token index
-    /// in them of each segment's first row (a multiple of 16).
+    /// own (a grouped matmul's segments start anywhere). Return the logical
+    /// token index of each segment's first row, a multiple of 16 even for pairs.
     pub(crate) fn segments(x: &[f32], n_in: usize, segs: &[(usize, usize)], np: usize, sums: Sums) -> (Self, Vec<usize>) {
+        // Pack a whole one- or two-token segment into the pair kernel's
+        // layout. A short tail of a longer segment still belongs to a
+        // full-panel job. The pair kernel indexes row scales with i32.
+        let compact = n_in / 16 <= i32::MAX as usize / R && segs.iter().any(|&(_, n)| matches!(n, 1 | 2));
+        let mut slots = Vec::new();
+        let mut next = 0;
         let mut groups = Vec::new();
         let mut base = Vec::with_capacity(segs.len());
         for &(s, len) in segs {
             assert!((s + len) * n_in <= x.len());
             base.push(groups.len() * T);
-            groups.extend((0..len.div_ceil(T)).map(|g| (s + T * g, (len - T * g).min(T))));
+            for g in 0..len.div_ceil(T) {
+                groups.push((s + T * g, (len - T * g).min(T)));
+                if compact {
+                    slots.push(next);
+                    next += if len <= 2 { 2 } else { T };
+                }
+            }
         }
-        (Self::groups(x, n_in, &groups, np, sums), base)
+        if compact {
+            slots.push(next);
+        }
+        (Self::groups(x, n_in, &groups, np, sums, slots), base)
     }
 
     /// Groups of up to 16 consecutive rows of `x`, each `(first row, rows)`, in `np` planes.
-    fn groups(x: &[f32], n_in: usize, rows: &[(usize, usize)], np: usize, sums: Sums) -> Self {
+    fn groups(x: &[f32], n_in: usize, rows: &[(usize, usize)], np: usize, sums: Sums, slots: Vec<usize>) -> Self {
         assert!(n_in.is_multiple_of(QBLOCK) && (1..=MAX_PLANES).contains(&np));
         let nb = n_in / QBLOCK;
         let groups = rows.len();
+        let packed = slots.last().copied().unwrap_or(groups * T);
         // Every byte and scale is written below (padding tokens as zeros), so the megabytes are
         // not zero-filled first (that fill, on the calling thread, cost as much as the rounding
         // on all of them).
@@ -162,18 +185,19 @@ impl I8Act {
         s.clear();
         f.clear();
         h.clear();
-        q.reserve(groups * n_in * T * np + 63);
+        q.reserve(packed * n_in * np + 63);
         let qo = q.as_ptr().align_offset(64);
         // The final length includes the prefix before the aligned data.
         q.resize(qo, 0);
-        s.reserve(groups * nb * T * np);
-        let nf = if sums.full { groups * nb * T } else { 0 };
-        let nh = if sums.halves { groups * nb * 2 * T } else { 0 };
+        s.reserve(packed * nb * np);
+        let nf = if sums.full { packed * nb } else { 0 };
+        let nh = if sums.halves { packed * nb * 2 } else { 0 };
         f.reserve(nf);
         h.reserve(nh);
         let mut a = Self {
             q,
             qo,
+            slots,
             s,
             f,
             h,
@@ -192,17 +216,21 @@ impl I8Act {
         // Skipping the zero tails of grouped inputs can leave no live rows
         // (for example after ReLU). In that case there are no packing tasks.
         let chunks = (2 * crate::pool::threads()).div_ceil(groups.max(1)).min(nb / 8).max(1);
-        let pack = match np {
-            1 => quantize_group::<1>,
-            2 => quantize_group::<2>,
-            3 => quantize_group::<3>,
-            _ => unreachable!(),
-        };
         let run = |task: usize| {
             let p = &p;
             let (g, c) = (task / chunks, task % chunks);
             let (b0, b1) = (nb * c / chunks, nb * (c + 1) / chunks);
             let (r, n) = rows[g];
+            let slot = a.slot(g);
+            let pack = match (np, a.slot(g + 1) - slot) {
+                (1, T) => quantize_group::<1, T>,
+                (2, T) => quantize_group::<2, T>,
+                (3, T) => quantize_group::<3, T>,
+                (1, 2) => quantize_group::<1, 2>,
+                (2, 2) => quantize_group::<2, 2>,
+                (3, 2) => quantize_group::<3, 2>,
+                _ => unreachable!(),
+            };
             // SAFETY: the caller of the GEMM checked the CPU features; each group's blocks
             // `b0..b1` are written by one task, which reads rows inside `x`.
             unsafe {
@@ -211,11 +239,11 @@ impl I8Act {
                     n_in,
                     n,
                     b0..b1,
-                    p.0.0.add(g * n_in * T * np),
-                    p.1.0.add(g * nb * T * np),
-                    if sums.full { p.2.0.add(g * nb * T) } else { std::ptr::null_mut() },
+                    p.0.0.add(slot * n_in * np),
+                    p.1.0.add(slot * nb * np),
+                    if sums.full { p.2.0.add(slot * nb) } else { std::ptr::null_mut() },
                     if sums.halves {
-                        p.3.0.add(g * nb * 2 * T)
+                        p.3.0.add(slot * nb * 2)
                     } else {
                         std::ptr::null_mut()
                     },
@@ -228,11 +256,11 @@ impl I8Act {
             crate::pool::run(groups * chunks, &run);
         }
 
-        // SAFETY: `quantize_group` wrote all 16 lanes of every block and
+        // SAFETY: `quantize_group` wrote every physical lane of every block and
         // every requested sum. Omitted sum buffers stay at length zero.
         unsafe {
-            a.q.set_len(qo + groups * n_in * T * np);
-            a.s.set_len(groups * nb * T * np);
+            a.q.set_len(qo + packed * n_in * np);
+            a.s.set_len(packed * nb * np);
             a.f.set_len(nf);
             a.h.set_len(nh);
         }
@@ -256,12 +284,13 @@ unsafe fn store_quads(quads: &[[u32; 8]; T], o: *mut u32) {
 
 /// Blocks `blocks` of one group of `tokens` (up to 16) tokens of `n_in` values each at `x` into
 /// its `q`, `s`, `f` and `h` (the lanes past `tokens` as zeros, null `f` or `h` skips that set
-/// of sums), in `NP` planes. Per block, plane `p`'s 8 vectors are at `q + (b * NP + p) * 512` and its scales at `s + (b * NP + p) * 16`. The first plane's
+/// of sums), in `NP` planes. Plane `p` begins at `q + (b * NP + p) * W * 32`
+/// and its scales at `s + (b * NP + p) * W`, with `W` either 2 or 16. The first plane's
 /// int8 values are `quant::quantize_act`'s: `(v * (127 / amax)).round()`; the others' are the
 /// aarch64 GEMM's (see [`I8Act`]; `kernels::i8_planes_ref` is their scalar form).
 #[target_feature(enable = "avx512f,avx512bw,avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn quantize_group<const NP: usize>(
+unsafe fn quantize_group<const NP: usize, const W: usize>(
     x: *const f32,
     n_in: usize,
     tokens: usize,
@@ -272,6 +301,14 @@ unsafe fn quantize_group<const NP: usize>(
     h: *mut f32,
 ) {
     // `[plane][token][8]` quads of one block, then stored as `[plane][8][token]`.
+    debug_assert!(tokens <= W && (W == 2 || W == T));
+    let put = |p: *mut f32, v| {
+        if W == 2 {
+            _mm_storeu_si64(p.cast(), _mm_castps_si128(v));
+        } else {
+            _mm_storeu_ps(p, v);
+        }
+    };
     let mut quads = [[[0u32; 8]; T]; NP];
     let padded = tokens.next_multiple_of(4);
     for b in blocks {
@@ -292,11 +329,11 @@ unsafe fn quantize_group<const NP: usize>(
             let amax = reduce4::<true>(abs);
             if !f.is_null() {
                 let both = std::array::from_fn(|i| _mm512_add_ps(lo[i], hi[i]));
-                _mm_storeu_ps(f.add(T * b + c0), reduce4::<false>(both));
+                put(f.add(W * b + c0), reduce4::<false>(both));
             }
             if !h.is_null() {
-                _mm_storeu_ps(h.add(T * 2 * b + c0), reduce4::<false>(lo));
-                _mm_storeu_ps(h.add(T * (2 * b + 1) + c0), reduce4::<false>(hi));
+                put(h.add(W * 2 * b + c0), reduce4::<false>(lo));
+                put(h.add(W * (2 * b + 1) + c0), reduce4::<false>(hi));
             }
             let mut maxima = [0f32; 4];
             _mm_storeu_ps(maxima.as_mut_ptr(), amax);
@@ -309,7 +346,7 @@ unsafe fn quantize_group<const NP: usize>(
                 }
             }
             for (p, scales) in scale.iter().enumerate() {
-                std::ptr::copy_nonoverlapping(scales.as_ptr(), s.add(T * (b * NP + p) + c0), 4);
+                std::ptr::copy_nonoverlapping(scales.as_ptr(), s.add(W * (b * NP + p) + c0), W.min(4));
             }
             for k in 0..4 {
                 let c = c0 + k;
@@ -345,20 +382,26 @@ unsafe fn quantize_group<const NP: usize>(
                 }
             }
         }
-        for c in padded..T {
+        for c in padded..W {
             for p in 0..NP {
-                *s.add(T * (b * NP + p) + c) = 0.0;
+                *s.add(W * (b * NP + p) + c) = 0.0;
             }
             if !f.is_null() {
-                *f.add(T * b + c) = 0.0;
+                *f.add(W * b + c) = 0.0;
             }
             if !h.is_null() {
-                *h.add(T * 2 * b + c) = 0.0;
-                *h.add(T * (2 * b + 1) + c) = 0.0;
+                *h.add(W * 2 * b + c) = 0.0;
+                *h.add(W * (2 * b + 1) + c) = 0.0;
             }
         }
         for (p, quads) in quads.iter().enumerate() {
-            store_quads(quads, q.add((b * NP + p) * 512).cast());
+            let dst = q.add((b * NP + p) * W * QBLOCK);
+            if W == 2 {
+                // Two rows of 32 bytes are already in the kernel's order.
+                std::ptr::copy_nonoverlapping(quads.as_ptr().cast(), dst, 64);
+            } else {
+                store_quads(quads, dst.cast());
+            }
         }
     }
 }
@@ -372,8 +415,6 @@ struct Tile {
     bias: Vec<i32>,
     /// Partial sums of a job: `[row group][token group][R][T]`.
     acc: Vec<f32>,
-    /// Activations for a short job, one vector per block of the column tile.
-    pair: Vec<__m512i>,
 }
 
 impl Tile {
@@ -384,7 +425,6 @@ impl Tile {
             m: Vec::new(),
             bias: Vec::new(),
             acc: Vec::new(),
-            pair: Vec::new(),
         }
     }
     fn fit(&mut self, kb: usize) {
@@ -489,29 +529,27 @@ unsafe fn bcast4(p: *const i8) -> __m512i {
     _mm512_set1_epi32(std::ptr::read_unaligned(p as *const i32))
 }
 
-/// When one or two tokens reach a routed expert, put a block of 32 inputs
-/// for each in the two halves of the vector. Gather only once per job and
-/// column block, before streaming its groups of weight rows.
-#[target_feature(enable = "avx512f,avx2")]
-unsafe fn pack_pair(q: *const u8, dst: &mut [__m512i]) {
-    let idx = _mm256_setr_epi32(0, 8, 16, 24, 32, 40, 48, 56);
-    let order = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
-    for (b, v) in dst.iter_mut().enumerate() {
-        let words = _mm512_i32gather_epi64::<8>(idx, q.add(T * QBLOCK * b).cast());
-        *v = _mm512_permutexvar_epi32(order, words);
-    }
-}
-
 /// Two tokens by eight rows. Splitting each activation into its positive
 /// and negative parts eliminates the +128 offset without computing weight
 /// sums. Keep `kern`'s order of f32 operations over blocks and planes.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma")]
-unsafe fn kern_pair<const S16: bool, const MIN: bool>(tile: &Tile, kn: usize, xs: *const f32, sums: *const f32, f: *mut f32, np: usize) {
+unsafe fn kern_pair<const S16: bool, const MIN: bool>(
+    tile: &Tile,
+    kn: usize,
+    xq: *const u8,
+    xs: *const f32,
+    sums: *const f32,
+    f: *mut f32,
+    np: usize,
+) {
     let pos = _mm512_setr_epi32(0, 16, 32, 48, 64, 80, 96, 112, 1, 17, 33, 49, 65, 81, 97, 113);
     let tok = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
     let ix = _mm256_mullo_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), _mm256_set1_epi32((kn / 16) as i32));
     let mut acc = _mm512_i32gather_ps::<4>(pos, f);
-    for (b, planes) in tile.pair.chunks_exact(np).enumerate() {
+    // The aligned activation base and every group's even slot count
+    // make each 64-byte pair an aligned vector.
+    let pair = std::slice::from_raw_parts(xq.cast::<__m512i>(), kn / QBLOCK * np);
+    for (b, planes) in pair.chunks_exact(np).enumerate() {
         let scales = |p: *const f32| {
             let p = p.add(2 * b);
             if S16 {
@@ -528,7 +566,9 @@ unsafe fn kern_pair<const S16: bool, const MIN: bool>(tile: &Tile, kn: usize, xs
                 ]
             }
         };
-        let tokens = |p: *const f32, i: usize| _mm512_permutexvar_ps(tok, _mm512_loadu_ps(p.add(T * i)));
+        let tokens = |p: *const f32, i: usize| {
+            _mm512_permutexvar_ps(tok, _mm512_castps128_ps512(_mm_castsi128_ps(_mm_loadu_si64(p.add(2 * i).cast()))))
+        };
         let s = scales(tile.s.as_ptr());
         for (plane, &x) in planes.iter().enumerate() {
             let posx = _mm512_subs_epu8(x, _mm512_set1_epi8(-128));
@@ -707,7 +747,7 @@ pub(crate) unsafe fn gemm_rows<M: QMat + ?Sized>(m: &M, xa: &I8Act, c0: usize, c
 /// the tokens of [`I8Act::segments`] against the rows of its input).
 ///
 /// # Safety
-/// As [`gemm_rows`].
+/// As [`gemm_rows`]. For segmented inputs, `c0..c1` must stay inside one segment.
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma")]
 pub(crate) unsafe fn gemm_rows_at<M: QMat + ?Sized>(
@@ -729,10 +769,11 @@ pub(crate) unsafe fn gemm_rows_at<M: QMat + ?Sized>(
     let nb = n_in / QBLOCK;
     // A shared activation buffer must include this matrix's offsets.
     if lay.min32 {
+        let packed = xa.slot(xa.t / T);
         assert!(if lay.sc16 {
-            xa.h.len() == 2 * xa.t * nb
+            xa.h.len() == 2 * packed * nb
         } else {
-            xa.f.len() == xa.t * nb
+            xa.f.len() == packed * nb
         });
     }
     let (g0, ng) = (c0 / T, (c1 - c0).div_ceil(T));
@@ -746,34 +787,30 @@ pub(crate) unsafe fn gemm_rows_at<M: QMat + ?Sized>(
         let mut acc = std::mem::take(&mut tl.acc);
         acc.clear();
         acc.resize(nrg * ng * R * T, 0.0);
-        // The pair kernel gathers the eight rows' scales with i32 indices.
-        let pair = c1 - c0 <= 2 && kb.min(n_in) / 16 <= i32::MAX as usize / R;
+        let start = xa.slot(g0);
+        let width = xa.slot(g0 + 1) - start;
+        let pair = width == 2;
+        debug_assert!(xa.slot(g0 + ng) == start + ng * width && (!pair || c1 - c0 <= 2));
         let bias = (!pair).then_some(if lay.sc16 { 16 } else { 32 });
         let mut k0 = 0;
         while k0 < n_in {
             let kn = (n_in - k0).min(kb);
-            if pair {
-                let xq = xa.q.as_ptr().add(xa.qo + (g0 * n_in + k0) * T * np);
-                tl.pair.resize(kn / QBLOCK * np, _mm512_setzero_si512());
-                pack_pair(xq, &mut tl.pair);
-            }
             for rg in 0..nrg {
                 tl.fill(m, r0 + R * rg, r1, k0, kn, bias);
                 for g in 0..ng {
-                    let xq = xa.q.as_ptr().add(xa.qo + ((g0 + g) * n_in + k0) * T * np);
-                    let xs = xa.s.as_ptr().add(((g0 + g) * nb + k0 / QBLOCK) * T * np);
-                    // An omitted buffer has no allocation. Only a kernel
-                    // that uses the corresponding offset dereferences it.
-                    let pos = ((g0 + g) * nb + k0 / QBLOCK) * T;
+                    let pos = (start + g * width) * nb + k0 / QBLOCK * width;
+                    let xq = xa.q.as_ptr().add(xa.qo + pos * QBLOCK * np);
+                    let xs = xa.s.as_ptr().add(pos * np);
+                    // Only kernels with offsets read the corresponding sums.
                     let xf = xa.f.as_ptr().wrapping_add(pos);
                     let xh = xa.h.as_ptr().wrapping_add(2 * pos);
                     let f = acc.as_mut_ptr().add((rg * ng + g) * R * T);
                     if pair {
                         match (lay.sc16, lay.min32) {
-                            (false, false) => kern_pair::<false, false>(&tl, kn, xs, xf, f, np),
-                            (false, true) => kern_pair::<false, true>(&tl, kn, xs, xf, f, np),
-                            (true, false) => kern_pair::<true, false>(&tl, kn, xs, xh, f, np),
-                            (true, true) => kern_pair::<true, true>(&tl, kn, xs, xh, f, np),
+                            (false, false) => kern_pair::<false, false>(&tl, kn, xq, xs, xf, f, np),
+                            (false, true) => kern_pair::<false, true>(&tl, kn, xq, xs, xf, f, np),
+                            (true, false) => kern_pair::<true, false>(&tl, kn, xq, xs, xh, f, np),
+                            (true, true) => kern_pair::<true, true>(&tl, kn, xq, xs, xh, f, np),
                         }
                         continue;
                     }
@@ -897,24 +934,29 @@ mod tests {
             let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut 71);
             let m = GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap();
             let sums = Sums::for_layouts(m.i8_layout().into_iter());
+            // A full segment's one-token tail must remain in its full
+            // panel. Include an empty segment and a full group after pairs.
+            let segs = [(0, 0), (0, 1), (1, 17), (18, 2), (20, 1), (21, 9)];
+            let x = input(t, n_in);
             for np in 1..=MAX_PLANES {
-                let xa = I8Act::new(&input(t, n_in), t, n_in, np, sums);
+                let xa = I8Act::new(&x, t, n_in, np, sums);
                 let mut full = vec![0.0; t * n_out];
                 unsafe { gemm_rows(&m, &xa, 0, t, 0, n_out, full.as_mut_ptr()) };
-                for count in [1, 2] {
-                    let mut pair = vec![f32::NAN; 4 * n_out];
-                    unsafe { gemm_rows_at(&m, &xa, 16, 16 + count, 3, 18, pair.as_mut_ptr(), 1) };
-                    for (i, v) in pair.iter().enumerate() {
-                        let (c, r) = (i / n_out, i % n_out);
-                        if (1..=count).contains(&c) && (3..18).contains(&r) {
-                            assert_eq!(
-                                v.to_bits(),
-                                full[(15 + c) * n_out + r].to_bits(),
-                                "{kind} {np} planes {count} ({r},{c})"
-                            );
-                        } else {
-                            assert!(v.is_nan());
-                        }
+                let (packed, base) = I8Act::segments(&x, n_in, &segs, np, sums);
+                assert_eq!(base, [0, 0, 16, 48, 64, 80]);
+                assert_eq!(packed.slots, [0, 2, 18, 34, 36, 38, 54]);
+                assert_eq!(packed.q.len() - packed.qo, 54 * n_in * np);
+                assert_eq!(packed.s.len(), 54 * (n_in / QBLOCK) * np);
+                let mut result = vec![f32::NAN; t * n_out];
+                for ((start, count), c0) in segs.into_iter().zip(base) {
+                    unsafe { gemm_rows_at(&m, &packed, c0, c0 + count, 3, 18, result.as_mut_ptr(), start) };
+                }
+                for (i, v) in result.iter().enumerate() {
+                    let (c, r) = (i / n_out, i % n_out);
+                    if c < 30 && (3..18).contains(&r) {
+                        assert_eq!(v.to_bits(), full[i].to_bits(), "{kind} {np} planes ({r},{c})");
+                    } else {
+                        assert!(v.is_nan());
                     }
                 }
             }
