@@ -56,6 +56,9 @@ oxinfer --model "$model" --speak "Footsteps on gravel" --speak-json '{"generate"
   automatically and defaults to English as its target. For text outputs
   `--max-tokens` counts generated rows. The context limit is 16,384 rows including
   prompts and audio. Timestamp and beam search options are unavailable.
+* **Captions** ask the model to describe sounds and voices when you attach a
+  recording without text. Use `--caption-audio bike.wav -p "How does the speaker sound?"`
+  or send your own question alongside the recording to focus on a specific detail.
 
 ### HTTP, MCP and the web UI
 

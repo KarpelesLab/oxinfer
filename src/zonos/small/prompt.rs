@@ -176,7 +176,13 @@ pub fn question<'a>(tok: &Tokenizer, dim: usize, audio: Option<&'a [f32]>, quest
     if let Some(e) = audio {
         p.audio(e, dim)?;
     }
-    if let Some(q) = question.map(str::trim).filter(|q| !q.is_empty()) {
+    // With just a recording, the caption head can analyze the spoken sentence
+    // or invent a dialogue. Give it an acoustic question unless one was supplied.
+    let question = question
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .or_else(|| o.caption.then_some("Describe the sounds and any voices in this recording."));
+    if let Some(q) = question {
         p.ids(&encode(tok, &format!(" {q}"))?);
     }
     p.ids(&[ASSISTANT]);
@@ -428,7 +434,15 @@ mod tests {
         assert!(question(&t, 2, Some(&a), None, &o).is_err());
         o.history.clear();
         o.caption = true;
-        assert_eq!(question(&t, 2, Some(&a), Some(""), &o)?.rows[1][10], CAPTION);
+        let caption = question(&t, 2, Some(&a), Some(""), &o)?;
+        assert_eq!(caption.rows[1][10], CAPTION);
+        assert_eq!(caption.overrides, [(4, &a[..2]), (5, &a[2..])]);
+        assert_eq!(
+            decode(&t, &ids(&caption.rows))?,
+            " Describe the sounds and any voices in this recording."
+        );
+        let explicit = question(&t, 2, Some(&a), Some("  What language?  "), &o)?;
+        assert_eq!(decode(&t, &ids(&explicit.rows))?, " What language?");
         assert!(question(&t, 2, None, Some("hi"), &o).is_err());
         Ok(())
     }
