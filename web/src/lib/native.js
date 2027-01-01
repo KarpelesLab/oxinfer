@@ -1,6 +1,6 @@
 // Shared state of the native mode: the backend's status (models, downloads, disk), refreshed by
 // polling while the page is open, and helpers the views share.
-import { reactive } from 'vue';
+import { computed, reactive } from 'vue';
 import { ApiError } from './api.js';
 
 export const store = reactive({
@@ -23,6 +23,8 @@ const MOVING = ['queued', 'waiting', 'downloading', 'loading'];
 
 let timer = null;
 let fast = false;
+let refreshing = false;
+let revision = 0;
 
 export function setup(api, info) {
   store.api = api;
@@ -31,29 +33,52 @@ export function setup(api, info) {
 
 export async function refresh() {
   if (!store.api) return;
+  const id = ++revision;
+  refreshing = true;
   try {
-    store.status = await store.api.status();
+    await readStatus(store.api, id);
+  } finally {
+    if (id === revision) refreshing = false;
+  }
+}
+
+async function readStatus(api, id) {
+  const key = api.key;
+  const current = () => id === revision && api === store.api && key === api.key;
+  try {
+    const status = await api.status();
+    if (!current()) return;
+    if (store.status?.role !== status.role) store.cluster = null;
+    store.status = status;
     store.error = '';
     store.needKey = false;
   } catch (e) {
-    if (e instanceof ApiError && e.status === 401) store.needKey = true;
-    else store.error = `The oxinfer server does not answer (${e.message}).`;
+    if (!current()) return;
+    if (e instanceof ApiError && e.status === 401) {
+      store.needKey = true;
+      store.status = store.cluster = null;
+    } else store.error = `The oxinfer server does not answer (${e.message}).`;
+    return;
   }
   if (store.status?.cluster > 0) {
     try {
-      store.cluster = await store.api.clusterModels();
-    } catch {
-      /* the last list stays */
+      const cluster = await api.clusterModels();
+      if (!current()) return;
+      store.cluster = cluster;
+    } catch (e) {
+      if (!current()) return;
+      if (e.status === 401 || e.status === 403) store.cluster = null;
     }
   } else {
     store.cluster = null;
   }
   // Faster while something moves.
-  const moving =
+  const moving = !!(
     store.status?.models?.some((m) => MOVING.includes(m.state)) ||
     store.status?.downloads?.some(cacheJobRunning) ||
-    store.cluster?.models?.some((m) => m.loading.length) ||
-    store.cluster?.downloads?.some(cacheJobRunning);
+    store.cluster?.models?.some((m) => m.loading?.length) ||
+    store.cluster?.downloads?.some(cacheJobRunning)
+  );
   if (moving !== fast) {
     fast = moving;
     startPolling();
@@ -62,7 +87,13 @@ export async function refresh() {
 
 export function startPolling() {
   clearInterval(timer);
-  timer = setInterval(refresh, fast ? 700 : 3000);
+  // A slow or unreachable cluster must not accumulate overlapping polls.
+  timer = setInterval(poll, fast ? 700 : 3000);
+  document.addEventListener('visibilitychange', poll);
+}
+
+function poll() {
+  if (!refreshing && !store.needKey && !document.hidden) refresh();
 }
 
 /// Whether a model (or a cache entry) of `kind` serves the views of `want`: chat, embedding, rerank,
@@ -136,19 +167,25 @@ export function modelsOf(kind) {
 }
 
 /// This server's models and, in a cluster, the other members' (see `modelsOf`).
-export function allModels() {
+const clusterIndex = computed(() => new Map((store.cluster?.models || []).map((m) => [m.id, m])));
+const available = computed(() => {
   const local = store.status?.models || [];
   if (!store.cluster) return local;
+  const ids = new Set(local.map((m) => m.id));
   const out = local.map((m) => ({ ...m, cluster: clusterModel(m.id) }));
-  for (const c of store.cluster.models) {
-    if (c.usable && !local.some((m) => m.id === c.id)) out.push(remoteEntry(c));
+  for (const c of clusterIndex.value.values()) {
+    if (c.usable && !ids.has(c.id)) out.push(remoteEntry(c));
   }
   return out;
+});
+
+export function allModels() {
+  return available.value;
 }
 
 /// The cluster's entry of model `id` (null without a cluster).
 export function clusterModel(id) {
-  return store.cluster?.models.find((m) => m.id === id) || null;
+  return clusterIndex.value.get(id) || null;
 }
 
 // A model of another member, in the shape of this server's own.
@@ -160,6 +197,9 @@ function remoteEntry(c) {
     options: c.options,
     kind: c.kind,
     capabilities: c.capabilities,
+    capabilities_source: c.capabilities_source,
+    context_length: c.context_length,
+    runtime: c.runtime,
     systemone: c.systemone,
     max_options: c.max_options,
     audio_out: c.audio_out,
