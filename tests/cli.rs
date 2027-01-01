@@ -73,6 +73,29 @@ fn atomic_magi2_is_identified_before_any_download() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(feature = "hf")]
+#[test]
+fn zonos_small_download_only_checks_the_selected_variant_and_shared_files() {
+    let dir = temp("zonos-small");
+    let files = dir.join("cache/Zyphra--ZONOS3-Small/gguf");
+    fs::create_dir_all(&files).unwrap();
+    let repo = oxinfer::zonos::small::REPO;
+    let q8 = format!("{repo}:Q8_0");
+    let check = |model: &str, success| run(&dir, &["--download-only", "--model", model], success);
+    for name in ["backbone-q8_0.gguf", "wave-encoder.gguf", "zac.gguf"] {
+        fs::write(files.join(name), "stand-in").unwrap();
+    }
+    assert!(check(&q8, false).contains("refcomp.gguf"));
+    fs::write(files.join("refcomp.gguf"), "stand-in").unwrap();
+    assert!(check(&q8, true).contains("backbone-q8_0.gguf"));
+    check(repo, false);
+    fs::write(files.join("backbone-q4_0.gguf"), "stand-in").unwrap();
+    assert!(check(repo, true).contains("backbone-q4_0.gguf"));
+    assert!(check(&format!("{repo}/gguf/backbone-q8_0.gguf"), true).contains("backbone-q8_0.gguf"));
+    assert!(run(&dir, &["--model", repo, "--speak", "Hi", "--voice", "Savannah"], false).contains("no stock voices"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn download_only_resolves_deferred_files() {
     let dir = temp("download");
