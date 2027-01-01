@@ -12,8 +12,8 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::sync::Arc;
 
-#[cfg(target_arch = "x86_64")]
-mod conv_x86;
+#[cfg(has_simd)]
+mod conv;
 
 // ---- profiling ---------------------------------------------------------------------------------
 
@@ -700,8 +700,8 @@ impl Conv {
         let pixels = g.oh * g.ow;
         let chunk = (UNFOLD_BYTES / (row * 4)).max(g.ow).min(pixels);
         let mut out = vec![0f32; pixels * self.cout];
-        #[cfg(target_arch = "x86_64")]
-        if conv_x86::forward(self, x, g, chunk, &mut out) {
+        #[cfg(has_simd)]
+        if conv::forward(self, x, g, chunk, &mut out) {
             return out;
         }
         self.unfold_into(x, g, chunk, 0, &mut out);
