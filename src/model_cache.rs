@@ -125,6 +125,12 @@ impl Entry {
         if self.name == crate::demucs::CACHE_FOLDER {
             return crate::demucs::cached_models(&self.path).into_iter().map(folder).collect();
         }
+        if let Some(repo) = self.repo.as_deref().filter(|r| crate::zonos::small::bundle::is_repo(r)) {
+            return crate::zonos::small::bundle::BACKBONES
+                .into_iter()
+                .filter_map(|(q, file)| Some((format!("{repo}:{q}"), self.weight_bytes(file)?)))
+                .collect();
+        }
         // A ZONOS3 repository: its GGUF files are the parts of one model, named by the repo id.
         if crate::zonos::is_zonos(&self.path) {
             return vec![folder(
@@ -158,6 +164,11 @@ impl Entry {
 
     fn weight_bytes(&self, name: &str) -> Option<u64> {
         let first = self.gguf_bytes.get(name).copied().filter(|&n| n > 0)?;
+        if self.repo.as_deref().is_some_and(crate::zonos::small::bundle::is_repo) {
+            return crate::zonos::small::bundle::COMPANIONS.iter().try_fold(first, |n, f| {
+                Some(n.saturating_add(*self.gguf_bytes.get(*f).filter(|&&size| size > 0)?))
+            });
+        }
         if crate::ajax::gguf_quant(name).is_some() {
             return Some(first.saturating_add(*self.gguf_bytes.get(crate::ajax::GGUF_ADAPTER).filter(|&&n| n > 0)?));
         }
@@ -410,7 +421,7 @@ pub fn entry_at(path: &Path) -> Result<Entry> {
             acc.modified = secs(m.modified());
         }
     }
-    let ggufs: Vec<_> = acc
+    let mut ggufs: Vec<_> = acc
         .gguf_bytes
         .keys()
         .filter(|g| !matches!(crate::gguf::split_name(g), Some((_, i, _, _)) if i != 1))
@@ -434,11 +445,19 @@ pub fn entry_at(path: &Path) -> Result<Entry> {
             .filter(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains("--"))
             .map(|(o, n)| format!("{o}/{n}"))
     });
+    let small = repo.as_deref().is_some_and(crate::zonos::small::bundle::is_repo);
+    if small {
+        use crate::zonos::small::bundle::{BACKBONES, COMPANIONS};
+        let have = |name: &str| acc.gguf_bytes.get(name).is_some_and(|&n| n > 0);
+        ggufs.retain(|g| BACKBONES.iter().any(|(_, name)| name == g) && have(g) && COMPANIONS.iter().all(|f| have(f)));
+    }
     let component = component(repo.as_deref().unwrap_or(&name));
     Ok(Entry {
         component,
         usable: if component.is_some() {
             false
+        } else if small {
+            !ggufs.is_empty()
         } else if let Some(n) = cdn {
             crate::gigaam::config::cdn_ready(path, n)
         } else if repo.as_deref().is_some_and(crate::magi2::is_repo) || crate::magi2::is_preview_dir(path) {

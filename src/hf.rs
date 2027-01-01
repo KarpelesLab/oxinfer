@@ -36,6 +36,7 @@ mod net;
 mod offline_tests;
 mod token;
 
+use crate::zonos::small::bundle as zonos_small;
 pub use integrity::damage_hint;
 use integrity::{Check, Sum};
 
@@ -169,6 +170,11 @@ pub fn resolve_for(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral
     }
     // One file of a repository (`org/name/path/file.safetensors`: a single-file checkpoint).
     if let Some((repo, file)) = crate::model_cache::file_spec(spec) {
+        if zonos_small::is_repo(&repo)
+            && let Some(&(q, _)) = zonos_small::BACKBONES.iter().find(|(_, name)| *name == file)
+        {
+            return resolve_gguf_for(&repo, q, cache_dir, mmproj, draft);
+        }
         if let Some(q) = crate::ajax::gguf_quant(&file) {
             return resolve_gguf_for(&repo, q, cache_dir, mmproj, draft);
         }
@@ -361,6 +367,7 @@ pub fn cached_gguf(repo: &str, quant: &str, cache_dir: Option<&Path>) -> Option<
 /// A local repository snapshot, scoped to one catalog request. The next
 /// request sees downloads and removals, even in nested shard folders.
 pub(crate) struct CachedGgufs {
+    small: bool,
     dir: PathBuf,
     files: Listing,
     // Every stem is a prefix of its first shard's name.
@@ -375,13 +382,18 @@ impl CachedGgufs {
             .into_iter()
             .filter_map(|name| Some((name.clone(), gguf_stem(name)?.len())))
             .collect();
-        Self { dir, files, stems }
+        Self {
+            dir,
+            files,
+            stems,
+            small: zonos_small::is_repo(repo),
+        }
     }
 
     pub(crate) fn find(&self, quant: &str) -> Option<(PathBuf, u64)> {
         let hits = gguf_hits(self.stems.iter().map(|(name, end)| (name.as_str(), &name[..*end])), quant);
         let [name] = hits.as_slice() else { return None };
-        let parts = gguf_shards(name, &self.files, Some(&self.dir)).ok()?;
+        let parts = gguf_shards(name, &self.files, Some(&self.dir), self.small).ok()?;
         let bytes = parts
             .iter()
             .try_fold(0u64, |bytes, p| Some(bytes.saturating_add(self.files.get(p)?.0?)))?;
@@ -757,11 +769,24 @@ fn gguf_parts(repo: &str, quant: &str, list: &Listing, dir: Option<&Path>) -> Re
         ))),
         many => bail!(PickGguf(format!("{repo}: several GGUF files match {quant}: {}", many.join(", ")))),
     };
-    let parts = gguf_shards(&name, list, dir)?;
+    let parts = gguf_shards(&name, list, dir, zonos_small::is_repo(repo))?;
     Ok((name, parts))
 }
 
-fn gguf_shards(name: &str, list: &Listing, dir: Option<&Path>) -> Result<Vec<String>> {
+fn gguf_shards(name: &str, list: &Listing, dir: Option<&Path>, small: bool) -> Result<Vec<String>> {
+    if small {
+        if !zonos_small::BACKBONES.iter().any(|(_, f)| *f == name) {
+            bail!("{name} is not a ZONOS3-Small backbone. Select Q4_0 or Q8_0.");
+        }
+        let mut files = Vec::new();
+        for f in std::iter::once(name).chain(zonos_small::COMPANIONS) {
+            if list.get(f).is_none_or(|info| info.0 == Some(0)) {
+                bail!("ZONOS3-Small needs {f} for {name}");
+            }
+            files.push(f.to_string());
+        }
+        return Ok(files);
+    }
     if crate::ajax::gguf_quant(name).is_some() {
         let adapter = crate::ajax::GGUF_ADAPTER;
         if list.get(adapter).is_none_or(|info| info.0 == Some(0)) || list.get(name).is_some_and(|info| info.0 == Some(0)) {
@@ -873,7 +898,7 @@ fn list_ggufs(repo: &str, dir: &Path, list: &Listing) -> Vec<GgufVariant> {
     let mut rows = Vec::new();
     for (name, quant, curated) in gguf_selections(repo, gguf_models(list)) {
         let Some(quant) = quant else { continue };
-        let Ok(mut parts) = gguf_shards(name, list, Some(dir)) else {
+        let Ok(mut parts) = gguf_shards(name, list, Some(dir), zonos_small::is_repo(repo)) else {
             continue;
         };
         parts.extend(minicpmo_inputs(repo, list, &crate::pixtral::Mmproj::Auto));
@@ -2125,6 +2150,10 @@ fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -
     if crate::neutrino::is_repo(repo) {
         bail!("{}", crate::neutrino::STATUS);
     }
+    if zonos_small::is_repo(repo) {
+        // The top-level safetensors are an independent, much larger Transformers export.
+        return gguf_shards(zonos_small::BACKBONES[0].1, list, dir, true);
+    }
     if let Some(weights) = crate::ajax::tensors(repo) {
         for &name in ["config.json", "tokenizer.json"].iter().chain(weights) {
             list.get(name)
@@ -3118,6 +3147,39 @@ mod tests {
         assert!(!got.iter().any(|g| g.starts_with("tablenet") || g.starts_with("assets/")));
         // Without the detector it is not an OCRia repository.
         assert!(files_of(&["config.json", "router.onnx"]).is_err());
+    }
+
+    #[test]
+    fn zonos_small_takes_one_backbone_and_three_shared_files() -> Result<()> {
+        let repo = crate::zonos::small::REPO;
+        let [(q4, a), (q8, b)] = zonos_small::BACKBONES;
+        let [codec, wave, reference] = zonos_small::COMPANIONS;
+        let mut list = listing_of(&[
+            a,
+            b,
+            codec,
+            wave,
+            reference,
+            "config.json",
+            "model.safetensors.index.json",
+            "zonos3/lm_experts_bf16.safetensors",
+        ]);
+        let dir = crate::testdir::path("zonos-small-variants");
+        assert_eq!(
+            repo_files(repo, &list, &mut |_| bail!("no metadata needed"), None)?,
+            [a, codec, wave, reference]
+        );
+        for (q, name) in [(q4, a), (q8, b)] {
+            assert_eq!(gguf_parts(repo, q, &list, None)?.1, [name, codec, wave, reference]);
+        }
+        let variants = list_ggufs(repo, &dir, &list);
+        assert_eq!(variants.len(), 2);
+        assert!(variants.iter().all(|v| v.parts == 4 && v.bytes == Some(4)));
+        assert!(gguf_parts(repo, "encoder", &list, None).is_err());
+        list.remove(reference);
+        assert!(gguf_parts(repo, q4, &list, None).is_err());
+        assert!(list_ggufs(repo, &dir, &list).is_empty());
+        Ok(())
     }
 
     #[test]

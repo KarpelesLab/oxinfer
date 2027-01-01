@@ -34,6 +34,7 @@
 pub mod codec;
 pub(crate) mod file;
 pub mod lm;
+pub mod small;
 pub mod speaker;
 #[doc(hidden)]
 pub mod tiny;
@@ -292,10 +293,10 @@ pub fn is_zonos(model: &Path) -> bool {
         return crate::gguf::header(model).is_ok_and(|h| h.arch() == "zonos3");
     }
     if model.is_dir() {
-        return find_backbone(model).is_some();
+        return find_backbone(model).is_some() && !small::is_small(model);
     }
     let s = model.to_string_lossy();
-    s.split('/').count() == 2 && s.to_ascii_lowercase().contains("zonos3")
+    s.split('/').count() == 2 && s.to_ascii_lowercase().contains("zonos3") && !small::is_small(model)
 }
 
 /// The backbone a repository's load takes, and the decoder it takes by default.
