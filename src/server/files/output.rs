@@ -54,7 +54,7 @@ impl<'a> Batch<'a> {
         let ext = match mime {
             "audio/pcm" => "pcm".to_string(),
             "application/octet-stream" => "bin".to_string(),
-            _ => media::extension(&bytes, Some(mime), None),
+            _ => super::super::world::extension(mime).map_or_else(|| media::extension(&bytes, Some(mime), None), String::from),
         };
         let mut e = Entry::new(self.owner, &format!("output.{ext}"), mime, Some(bytes.len()))?;
         e.data = Some(Arc::new(bytes));
@@ -237,7 +237,11 @@ fn stream(api: &Api, who: Owner, path: &str, producer: Producer, sink: Sink) {
 }
 
 fn binary(ct: &str) -> bool {
-    ct.starts_with("audio/") || ct.starts_with("image/") || ct.starts_with("video/") || ct.starts_with("application/octet-stream")
+    super::super::world::extension(ct).is_some()
+        || ct.starts_with("audio/")
+        || ct.starts_with("image/")
+        || ct.starts_with("video/")
+        || ct.starts_with("application/octet-stream")
 }
 
 pub(super) fn respond(api: &Arc<Api>, path: &str, who: Owner, out: Output) -> ApiResult<Output> {

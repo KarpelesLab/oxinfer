@@ -334,7 +334,7 @@ fn actions(kind: Option<&str>, caps: &[advisor::Cap], world: Option<&str>, fermi
         Some("speech") if can(SpeechToSpeech) => json!(["oxinfer_chat"]),
         Some("speech") => json!(["oxinfer_speech"]),
         Some("isolation") => json!(["oxinfer_isolate_audio"]),
-        Some("depth") => json!(["oxinfer_depth"]),
+        Some("depth") => json!(["oxinfer_depth", "oxinfer_world"]),
         Some("segmentation") => json!(["oxinfer_segment"]),
         Some("ocr") => json!(["oxinfer_ocr"]),
         Some("video") => json!(["oxinfer_generate_video"]),

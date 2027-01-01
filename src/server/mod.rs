@@ -76,6 +76,7 @@ mod tools;
 mod video;
 pub mod watch;
 pub mod web;
+mod world;
 
 pub use activity::{RequestInfo, Stage as RequestStage};
 pub use keys::Role as KeyRole;
@@ -1800,6 +1801,7 @@ impl Api {
                 | "/v1/audio/speech"
                 | "/v1/audio/isolations"
                 | "/v1/images/depth"
+                | "/v1/images/world"
                 | "/v1/images/segment"
                 | "/v1/ocr"
                 | "/v1/videos"
@@ -2432,6 +2434,7 @@ impl Api {
             "/v1/audio/speech" if post => media::speech(self, &json_body(req)?),
             "/v1/audio/voices" if get => speech::voices(self, req),
             "/v1/audio/isolations" if post => tools::isolations(self, req),
+            "/v1/images/world" if post => world::export(self, &json_body(req)?),
             "/v1/images/depth" if post => tools::depth(self, req),
             "/v1/images/segment" if post => tools::segment(self, req),
             "/v1/ocr" if post => tools::ocr(self, req),
@@ -2461,6 +2464,7 @@ impl Api {
             | "/v1/audio/voices"
             | "/v1/audio/isolations"
             | "/v1/images/depth"
+            | "/v1/images/world"
             | "/v1/images/segment"
             | "/v1/ocr"
             | "/v1/videos"

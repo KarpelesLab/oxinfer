@@ -29,11 +29,11 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
         }
         if matches!(
             name,
-            "chat" | "generate_image" | "edit_image" | "speech" | "isolate_audio" | "segment" | "depth" | "embeddings"
+            "chat" | "generate_image" | "edit_image" | "speech" | "isolate_audio" | "segment" | "depth" | "embeddings" | "world"
         ) {
             props["file_mode"] = file_mode.clone();
         }
-        let mut keys = vec!["model"];
+        let mut keys = if name == "world" { Vec::new() } else { vec!["model"] };
         keys.extend_from_slice(required);
         out.push(tool(&format!("oxinfer_{name}"), desc, props, &keys, false));
     };
@@ -186,6 +186,13 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
         &["file"],
     );
     inference(
+        "world",
+        "Turn a 2:1 panorama into a textured 3D scene. Use a Depth Pro model for twelve-view reconstruction, or omit model and supply a matching radial f32 depth_map. Prefer file_mode=reference. Download viewer as HTML and open locally.",
+        json!({"image":picture,"depth_map":file,"sky_mask":picture,"foreground_masks":{"type":"array","items":picture,"maxItems":8},
+        "mesh_stride":{"type":"integer","minimum":1,"maximum":64,"default":2},"max_depth_jump":{"type":"number","minimum":0},"backdrop":flag,"response_format":{"enum":["glb","ply","viewer","f32"]}}),
+        &["image"],
+    );
+    inference(
         "ocr",
         "Read text from an image. JSON includes boxes and confidence. Markdown requires LayoutNet.",
         json!({"file":picture,"response_format":{"enum":["json","text","markdown"]},"dpi":int}),
@@ -284,6 +291,7 @@ pub(super) const INFERENCE_ROUTES: &[(&str, &str)] = &[
     ("speech", "/v1/audio/speech"),
     ("isolate_audio", "/v1/audio/isolations"),
     ("depth", "/v1/images/depth"),
+    ("world", "/v1/images/world"),
     ("segment", "/v1/images/segment"),
     ("ocr", "/v1/ocr"),
     ("generate_video", "/v1/videos"),
@@ -314,7 +322,7 @@ fn body(name: &str, args: &Value) -> Result<Value, String> {
     if fields.get("stream").is_some_and(|v| v != false) || fields.contains_key("stream_format") {
         return Err("MCP tools return complete results. Omit stream and stream_format.".into());
     }
-    if fields.get("model").and_then(Value::as_str).is_none_or(str::is_empty) {
+    if !(name == "world" && fields.contains_key("depth_map")) && fields.get("model").and_then(Value::as_str).is_none_or(str::is_empty) {
         return Err("model is required".into());
     }
     if name == "chat" {
@@ -639,7 +647,12 @@ fn result(ctx: &Context<'_>, name: &str, path: &str, response: ApiResponse, keep
             failure("Expected a file reference, but the server returned inline media")
         };
     }
-    if ct.starts_with("image/") || ct.starts_with("audio/") || ct.starts_with("video/") || ct == "application/octet-stream" {
+    if super::super::world::extension(ct).is_some()
+        || ct.starts_with("image/")
+        || ct.starts_with("audio/")
+        || ct.starts_with("video/")
+        || ct == "application/octet-stream"
+    {
         let mut result = json!({"content":[],"isError":false});
         result["content"] = Value::Array(vec![media(path, ct, Value::String(crate::b64::encode(&response.body)))]);
         return result;

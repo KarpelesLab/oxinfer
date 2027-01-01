@@ -341,6 +341,7 @@ fn fields(path: &str) -> Option<&'static [&'static str]> {
         "/v1/images/generations" | "/v1/images/edits" => &["image", "images", "mask", "control_image"],
         "/v1/audio/transcriptions" | "/v1/audio/translations" | "/v1/audio/isolations" => &["file"],
         "/v1/audio/speech" => &["voice_reference"],
+        "/v1/images/world" => &["image", "foreground_masks", "sky_mask", "depth_map"],
         "/v1/images/depth" | "/v1/images/segment" | "/v1/ocr" => &["image", "file"],
         "/v1/videos/depth" => &["video", "file"],
         "/v1/videos" | "/v1/videos/generations" => &[

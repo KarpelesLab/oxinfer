@@ -724,7 +724,7 @@ fn served_and_cached_operations_follow_the_checkpoint() {
             } else {
                 json!(["image-input", "depth-estimation"])
             },
-            json!(["oxinfer_depth"]),
+            json!(["oxinfer_depth", "oxinfer_world"]),
         ),
         (
             "film",
@@ -1058,4 +1058,21 @@ fn magi_preview_is_a_video_job_and_rejects_incompatible_inputs_before_loading() 
     let err = send(&api, &request, 400);
     assert!(err["error"]["message"].as_str().unwrap().contains("MAGI-2-preview"));
     assert!(!dir.path().join("cache/sand-ai--MAGI-2-preview").exists());
+}
+
+#[test]
+fn world_export_with_uploaded_depth_needs_no_checkpoint() {
+    let dir = TestDir::new("mcp-world");
+    let api = server(&dir, "api_key=boot");
+    let (w, h) = (16, 8);
+    let image = crate::b64::encode(&crate::png::encode_rgb(w, h, &crate::depth_pro::tests::image(w, h)));
+    let depth = crate::b64::encode(&1.0_f32.to_le_bytes().repeat(w * h));
+    let params = json!({"name":"oxinfer_world","arguments":{"image":image,"depth_map":depth,"file_mode":"reference"}});
+    let reply = rpc(&api, "tools/call", params, "boot");
+    let desc = &reply["result"]["structuredContent"];
+    assert_eq!(desc["filename"], "output.glb", "{reply}");
+    let data = api
+        .handle(&ApiRequest::new("GET", desc["download_url"].as_str().unwrap(), None, vec![]))
+        .collect();
+    assert!(data.body.starts_with(b"glTF"));
 }

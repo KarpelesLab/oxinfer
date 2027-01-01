@@ -993,6 +993,11 @@ fn handle(api: &Arc<Api>, tls: &Tls, req: &Request) -> Response {
                 );
             let ct = if download && !safe { "application/octet-stream" } else { mime };
             let mut resp = Response::new(status(full.status)).header("Content-Type", ct.to_string());
+            if let Some(ext) = super::world::extension(mime).filter(|_| !files) {
+                resp = resp
+                    .header("Content-Disposition", format!("attachment; filename=world.{ext}"))
+                    .header("Cache-Control", "private, no-store");
+            }
             if files {
                 resp = resp.header("Cache-Control", "private, no-store");
                 if download {

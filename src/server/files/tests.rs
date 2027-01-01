@@ -351,3 +351,85 @@ fn uploaded_sam_image_returns_downloadable_masks() {
         assert_eq!(crate::b64::encode(&bytes), inline["instances"][i]["mask"]);
     }
 }
+
+#[test]
+fn export_and_reuse_radial_depth_and_layered_meshes() {
+    let dir = TestDir::new("file-world");
+    let api = server(&dir);
+    let (w, h) = (32, 16);
+    let rgb = crate::depth_pro::tests::image(w, h);
+    let image = upload(&api, "image/png", &crate::png::encode_rgb(w, h, &rgb));
+    let d = 2.0_f32.to_le_bytes().repeat(w * h);
+    let depth = upload(&api, "application/octet-stream", &d);
+    let mut pixels = vec![0; w * h * 3];
+    pixels[..w * h].fill(255);
+    let sky = upload(&api, "image/png", &crate::png::encode_rgb(w, h, &pixels));
+    let base = json!({"image":image,"depth_map":depth,"sky_mask":sky});
+    let path = "/v1/images/world";
+    let request = |format: &str| {
+        let mut v = base.clone();
+        v["file_mode"] = json!("reference");
+        v["response_format"] = json!(format);
+        let desc = json(call(&api, "POST", path, "boot", v.to_string().as_bytes(), 200));
+        let bytes = call(&api, "GET", desc["download_url"].as_str().unwrap(), "", b"", 200).body;
+        (desc, bytes)
+    };
+    let (data, glb) = request("glb");
+    assert_eq!(data["filename"], "output.glb");
+    assert!(glb.starts_with(b"glTF"));
+    assert!(glb.windows(3).any(|b| b == b"sky"));
+    assert_eq!(call(&api, "POST", path, "boot", base.to_string().as_bytes(), 200).body, glb);
+    let (viewer, html) = request("viewer");
+    assert_eq!(viewer["filename"], "output.html");
+    assert!(String::from_utf8(html).unwrap().contains(&crate::b64::encode(&glb)));
+    assert!(request("ply").1.starts_with(b"ply"));
+    assert_eq!(request("f32").1, d);
+    for field in [
+        json!({"depth_map":"YQ=="}),
+        json!({"mesh_stride":0}),
+        json!({"backdrop":1}),
+        json!({"max_depth_jump":-1}),
+        json!({"image":depth}),
+        json!({"response_format":23}),
+    ] {
+        let mut v = base.clone();
+        v.as_object_mut().unwrap().extend(field.as_object().unwrap().clone());
+        call(&api, "POST", path, "boot", v.to_string().as_bytes(), 400);
+    }
+}
+
+#[test]
+fn depth_model_projects_twelve_views_for_panorama() {
+    let (dir, fdir) = crate::depth_pro::tests::tiny("world");
+    let mut opts = ServerOptions::from_pairs("keys_dir=none;api_key=boot;update_check=0;threads=2;log=0").unwrap();
+    opts.set("model", &format!("range={},focal={}", dir.display(), fdir.display()))
+        .unwrap();
+    let api = Api::new(opts).unwrap();
+    let (w, h) = (40, 20);
+    let image = upload(
+        &api,
+        "image/png",
+        &crate::png::encode_rgb(w, h, &crate::depth_pro::tests::image(w, h)),
+    );
+    let body = json!({"model":"range","image":image,"response_format":"f32","file_mode":"reference"});
+    let path = "/v1/images/world";
+    let desc = json(call(&api, "POST", path, "boot", body.to_string().as_bytes(), 200));
+    assert_eq!(desc["filename"], "output.f32");
+    let map = call(&api, "GET", desc["download_url"].as_str().unwrap(), "", b"", 200).body;
+    assert_eq!(map.len(), w * h * 4);
+    assert!(
+        map.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .all(|f| f.is_finite() && f > 0.)
+    );
+    let reuse = json!({"image":image,"depth_map":desc["file_id"],"max_depth_jump":0});
+    assert!(
+        call(&api, "POST", path, "boot", reuse.to_string().as_bytes(), 200)
+            .body
+            .starts_with(b"glTF")
+    );
+    drop(api);
+    let _ = std::fs::remove_dir_all(dir);
+}

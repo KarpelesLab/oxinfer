@@ -155,6 +155,7 @@ const INFERENCE: &[(&str, &str)] = &[
     ("POST", "/v1/audio/speech"),
     ("POST", "/v1/audio/isolations"),
     ("POST", "/v1/images/depth"),
+    ("POST", "/v1/images/world"),
     ("POST", "/v1/images/segment"),
     ("POST", "/v1/ocr"),
     ("POST", "/v1/videos/depth"),

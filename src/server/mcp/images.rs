@@ -128,6 +128,7 @@ pub(super) fn resolve(ctx: &Context<'_>, name: &str, data: &mut Value) -> Result
             return Ok(());
         }
         "segment" => &["image"],
+        "world" => &["image", "foreground_masks", "sky_mask"],
         "depth" if data["kind"] != "video" => &["file"],
         "ocr" => &["file"],
         "generate_video" => &["first_frame", "input_reference", "last_frame", "references"],
