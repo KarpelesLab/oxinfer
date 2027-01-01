@@ -65,11 +65,12 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | `POST /v1/audio/speech` | Orpheus, LFM3-Omni (its text to speech, [below](#spoken-replies-lfm3-omni-haru)), ZONOS3-Mini (44.1 kHz, the audio sent once generated; its fields in [ZONOS3-Mini](zonos.md)), Fish Audio Drama 3 (44.1 kHz, the audio sent per chunk of text; `voice` a speaker tag 0 to 15, its fields in [Drama 3](fish-drama.md)), Audio8 TTS (44.1 kHz, streamed as it is generated; `voice` a clip of its voices folder; its fields in [Audio8 TTS](audio8-tts.md)) | `input`, `voice` (the model's voices; OpenAI's names take the default one), `response_format` wav or pcm (16-bit 24 kHz mono, streamed as it is generated), `stream_format` sse; extensions `seed`, `temperature`, `top_p`, `repetition_penalty`; an array as `input` (1 to 64 texts, `voice` one name or an array) is generated as one batch and answered as JSON, `data[i].audio` the base64 WAV (or PCM) of `input[i]` |
 | `POST /v1/audio/isolations` | isolation (Inworld Voice Isolator) | `file` (multipart, or base64 in a JSON body), `response_format` wav (float32, the default) / wav16 / pcm / json (base64 voice and background), `output` voice / background, `output_sample_rate` (default 48000, 0 the input's), `lookahead_frames`, `window_frames`, `crossfade_frames`, `block_frames`, `cache_frames`, `chunk_seconds`, `overlap_seconds`, `offline_passes`: see [Voice isolation](voice-isolation.md) |
 | `POST /v1/images/segment` | segmentation | [SAM 3](sam3.md) accepts `image` and a short `prompt`. Returns per-object masks and boxes, a combined PNG or a transparent cutout |
+| `POST /v1/images/world` | Depth Pro or a supplied radial map | [Export a panorama](hunyuan-world.md#export-a-3d-scene-over-http) as GLB, PLY, an offline viewer or a float32 radial map |
 | `POST /v1/images/depth` | depth (Depth Pro 2) | `file` or `image` (multipart, or base64 in a JSON body), `focal_px`, `exif`, `response_format` json (focal length, fields of view, depth range, base64 `png` / `png16`, `depth` with `include_depth`) / png / png16 / f32: see [Depth estimation](depth.md) |
 | `POST /v1/videos/depth` | depth (Depth Pro 2) | `file` or `video` (MP4, MOV, Matroska / WebM, AVI), `mode` (buffered / unbuffered), `window`, `overlap`, `focal_px`, `response_format` json (each frame's depth range, `depth` with `include_depth`) / mp4 (the color preview) / f32: see [Depth estimation](depth.md#video) |
 | `POST /v1/ocr` | ocr (OCRia-nano-1) | the image as `file` or `image` (multipart, or base64 in a JSON body), `response_format` json (the page: `lines` with `text`, `confidence`, `box`, `bbox`, `script`, `words`; `text`, `script`, `upside_down`, `sideways`; with LayoutNet loaded (`layoutnet=1` in the model's options) `layout`: blocks, tables with their cells, Markdown; the default) / text / markdown (LayoutNet's), `structure`, `dpi`, `plain`, `det_long_side`, `det_thresh`, `det_merge`, `adaptive`, `gutter`, `orient`, `rescue`, `junk`, `faint`, `clean`, `bidi`, `layout`, `exif` (photos upright per their EXIF orientation, default on; the page's `exif_orientation`): see [OCR with OCRia-nano-1](ocr-nano.md) |
 | `GET /v1/audio/voices?model=ID` | speech models, LFM3-Omni | the model's voices up front (it is loaded first when needed): `data` (`id`, `name`, and `label` / `language` for ZONOS3), `default`, `aliases` (OpenAI's names, which take the default), `accepts_any`; `/v1/models/{id}` also has `voices` once the model is loaded |
-| `POST /v1/videos` (also `/v1/videos/generations`), `GET /v1/videos`, `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, `POST /v1/videos/{id}/cancel`, `DELETE /v1/videos/{id}` | video (MiniMax-H3, LTX, LongCat, Joi) | asynchronous jobs in the shape of OpenAI's videos API: see [below](#video-generation) |
+| `POST /v1/videos` (also `/v1/videos/generations`), `GET /v1/videos`, `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, `POST /v1/videos/{id}/cancel`, `DELETE /v1/videos/{id}` | video (MiniMax-H3, LTX, LongCat, Joi, [MAGI-2-preview](magi2.md#serving-the-preview)) | asynchronous jobs in the shape of OpenAI's videos API: see [below](#video-generation) |
 
 `prompt` on `/v1/completions` and `input` on `/v1/embeddings` accept text, a nonempty array of
 token IDs, or a batch of either. Each ID must be an unsigned 32-bit integer in the model's
@@ -120,7 +121,10 @@ shows the same workflow for a harness.
 Janus models that advertise `text` and `image-input` also accept multi-turn
 `POST /v1/chat/completions` with user text and images. A single load can
 also generate images through `/v1/images/generations`. Janus uses up to
-4,096 positions, including 578 per input image.
+4,096 positions, including 578 per input image. BAGEL can interleave text
+and up to eight images within 8,192 positions, and supports thinking.
+Both models support streaming. Use plain text responses without tools,
+profiles or JSON schemas for these two chat routes.
 
 A speech model advertising `voice-cloning` can take an uploaded
 `voice_reference` in `POST /v1/audio/speech`. When `voice_reference_text`
@@ -331,6 +335,18 @@ model may also be ComfyUI's single-file transformer with the `vae` option (its i
 
 ### Video generation
 
+The [cluster](cluster.md#temporary-files-between-members) can send a
+video request to a member with the model. Use the returned job ID and
+the same key to follow events, cancel, fetch a variant or delete the
+job through any reachable member. The listing on the submitting gateway
+includes up to 32 recently forwarded jobs from workers it can reach.
+To get a reusable file, add `file_mode=reference` to the content query.
+
+[MAGI-2-preview](magi2.md#serving-the-preview) takes a prompt and optionally
+a single `first_frame` or multiple image `references`. Its defaults are
+896×512, 10 seconds, 100 steps and seed 42. Set `refine` to a target
+size such as `1920x1088` and use `refiner_steps` for the second pass.
+
 The same jobs support [LongCat avatars](longcat-avatar.md#serving-a-talking-avatar)
 with a required prompt and speech recording, and [Joi](joi.md) with a required portrait
 and optional speech or motion instructions. See their guides for model-specific fields.
@@ -387,7 +403,7 @@ curl -s localhost:8080/v1/videos -F model=h3 -F prompt="..." -F input_reference=
 | `references` | images, audio clips and videos, in the order the prompt names them (ref2va: a model whose folder is the release's `Ref2VA/`); `ref_image_edge` the short edge image references are encoded at |
 | `response_format` | the video file: `mp4` (H.264 + AAC, the default), `webm` (VP9 + Opus) or `avi` (Motion JPEG + PCM) |
 
-In JSON the media are `data:` or `http(s)://` URLs (`input_reference` may be OpenAI's
+In JSON the media can be [file IDs](files.md), `data:` or `http(s)://` URLs (`input_reference` may be OpenAI's
 `{"image_url": ...}`); in a multipart body files (`references[]` repeated) or URL fields. The
 `video` object has OpenAI's fields (`id`, `object`, `model`, `status` `queued` / `in_progress` /
 `completed` / `failed`, and `cancelled` here, `progress` 0 to 100, `created_at`, `completed_at`,
@@ -2728,7 +2744,7 @@ from loopback addresses. Every user of the machine is local too.
 - Every inference endpoint: `POST /v1/chat/completions`, `/v1/responses`,
   `/v1/responses/input_tokens`, `/v1/messages`,
   `/v1/messages/count_tokens`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/perturbations`, `/v1/systemone`, `/v1/decide`,
-  `/v1/images/generations`, `/v1/images/edits`, `/v1/images/depth`, `/v1/images/segment`, `/v1/audio/transcriptions`,
+  `/v1/images/generations`, `/v1/images/edits`, `/v1/images/depth`, `/v1/images/world`, `/v1/images/segment`, `/v1/audio/transcriptions`,
   `/v1/audio/translations`, `/v1/audio/speech`, `/v1/audio/isolations`, `/v1/ocr`, `/v1/videos`,
   `/v1/videos/generations`, `/v1/videos/depth`; `GET /v1/audio/voices`; the video jobs (`GET /v1/videos`, and `GET`,
   `POST`, `DELETE` under `/v1/videos/ID`).
@@ -2776,8 +2792,7 @@ client; `--no-remote-media` turns that off for everyone.
 
 Not implemented: rate limits and quotas per key, a list of the models a key may use, accounting
 of a key's use beyond `last_used`, an expiry date, renaming a key or changing its role (revoke
-it and make another), and ownership of video jobs (a user key sees and can delete the video
-jobs of the others).
+it and make another). Video jobs and temporary files belong to their creating key.
 
 Checked, in the tests (`src/server/keys.rs`, `src/server/keys_tests.rs`, tiny random checkpoints
 on the CPU): the store's file and directory modes, that neither the file, the list nor the

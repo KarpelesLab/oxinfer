@@ -263,6 +263,13 @@ stores requested output references when it receives the result. Static
 `--peer` servers can run that inference, but do not share a file namespace.
 The file store is memory-only and disappears on restart.
 
+A video job stays on the worker that accepted it. If the requested video
+model is unavailable locally, a cluster gateway can choose a member that
+advertises it. Job IDs locate the worker for status, events, content and
+owner-only controls. A signed export of a video, soundtrack or thumbnail
+creates a separate temporary file on the gateway handling the content
+request. Deleting that file leaves the original job alone.
+
 ### The members and the map
 
 A member is known by its node id and reached at any of several addresses: those it lists
@@ -2837,9 +2844,8 @@ connections were kept, every forwarded request paid it twice: 31 ms at the media
 
 Limits:
 
-- Video jobs (`/v1/videos`) are not forwarded (a job is polled by id on the machine that runs
-  it), nor are the management API, the prompt-cache and status endpoints: those are each
-  machine's own.
+- Static peers keep video jobs (`/v1/videos`), management, prompt caches and status local.
+  Cluster members support [routed video jobs](server.md#video-generation).
 - Two servers may name each other as peers (a forwarded request is never forwarded again), but
   each then balances on its own.
 - A peer whose every HTTP worker (`--workers`, default 32) is busy with a response that is not

@@ -153,7 +153,46 @@ mask. Include `prompt` in every request. Edits accept an empty prompt.
 Masked edits default to the input size. API sizes must be 2:1 with height
 64 to 2048, divisible by 16. You can set `guidance`, `true_cfg_scale`,
 `negative_prompt`, `seed` and `steps`, or request progress with `stream`.
-For 3D export, pass the resulting PNG to `oxinfer world --panorama`.
+For 3D export, pass the resulting PNG to `oxinfer world --panorama` or
+reuse its [file ID](files.md) in the next request.
+
+## Export a 3D scene over HTTP
+
+The native web UI offers **Tools → Depth → 3D panorama**. For an agent
+use `oxinfer_world`. Over HTTP send this JSON to `POST /v1/images/world`
+with your own model alias and file ID.
+
+```json
+{
+  "model": "depth-pro",
+  "image": "file-…",
+  "response_format": "glb",
+  "mesh_stride": 2,
+  "max_depth_jump": 0.1,
+  "file_mode": "reference"
+}
+```
+
+Use a 2:1 panorama up to 4096×2048. The model is a registered Depth Pro
+checkpoint. It estimates radial distances from twelve perspective views.
+To reuse an earlier map, omit `model` and set `depth_map` to the file ID
+of the float32 result from this endpoint. The ordinary image depth API
+returns optical-axis depths and cannot supply this radial map directly.
+Inputs also accept inline base64 or base64 data URLs.
+
+Select `glb` (default), `ply`, `viewer` (standalone HTML) or `f32`
+(radial distances). With reference mode, download the file using the
+top-level `download_url`. Otherwise the response contains the bytes.
+Save the viewer with an `.html` extension and open it locally. Set
+`backdrop` to false to leave gaps in GLB. `mesh_stride` ranges from 1
+to 64 and defaults to 2. The server limits the sampled grid to 2,097,152
+points and the total layer texture area to 32 Mi pixels.
+
+For separate layers supply `foreground_masks` with at most eight
+same-size white-on-black masks in near-to-far order, and an optional
+`sky_mask`. A mask can be the file ID of a SAM 3 result. The export
+route splits visible surfaces. The CLI also offers automatic text masks,
+MoGe, layer filling and saving intermediate files.
 
 ## Layers and depth
 

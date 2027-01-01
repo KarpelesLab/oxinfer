@@ -80,6 +80,7 @@ arguments and assistant history never trigger file retrieval.
 | Chat and Responses | `{"type":"image_url","image_url":{"url":"file-…"}}`, `{"type":"input_image","file_id":"file-…"}`, `{"type":"input_file","file_id":"file-…"}` |
 | Chat or audio embeddings | `{"type":"input_audio","input_audio":{"file_id":"file-…","format":"wav"}}` |
 | Messages | `{"type":"image","source":{"type":"url","url":"file-…"}}` |
+| [3D export](hunyuan-world.md#export-a-3d-scene-over-http) | `image`, `depth_map`, `foreground_masks` and `sky_mask` |
 | Generation and editing | `image`, `images`, `mask`, `control_image` where supported |
 | Speech and voice chat | `voice_reference` or `audio.voice_reference` for a supported voice model |
 | Transcription, translation, isolation, segmentation, depth, OCR | `file` or a top-level `file_id`. Transcription and translation accept JSON with a file ID or multipart |
@@ -94,7 +95,7 @@ storage is full.
 
 | Output | Where to find the file |
 |---|---|
-| Binary audio, video, depth or image | Top-level descriptor |
+| Binary audio, video, depth, 3D scene or image | Top-level descriptor |
 | Images, layers and batch speech | Each `data[]` entry has `file_id` and `download_url`. Streamed images retain progress and deliver the file in the completed event |
 | Spoken chat | `choices[].message.audio` retains its audio ID and gains a separate `file_id`. Streamed speech accumulates PCM until the final audio event |
 | Segmentation, depth and isolation JSON | Descriptors replace `instances[].mask`, `png`, `png16`, `depth`, `voice` or `background` as applicable |

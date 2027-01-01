@@ -177,9 +177,11 @@ checkpoint returns probabilities through `oxinfer_transcribe`. Require
 For spoken replies, find `speech-to-speech` with `oxinfer_chat` and
 request [audio output](server.md#spoken-replies-lfm3-omni-haru).
 Find `decisions` with `oxinfer_systemone` for Clef-2 or `oxinfer_decide`
-for [JEV and GEV](decisions.md). Janus image models with `text` and
+for [JEV and GEV](decisions.md). Janus and BAGEL image models with `text` and
 `image-input` can also answer a question with `oxinfer_chat`. Use plain
-text and user image parts for Janus.
+text and user image parts for these models. BAGEL also supports thinking.
+To export a 2:1 panorama, use `oxinfer_world` with a Depth Pro model
+or a previously computed radial depth map.
 
 Administrators can also call `oxinfer_cache_list` with `component:true`
 to see dependencies such as SNAC, Depth Pro's focal estimator and
@@ -297,12 +299,14 @@ emitted by a chat model are for the caller to handle.
 | `oxinfer_generate_image`, `oxinfer_edit_image` | `prompt`, optional `size`, `steps`, `seed`. Edits require `image` and can take a `mask` |
 | `oxinfer_transcribe`, `oxinfer_translate` | `file` or array of files, optional `language` and `response_format` |
 | `oxinfer_voices`, `oxinfer_speech` | List voices with `model` alone. Synthesize `input` with an optional `voice` as WAV |
+| `oxinfer_world` | [Export a 3D scene](hunyuan-world.md#export-a-3d-scene-over-http) from a panorama in `image`. Supply a Depth Pro `model` or a `depth_map`, optionally `sky_mask` and `foreground_masks` |
 | `oxinfer_segment` | [Find matching objects](sam3.md) with an `image` and `prompt`. Choose `response_format` of `json`, `boxes`, `png` or `cutout` |
 | `oxinfer_isolate_audio`, `oxinfer_depth`, `oxinfer_ocr` | `file`. For video depth set `kind` to `video` |
 | `oxinfer_generate_video` | For [Joi](joi.md) supply `first_frame`, optional `audio_input` and an optional motion prompt. [LongCat avatar](longcat-avatar.md#serving-a-talking-avatar) needs `audio_input` plus `prompt`, with optional `first_frame`, `frames` and `segments`. [MAGI-2-preview](magi2.md#serving-the-preview) takes `prompt`, optional `first_frame` or image `references`, `seconds`, `size`, `negative_prompt` and optional `refine` size with `refiner_steps`. Other pipelines require `prompt` and may take `first_frame`, `last_frame`, `references` or LTX `audio_input`. Keep the returned job ID |
 
 ### Transfer media without putting bytes in the conversation
 
+Read `oxinfer_system.temporary_files` for availability and limits.
 The host application can transfer the bytes directly over HTTP. The MCP
 client only needs the file IDs and metadata. Use a direct API key or
 trusted local connection. Keep the same credentials for later tool calls.
