@@ -630,8 +630,9 @@ __device__ __forceinline__ float flash_exp(float x) {
 }
 
 // Queries `qlo..qhi` against keys `klo..khi` (rows of the same planes: `p.n` is their stride).
-// FQ: the queries of a block of 4 FQ threads (64, or 128: half the reads of keys and values per
-// product). NP 1 has no second planes in shared memory.
+// FQ: queries per block of 4 FQ threads. The default is 64. FQ=128 halves the reads of
+// keys and values per product. FQ=32 keeps SD 1.x's 160-channel heads under 80 KiB.
+// NP 1 has no second planes in shared memory.
 template <int HD, int NP = 3, int FQ = 64>
 __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 klo, u32 khi) {
     const u32 HW = HD / 2, QLD = HW + 4;
@@ -653,14 +654,13 @@ __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 
     u32 head = blockIdx.y, q0 = qlo + blockIdx.x * FQ;
     if (q0 >= qhi) return;
     u32 nq = min((u32)FQ, qhi - q0);
-    // HD 64 or 128, or (FQ 64) another multiple of 32 (96 for heads of 81 to 96 values, the
-    // reads below then in other shares) or of 16 (80: the scores' last step 16 wide, the reads
-    // of queries and keys as 16-byte pieces dealt over all threads).
-    static_assert(FQ == 64 ? HD % 16 == 0 : HD % 64 == 0, "flash_body: HD");
+    // Smaller blocks also handle HD 96 and 160 (different shares of the loads below)
+    // and 48 and 80 (a final 16-wide score step and queries and keys read in 16-byte
+    // pieces dealt over all threads).
+    static_assert(FQ == 128 ? HD % 64 == 0 : (FQ == 32 || FQ == 64) && HD % 16 == 0, "flash_body: HD");
     constexpr bool KG = HD % 32 != 0;
     constexpr u32 KU = HW / 4; // 16-byte pieces of a row of queries or keys
-    // A thread's part of a 64-row tile of HD halves: a quarter of a row (8 words a read, or
-    // with HD 96 4).
+    // A thread takes a quarter of a query row (8 words a read, or 4 for HD 96 and 160).
     constexpr u32 QR = (HW / 4) % 8 == 0 ? 8 : 4;
     u32 tr = tid >> 2, to = (HW / 4) * (tid & 3);
     if constexpr (KG) {
@@ -711,7 +711,7 @@ __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 
     const u32 TPR = VG ? 8 : 4 * FQ / HD;
     u32 vr = tid / TPR, vo = (32 / TPR) * (tid % TPR);
     auto vrow = [&](int i) -> u32 { return VG ? vr + (4 * FQ / 8) * i : vr; };
-    // (Rows past HD when HD 8 is not a multiple of 4 FQ: none.)
+    // The final iteration may have fewer than 4 FQ / 8 rows.
     auto vin = [&](int i) -> bool { return (HD * 8) % (4 * FQ) == 0 || vrow(i) < HD; };
     auto vcol = [&](int i) -> u32 { return VG ? vo : vo + 4 * i; };
     // This warp's 32 queries, its 16 keys of a step, its HD / 4 output channels (ntu tiles from

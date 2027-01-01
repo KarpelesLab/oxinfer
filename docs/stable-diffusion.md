@@ -560,13 +560,17 @@ prediction. The products are the split GEMM of the FLUX.1 plan (`gemmi_K`: the b
 stored, float32 input rows as pairs of halves, float32 sums); a convolution is that GEMM over
 rows of its taps, written by one kernel that also applies the group norm (its
 statistics summed in float64), the SiLU and the 2x nearest upsampling in front of it. The
-attention is FLUX.1's flash kernel over pairs of halves, heads padded with zeros to 64 or 128
-channels (heads wider than 128, SD 1.5's 160 at its lowest level, are declined), the text's
-keys in planes as long as the longer of the queries and the keys (SD 2's 8x8 level has 64
-queries and 77 keys). Layer norms, GEGLU (erf), biases and residuals are small kernels between
-the products. Declined, the per-operation path runs as before: a layer not in bf16 or without
-a device copy, an activation of 32768 or more (the halves' range), a VAE attention op, not
-enough device memory, `OXINFER_GPU_CHECK=1` / exact mode, and `OXINFER_SD_UNET_GPU=0`.
+attention uses FLUX.1's flash kernel over pairs of halves, with zero padding to the next
+supported head width (48, 64, 80, 96, 128 or 160 channels). SD 1.5 uses 40, 80 and 160.
+At 160 channels a block processes 32 queries to fit in 76 KiB of shared memory. The other
+widths use 64 queries per block. The text keys have planes as long as the longer of the
+queries and the keys (SD 2's 8x8 level has 64 queries and 77 keys). Layer norms, GEGLU
+(erf), biases and residuals are small kernels between the products.
+
+The per-operation path handles unsupported weight layouts, missing device copies, heads
+wider than 160, activations of 32768 or more (the halves' range), a VAE attention op,
+insufficient device or shared memory, `OXINFER_GPU_CHECK=1` / exact mode and
+`OXINFER_SD_UNET_GPU=0`.
 
 Before and after, interleaved (two runs each; the same command as above, `--profile`):
 

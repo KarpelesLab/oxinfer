@@ -12,7 +12,7 @@
 //! A convolution is that GEMM over rows of its taps
 //! (`u_im2col`, which folds the group norm, the SiLU and the 2x nearest upsampling in front of it
 //! into the rows it writes). The attention is FLUX.1's flash kernel over pairs of halves, heads
-//! padded with zeros to 64, 80, 96 or 128 channels; its queries and keys as pairs of halves, its
+//! padded with zeros to 48, 64, 80, 96, 128 or 160 channels; its queries and keys as pairs of halves, its
 //! values scaled per head into float16's range. What sits between (`cuda_unet.cu`): layer norms, GEGLU,
 //! biases and residuals, concatenations. Group-norm statistics are summed in float64.
 //!
@@ -21,7 +21,7 @@
 //! request the residual stream before the last block alongside the normalized output.
 //!
 //! Declined (the caller runs its per-operation path): a layer without a device copy in a format
-//! the GEMM takes, a VAE attention op, heads wider than 128, an activation of 32768 or more (the halves'
+//! the GEMM takes, a VAE attention op, heads wider than 160, an activation of 32768 or more (the halves'
 //! range), not enough device memory; `gpu::exact` and `OXINFER_GPU_CHECK`; and
 //! `OXINFER_SD_UNET_GPU=0` for UNet / ViT or `OXINFER_CLIP_DEVICE_PASS=0` for CLIP.
 
@@ -121,8 +121,7 @@ pub(in crate::cuda) struct Funcs {
     qk: F,
     vscale: F,
     v: F,
-    /// Heads of 64, of 80, of 96, of 128.
-    attn: [F; 4],
+    attn: [F; HEADS.len()],
     unpad: F,
 }
 
@@ -216,15 +215,13 @@ impl Consts {
     }
 }
 
-/// The widest head a pass pads to (64, 80, 96 or 128; with `no80` 96 for heads of 65 to 80).
-fn head_pad(dh: usize, no80: bool) -> Option<usize> {
-    match dh {
-        1..=64 => Some(64),
-        65..=80 if !no80 => Some(80),
-        65..=96 => Some(96),
-        97..=128 => Some(128),
-        _ => None,
-    }
+/// Padded widths supported by the split flash kernels, smallest first.
+const HEADS: [usize; 6] = [48, 64, 80, 96, 128, 160];
+
+/// At 160 channels a full 64-query block would take 107 KiB of shared
+/// memory. A 32-query block uses 76 KiB and keeps the same score arithmetic.
+fn flash_queries(hd: usize) -> usize {
+    if hd == 160 { 32 } else { 64 }
 }
 
 /// Plan the tensors in one reusable allocation. A slot's last consumer must
@@ -347,9 +344,10 @@ impl CudaUnet {
             let mut f = std::ptr::null_mut();
             (unsafe { be.cu.cuModuleGetFunction(&mut f, module, c.as_ptr()) } == 0).then_some(f)
         };
-        let attn = |name: &str, hd: usize| {
-            get(name)
-                .filter(|&f| unsafe { be.cu.cuFuncSetAttribute(f, MAX_DYNAMIC_SHARED, flash_smem(hd, 64, 2) as c_int) } == 0)
+        let attn = |hd: usize| {
+            let smem = flash_smem(hd, flash_queries(hd), 2);
+            get(&format!("u_attn{hd}"))
+                .filter(|&f| unsafe { be.cu.cuFuncSetAttribute(f, MAX_DYNAMIC_SHARED, smem as c_int) } == 0)
                 .unwrap_or(std::ptr::null_mut())
         };
         Some(Funcs {
@@ -365,14 +363,18 @@ impl CudaUnet {
             qk: get("u_qk")?,
             vscale: get("u_vscale")?,
             v: get("u_v")?,
-            attn: [
-                attn("u_attn64", 64),
-                attn("u_attn80", 80),
-                attn("u_attn96", 96),
-                attn("u_attn128", 128),
-            ],
+            attn: HEADS.map(attn),
             unpad: get("u_unpad")?,
         })
+    }
+
+    // Decline at planning time if no suitable kernel fits the device's
+    // shared-memory limit. Avoid running half a UNet before falling back.
+    fn head_pad(&self, dh: usize) -> Option<usize> {
+        HEADS
+            .into_iter()
+            .zip(self.f.attn)
+            .find_map(|(hd, f)| (dh > 0 && dh <= hd && !(self.no80 && hd == 80) && !f.is_null()).then_some(hd))
     }
 
     fn sc(&self, s: S) -> u64 {
@@ -623,7 +625,7 @@ impl CudaUnet {
                         }
                         let mut attn = |a: &Attn, kv_in: usize, kv_rows: usize| -> Result<At, String> {
                             let dh = ch / a.heads.max(1);
-                            let hd = head_pad(dh, self.no80).ok_or_else(|| format!("heads of {dh}"))?;
+                            let hd = self.head_pad(dh).ok_or_else(|| format!("heads of {dh}"))?;
                             let ws = [&a.q, &a.k, &a.v, &a.o].map(|l| self.wl(l));
                             let [Some(q), Some(k), Some(v), Some(o)] = ws else {
                                 return Err(no.clone());
@@ -1018,7 +1020,7 @@ impl CudaUnet {
         for l in &m.layers {
             let a = &l.attn;
             let dh = ch / a.heads.max(1);
-            let hd = head_pad(dh, self.no80).ok_or_else(|| format!("heads of {dh}"))?;
+            let hd = self.head_pad(dh).ok_or_else(|| format!("heads of {dh}"))?;
             let [Some(q), Some(k), Some(v), Some(o), Some(fc1), Some(fc2)] = [&a.q, &a.k, &a.v, &a.o, &l.fc1, &l.fc2].map(|l| self.wl(l))
             else {
                 return Err(no());
@@ -1207,12 +1209,11 @@ impl CudaUnet {
         let be = self.be;
         let f = &self.f;
         let (heads, dh, hd) = (a.heads, a.dh, a.hd);
-        let fa = f.attn[match hd {
-            64 => 0,
-            80 => 1,
-            96 => 2,
-            _ => 3,
-        }];
+        let Some(index) = HEADS.iter().position(|&w| w == hd) else {
+            return false;
+        };
+        let fa = f.attn[index];
+        let fq = flash_queries(hd);
         if fa.is_null() {
             return false;
         }
@@ -1281,9 +1282,9 @@ impl CudaUnet {
             ok = ok
                 && be.launch_shm(
                     fa,
-                    (n.div_ceil(64) as u32, hu, 1),
-                    256,
-                    flash_smem(hd, 64, 2),
+                    (n.div_ceil(fq) as u32, hu, 1),
+                    4 * fq as u32,
+                    flash_smem(hd, fq, 2),
                     &mut args![p, nu, kru],
                 );
         }

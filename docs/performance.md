@@ -13882,9 +13882,8 @@ SDXL-Turbo 76.1 dB, SDXL base 79.1 dB, FLUX.2 81.6 dB at 512x512 and 80.0 dB at 
   the device, the convolutions as the FLUX.1 plan's split GEMM over tap rows written by one
   kernel with the group norm, SiLU and upsampling folded in, FLUX.1's flash attention with
   heads padded to 64 or 128. Its profile on the SDXL base batch (`OXINFER_GPU_PROFILE=1`): GEMMs
-  464 ms, attention 86 ms, norms and tap rows 34 ms, the rest 22 ms. SD 1.5 (heads of 160 at its
-  lowest level) is declined and keeps the per-operation path; no SD 1.5 checkpoint was at hand
-  to time it.
+  464 ms, attention 86 ms, norms and tap rows 34 ms, the rest 22 ms. These timings predate
+  support for SD 1.5. Its 160-channel heads now use 32-query blocks in the same plan.
 - **FLUX.2 [klein]** ([FLUX.2](flux2.md#on-cuda)): FLUX.1's whole-pass plan with a SwiGLU
   kernel, the shared modulations repeated per block, the text entering embedded. The first
   pass also uploads the 7.8 GB of weights (about 1 s).

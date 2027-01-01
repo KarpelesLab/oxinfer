@@ -189,10 +189,22 @@ fn rel(y: &[f32], r: &[f32]) -> f64 {
 fn pass_matches_reference() {
     let Some(be) = cuda() else { return };
     let mut sess = CudaUnet::new(be).expect("the UNet kernels");
+    check_pass(be, &mut sess, 64, 4, 2);
+    // SD 1.x's 40, 80 and 160 channels per head. Both query block sizes
+    // have a tail at 48 pixels and the text covers a partial second key tile.
+    assert_eq!(sess.head_pad(40), Some(48));
+    assert_eq!(sess.head_pad(80), Some(80));
+    assert_eq!(sess.head_pad(160), Some(160));
+    assert_eq!(sess.head_pad(161), None);
+    check_pass(be, &mut sess, 160, 8, 2);
+    check_pass(be, &mut sess, 160, 2, 4);
+}
+
+fn check_pass(be: &CudaBackend, sess: &mut CudaUnet, c: usize, self_heads: usize, cross_heads: usize) {
     let mut seed = 7u64;
     let s = &mut seed;
     // More text tokens (70) than pixels (48): the key planes are as long as the longer.
-    let (h, w, c0, c, cd, m, nb, inner) = (8, 6, 32, 64, 64, 70, 2, 256);
+    let (h, w, c0, cd, m, nb, inner) = (8, 6, 32, 64, 70, 2, 256);
     let ct = 2 * c;
     let wc1 = W::new(be, c, 9 * c0, 0.1, s);
     let wc2 = W::new(be, c, 9 * c, 0.05, s);
@@ -210,8 +222,7 @@ fn pass_matches_reference() {
     let bias_img: Vec<f32> = (0..nb * c).map(|_| rnd(s)).collect();
     let lat: Vec<Vec<f32>> = (0..nb).map(|_| (0..h * w * c0).map(|_| rnd(s) * 4.0).collect()).collect();
     let ctx: Vec<Vec<f32>> = (0..nb).map(|_| (0..m * cd).map(|_| rnd(s)).collect()).collect();
-    // Self-attention: 4 heads of 32 (padded to 64 for the flash kernels, with biases);
-    // cross-attention: 2 heads of 64 without.
+    // Self-attention with projection biases, cross-attention without.
     fn attn(ws: &[W], heads: usize, bias: bool) -> crate::gpu::unet::Attn<'_> {
         let l = |i: usize| if bias { ws[i].lin() } else { Lin { bias: None, ..ws[i].lin() } };
         crate::gpu::unet::Attn {
@@ -274,9 +285,9 @@ fn pass_matches_reference() {
                     proj_in: pin.lin(),
                     blocks: vec![Block {
                         n1: lns[0].norm(0),
-                        a1: attn(&a1, 4, true),
+                        a1: attn(&a1, self_heads, true),
                         n2: lns[1].norm(0),
-                        a2: attn(&a2, 2, false),
+                        a2: attn(&a2, cross_heads, false),
                         n3: lns[2].norm(0),
                         ff1: ff1.lin(),
                         ff2: ff2.lin(),
@@ -340,14 +351,20 @@ fn pass_matches_reference() {
         }
         let mut hs = pin.apply(&nt.apply(&t5, ct, 32, false), true);
         let hn = lns[0].apply(&hs, ct, 0, false);
-        let o = attention(&a1[0].apply(&hn, true), &a1[1].apply(&hn, true), &a1[2].apply(&hn, true), 4, ct);
+        let o = attention(
+            &a1[0].apply(&hn, true),
+            &a1[1].apply(&hn, true),
+            &a1[2].apply(&hn, true),
+            self_heads,
+            ct,
+        );
         add(&mut hs, &a1[3].apply(&o, true));
         let hn = lns[1].apply(&hs, ct, 0, false);
         let o = attention(
             &a2[0].apply(&hn, false),
             &a2[1].apply(&ctx[b], false),
             &a2[2].apply(&ctx[b], false),
-            2,
+            cross_heads,
             ct,
         );
         add(&mut hs, &a2[3].apply(&o, true));
@@ -364,7 +381,7 @@ fn pass_matches_reference() {
         let mut t6 = pout.apply(&hs, true);
         add(&mut t6, &t5);
         let e = rel(&out[b], &t6);
-        eprintln!("image {b}: rel L2 {e:.2e}");
+        eprintln!("heads {} and {}, image {b}: rel L2 {e:.2e}", ct / self_heads, ct / cross_heads);
         assert!(e < 2e-5, "image {b}: rel L2 {e:.2e}");
     }
 }
