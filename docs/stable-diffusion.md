@@ -676,6 +676,22 @@ allocations from 4,824 to 3,364 MiB (Nsight Systems, including weights). The
 noise predictions matched byte for byte at all nine sizes. Warm 512x512 denoising
 time was 104 ms in both builds.
 
+**CUDA VAE frame buffers** use the driver's stream-ordered allocator. After
+the last use of a frame, later layers can reuse that memory for other
+frame sizes. Drivers without memory pools and `OXINFER_VAE_GPU_ASYNC=0`
+use the original per-pass pool of buffers matched by size.
+
+SD-Turbo on the Spark used these amounts for temporary buffers. The
+stream-ordered columns come from the CUDA pool high-water marks. The
+driver returned all reserved bytes at the end of each pass. Median
+decode times exclude the first image of each run, with 12 warm images
+per mode at 512 and 6 at 1024. The RGB bytes matched exactly.
+
+| Image | Previous buffers | Peak live | Peak reserved | Previous decode | Stream-ordered decode |
+|---|---:|---:|---:|---:|---:|
+| 512x512 | 1,252.9 MiB | 640.5 MiB | 800 MiB | 152 ms | 146 ms |
+| 1024x1024 | 4,963.5 MiB | 2,562 MiB | 3,040 MiB | 740 ms | 691 ms |
+
 **VAE decoding on CUDA** schedules neighboring 3x3 convolution blocks over the same
 image region, and computes each pixel's peak magnitude during group norm so scaling
 for a convolution reads fewer values. When the pixel count and channel count are

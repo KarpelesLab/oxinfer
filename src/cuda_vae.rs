@@ -16,9 +16,10 @@
 //! step accumulated in float32 (about 1e-6 of the float32 result; `OXINFER_VAE_GPU_HALF=1`: the
 //! activation as one half, one product a step). A layer whose weights are not
 //! exact in float16, and every layer with `OXINFER_VAE_GPU_F32=1`, runs the float32 FMA kernel
-//! on float32 weights instead, which differs from the host only by the order of the sums. The
-//! buffers of a pass are handed out again by size while it runs and freed at its end (so are the
-//! weights on a discrete card, whose memory a transformer wants). A pass that cannot run (out
+//! on float32 weights instead, which differs from the host only by the order of the sums.
+//! Frame allocations and releases are queued on the engine stream. Older drivers and
+//! `OXINFER_VAE_GPU_ASYNC=0` reuse buffers of each size until the pass ends. On discrete
+//! cards a pass also releases the weights. A pass that cannot run (out
 //! of device memory, a kernel error) returns `None`: the caller's host path runs.
 //!
 //! Used by [`crate::longcat_avatar::vae`] (the Wan 2.1 video VAE), [`crate::qwen_image::vae`]
@@ -43,6 +44,10 @@ dlsym::library! {
         unsafe extern "C" {
             fn cuMemAlloc_v2(ptr: *mut u64, bytes: usize) -> c_int;
             fn cuMemFree_v2(ptr: u64) -> c_int;
+            #[optional]
+            fn cuMemAllocAsync(ptr: *mut u64, bytes: usize, stream: *mut c_void) -> c_int;
+            #[optional]
+            fn cuMemFreeAsync(ptr: u64, stream: *mut c_void) -> c_int;
             fn cuMemcpyHtoD_v2(dst: u64, src: *const c_void, bytes: usize) -> c_int;
             fn cuMemcpyDtoH_v2(dst: *mut c_void, src: u64, bytes: usize) -> c_int;
             fn cuStreamCreate(stream: *mut *mut c_void, flags: u32) -> c_int;
@@ -177,6 +182,8 @@ pub(crate) struct Engine {
     /// One product a step (`OXINFER_VAE_GPU_HALF=1`): the activations rounded to half instead
     /// of split into two.
     one_product: bool,
+    /// Try the stream-ordered allocator for temporary frames.
+    ordered: bool,
     state: Mutex<State>,
 }
 
@@ -201,13 +208,16 @@ impl Drop for Engine {
     }
 }
 
-/// The device buffers of one pass: freed ones are handed out again by size.
+/// The device buffers of one pass. Only synchronous allocations need
+/// explicit reuse by size and release at the end of the pass.
 #[derive(Default)]
 struct Pool {
     free: RefCell<Vec<(usize, u64)>>,
     all: RefCell<Vec<u64>>,
-    /// Bytes allocated.
+    /// Bytes in live stream-ordered allocations and the synchronous pool.
     bytes: std::cell::Cell<usize>,
+    peak: std::cell::Cell<usize>,
+    synchronous: std::cell::Cell<bool>,
 }
 
 struct Buf<'p> {
@@ -218,10 +228,24 @@ struct Buf<'p> {
     /// Where the largest |value| is, once a convolution asked.
     max: RefCell<Option<Rc<Buf<'p>>>>,
     pool: &'p Pool,
+    ordered: Option<&'p Engine>,
 }
 
 impl Drop for Buf<'_> {
     fn drop(&mut self) {
+        if let Some(e) = self.ordered {
+            // All uses, including kernels launched before the last Rc was
+            // dropped, precede this free on the same stream. Host transfers
+            // synchronize before touching frame data.
+            if unsafe { e.x.cuMemFreeAsync(self.p, e.stream) } == Some(0) {
+                self.pool.bytes.set(self.pool.bytes.get() - self.bytes);
+            } else {
+                // Defer to cuMemFree after the final stream synchronization.
+                self.pool.all.borrow_mut().push(self.p);
+                self.pool.synchronous.set(true);
+            }
+            return;
+        }
         // Launches run in order on one stream: a kernel queued later may take the buffer.
         self.pool.free.borrow_mut().push((self.bytes, self.p));
     }
@@ -338,6 +362,7 @@ impl Engine {
             dense_attention: be.vae_attention_kernels(),
             f32_only: std::env::var("OXINFER_VAE_GPU_F32").is_ok_and(|v| v != "0"),
             one_product: std::env::var("OXINFER_VAE_GPU_HALF").is_ok_and(|v| v != "0"),
+            ordered: std::env::var("OXINFER_VAE_GPU_ASYNC").map_or(true, |v| v != "0"),
             state: Mutex::new(State::default()),
         })
     }
@@ -405,7 +430,7 @@ impl Engine {
         for p in pool.all.borrow_mut().drain(..) {
             unsafe { self.x.cuMemFree_v2(p) };
         }
-        debug(&format!("a pass took {:.2} GB of buffers", pool.bytes.get() as f64 / 1e9));
+        debug(&format!("a pass took {:.2} GB of buffers", pool.peak.get() as f64 / 1e9));
         if !keep_weights || out.is_err() {
             self.free_weights(&mut st);
         }
@@ -428,8 +453,36 @@ pub(crate) struct Pass<'p, 's> {
 }
 
 impl<'p> Pass<'p, '_> {
+    /// On drivers with memory pools, releases can satisfy allocations of
+    /// different sizes later on the same stream. If a driver declines, use
+    /// the synchronous pool for the rest of this pass.
     fn alloc(&self, floats: usize, stride: usize) -> Result<DFrame<'p>> {
         let bytes = (floats * 4).next_multiple_of(256);
+        let mut p = 0u64;
+        let ordered =
+            self.e.ordered && !self.pool.synchronous.get() && unsafe { self.e.x.cuMemAllocAsync(&mut p, bytes, self.e.stream) } == Some(0);
+        if !ordered {
+            self.pool.synchronous.set(true);
+            p = self.cached(bytes)?;
+        } else {
+            self.pool.bytes.set(self.pool.bytes.get() + bytes);
+        }
+        self.pool.peak.set(self.pool.bytes.get().max(self.pool.peak.get()));
+        Ok(DFrame {
+            buf: Rc::new(Buf {
+                p,
+                bytes,
+                floats,
+                max: RefCell::new(None),
+                pool: self.pool,
+                ordered: ordered.then_some(self.e),
+            }),
+            off: 0,
+            stride,
+        })
+    }
+
+    fn cached(&self, bytes: usize) -> Result<u64> {
         let mut free = self.pool.free.borrow_mut();
         let p = match free.iter().position(|&(b, _)| b == bytes) {
             Some(i) => free.swap_remove(i).1,
@@ -455,17 +508,7 @@ impl<'p> Pass<'p, '_> {
                 d
             }
         };
-        Ok(DFrame {
-            buf: Rc::new(Buf {
-                p,
-                bytes,
-                floats,
-                max: RefCell::new(None),
-                pool: self.pool,
-            }),
-            off: 0,
-            stride,
-        })
+        Ok(p)
     }
 
     /// A host frame `[pixels][c]` on the device, with zero channels up to a multiple of 32.
@@ -1236,5 +1279,44 @@ impl<'p> Pass<'p, '_> {
         ];
         self.go(self.e.softmax, (n as u32, 1), 256, &mut args)?;
         self.gemm(&s, n, n32, vt.buf.p, cp, zeros.buf.p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_frames_survive_switching_allocators() {
+        let Ok(be) = CudaBackend::new(0) else { return };
+        let mut engine = Engine::build(&be).unwrap();
+        for ordered in [true, false] {
+            engine.ordered = ordered;
+            engine
+                .pass(|p| {
+                    let x = p.upload(&[5.0; 128], 32)?;
+                    let copy = x.clone();
+                    let stream = x.buf.ordered.is_some();
+                    drop(x);
+                    let bytes = p.pool.bytes.get();
+                    assert_eq!(bytes, 512);
+                    // Mimic an unsupported allocation partway through a pass.
+                    p.pool.synchronous.set(true);
+                    let y = p.upload(&[3.0; 128], 32)?;
+                    let ptr = y.buf.p;
+                    assert_ne!(ptr, copy.buf.p);
+                    assert!(y.buf.ordered.is_none());
+                    drop(y);
+                    let z = p.upload(&[7.0; 128], 32)?;
+                    assert_eq!(z.buf.p, ptr);
+                    assert_eq!(p.download(&copy, 4, 32)?, [5.0; 128]);
+                    drop(copy);
+                    assert_eq!(p.download(&z, 4, 32)?, [7.0; 128]);
+                    assert_eq!(p.pool.bytes.get(), if stream { bytes } else { 2 * bytes });
+                    assert_eq!(p.pool.peak.get(), 2 * bytes);
+                    Ok(())
+                })
+                .unwrap();
+        }
     }
 }
