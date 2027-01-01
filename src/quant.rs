@@ -15,11 +15,7 @@ pub(crate) fn round_quant(x: f32) -> f32 {
     #[cfg(all(windows, target_env = "gnu"))]
     {
         let base = x.trunc();
-        if (x - base).abs() >= 0.5 {
-            base + 1.0f32.copysign(x)
-        } else {
-            base
-        }
+        if (x - base).abs() >= 0.5 { base + 1.0f32.copysign(x) } else { base }
     }
     #[cfg(not(all(windows, target_env = "gnu")))]
     x.round()
