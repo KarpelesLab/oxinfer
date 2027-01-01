@@ -1043,7 +1043,7 @@ fn generate_images(
                 _ => 1.0,
             });
             let side = pipe.default_size();
-            let mut p = crate::sd::Params {
+            let p = crate::sd::Params {
                 prompt: job.prompt.clone(),
                 negative: job.negative.clone().unwrap_or_default(),
                 steps: job.steps.unwrap_or(crate::sd::default_steps(pipe.turbo, kind, strength)),
@@ -1056,24 +1056,11 @@ fn generate_images(
                 prompt_syntax,
             };
 
-            let cancel = pipe.cancel_flag();
-            for i in 0..job.n {
-                if super::activity::cancelled() {
-                    bail!("cancelled");
-                }
-                p.seed = seed.wrapping_add(i as u64);
-                let mut step = |k, n| {
-                    if !on_step(i, k, n) {
-                        cancel.store(true, Ordering::Relaxed);
-                    }
-                };
-                let (img, _) = match &edit {
-                    Some(e) => pipe.generate_from(&p, e, &mut step)?,
-                    None => pipe.generate(&p, &mut step)?,
-                };
-                out.push((img.width, img.height, img.rgb));
+            if super::activity::cancelled() {
+                bail!("cancelled");
             }
-            Ok(out)
+            let images = pipe.generate_batch(&p, edit.as_ref(), job.n, on_step)?;
+            Ok(images.into_iter().map(|(img, _)| (img.width, img.height, img.rgb)).collect())
         });
     }
     if !job.loras.is_empty() {

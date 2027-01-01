@@ -407,12 +407,6 @@ impl Pipeline {
     /// Generates one image from text. `progress(step, steps)` is called after each denoising
     /// step. Inpainting and InstructPix2Pix models need an image: see [`Pipeline::generate_from`].
     pub fn generate(&self, p: &Params, progress: &mut dyn FnMut(usize, usize)) -> Result<(Image, Timings)> {
-        if self.needs_image() {
-            bail!(
-                "this {}-channel UNet edits images: give it an image (and a mask for inpainting)",
-                self.unet.in_channels
-            );
-        }
         self.run(p, None, progress)
     }
 
@@ -494,6 +488,36 @@ impl Pipeline {
     }
 
     fn run(&self, p: &Params, e: Option<&EditInput>, progress: &mut dyn FnMut(usize, usize)) -> Result<(Image, Timings)> {
+        Ok(self
+            .generate_batch(p, e, 1, &mut |_, k, n| {
+                progress(k, n);
+                true
+            })?
+            .pop()
+            .unwrap())
+    }
+
+    /// Generate `count` images, optionally editing the same source. Each uses the parameters
+    /// of a separate call with seed `p.seed.wrapping_add(index)`. Compute prompt conditioning
+    /// and the edit's latent distributions once. The first image's timings include that work.
+    /// `progress(index, step, total)` gets a zero-based image index and one-based step.
+    /// Return false to cancel the batch.
+    pub fn generate_batch(
+        &self,
+        p: &Params,
+        e: Option<&EditInput>,
+        count: usize,
+        progress: &mut dyn FnMut(usize, usize, usize) -> bool,
+    ) -> Result<Vec<(Image, Timings)>> {
+        if count == 0 {
+            bail!("a batch needs at least one image");
+        }
+        if e.is_none() && self.needs_image() {
+            bail!(
+                "this {}-channel UNet edits images: give it an image (and a mask for inpainting)",
+                self.unet.in_channels
+            );
+        }
         let kind = match e {
             Some(e) => Some(self.edit_kind(e.mask.is_some())?),
             None => None,
@@ -536,7 +560,6 @@ impl Pipeline {
 
         use std::sync::atomic::Ordering::Relaxed;
         self.cancel.store(false, Relaxed);
-        let mut tm = Timings::default();
         let t0 = Instant::now();
         let guided = match kind {
             Some(EditKind::Instruct) => p.guidance > 1.0 && image_guidance >= 1.0,
@@ -545,81 +568,56 @@ impl Pipeline {
         let (cond, uncond) = self.conditions(p, guided, width, height)?;
         let m = cond.ctx.len() / self.unet.cross_dim;
         dump_raw("text_cond.bin", &cond.ctx);
-        tm.text = t0.elapsed().as_secs_f64();
+        let text = t0.elapsed().as_secs_f64();
 
         let (timesteps, sigmas, init) = self.schedule.plan_for(steps, p.sampler);
-        let mut rng = Rng::new(p.seed);
 
-        // The image and mask at the working size, and their latents.
+        // Resizing, mask preparation and encoding are deterministic. Retain only the
+        // distributions and low-resolution mask between images, never the full RGB copies.
         let te = Instant::now();
-        let pixels = e.map(|e| to_unit_range(&fit(&e.image, width, height)));
-        let mask_px: Option<Vec<f32>> = e.and_then(|e| e.mask.as_ref()).map(|mk| binary_mask(&fit(mk, width, height)));
-        let mut enc_dumped = false;
-        let mut encode = |px: &[f32], role: &str, rng: &mut Rng, mode: bool| -> Result<Vec<f32>> {
-            let d = self.encoder()?.encode(px, height, width);
-            if !enc_dumped {
+        let (source, mask, masked) = if let Some(edit) = e {
+            let pixels = to_unit_range(&fit(&edit.image, width, height));
+            let encoder = self.encoder()?;
+            let source = if kind == Some(EditKind::Inpaint) && strength == 1. {
+                None
+            } else {
+                Some(encoder.encode(&pixels, height, width))
+            };
+            let (mask, masked) = if let Some(input) = &edit.mask {
+                let mpx = binary_mask(&fit(input, width, height));
+                // Nearest-neighbour downsampling: take pixel (8y, 8x).
+                let ml: Vec<f32> = (0..n).map(|i| mpx[(i / lw) * 8 * width + (i % lw) * 8]).collect();
+                let masked = if kind == Some(EditKind::Inpaint) {
+                    let mut pixels = pixels;
+                    for (pixel, m) in pixels.as_chunks_mut::<3>().0.iter_mut().zip(mpx) {
+                        if m >= 0.5 {
+                            pixel.fill(0.);
+                        }
+                    }
+                    Some(encoder.encode(&pixels, height, width))
+                } else {
+                    None
+                };
+                (Some(ml), masked)
+            } else {
+                (None, None)
+            };
+            if let Some(d) = source.as_ref().or(masked.as_ref()) {
                 dump_chw("enc_mean.bin", &d.mean, lh, lw, lc);
-                enc_dumped = true;
             }
-            Ok(if mode {
-                d.mean
-            } else {
-                let noise = draw_noise(role, n, lc, lh, lw, rng)?;
-                d.sample_with(&noise).iter().map(|v| v * sf).collect()
-            })
+            (source, mask, masked)
+        } else {
+            (None, None, None)
         };
-        // diffusers' order of random draws: image latents, the initial noise, masked-image latents.
-        let image_latents = match kind {
-            Some(EditKind::Img2Img | EditKind::InpaintBlend) => Some(encode(pixels.as_deref().unwrap(), "enc_image", &mut rng, false)?),
-            Some(EditKind::Inpaint) if strength < 1.0 => Some(encode(pixels.as_deref().unwrap(), "enc_image", &mut rng, false)?),
-            // InstructPix2Pix conditions on the unscaled mode of the latent distribution.
-            Some(EditKind::Instruct) => Some(encode(pixels.as_deref().unwrap(), "enc_image", &mut rng, true)?),
-            _ => None,
+        let encode = te.elapsed().as_secs_f64();
+        let blend_mask = mask.as_ref().filter(|_| kind == Some(EditKind::InpaintBlend));
+        let zeros = if uncond.is_some() && kind == Some(EditKind::Instruct) {
+            vec![0f32; n * lc]
+        } else {
+            Vec::new()
         };
-        let noise = draw_noise("latents_in", n, lc, lh, lw, &mut rng)?;
-        // The 9-channel UNet's extra input: the latent-resolution mask and the masked image's latents.
-        let mut extra: Option<(Vec<f32>, usize)> = None;
-        let mut blend_mask: Option<Vec<f32>> = None;
-        if let (Some(mpx), Some(px)) = (&mask_px, &pixels) {
-            // Nearest-neighbour downsampling (torch's interpolate default): pixel (8y, 8x).
-            let ml: Vec<f32> = (0..n).map(|i| mpx[(i / lw) * 8 * width + (i % lw) * 8]).collect();
-            if kind == Some(EditKind::Inpaint) {
-                let masked: Vec<f32> = px
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .zip(mpx)
-                    .flat_map(|(c, &mv)| c.iter().map(move |&v| if mv < 0.5 { v } else { 0.0 }))
-                    .collect();
-                let ml_lat = encode(&masked, "enc_masked", &mut rng, false)?;
-                let mut x = Vec::with_capacity(n * (lc + 1));
-                for i in 0..n {
-                    x.push(ml[i]);
-                    x.extend_from_slice(&ml_lat[i * lc..(i + 1) * lc]);
-                }
-                extra = Some((x, lc + 1));
-            } else {
-                blend_mask = Some(ml);
-            }
-        }
-        if let Some(il) = &image_latents
-            && kind == Some(EditKind::Instruct)
-        {
-            extra = Some((il.clone(), lc));
-        }
-        tm.encode = te.elapsed().as_secs_f64();
-
-        let t1 = Instant::now();
-        let mut x: Vec<f32> = match (&image_latents, kind) {
-            (Some(z), Some(EditKind::Img2Img)) => z.iter().zip(&noise).map(|(&z, &e)| z + e * sigmas[start] as f32).collect(),
-            (Some(z), Some(EditKind::Inpaint | EditKind::InpaintBlend)) if strength < 1.0 => {
-                z.iter().zip(&noise).map(|(&z, &e)| z + e * sigmas[start] as f32).collect()
-            }
-            _ => noise.iter().map(|&v| v * init as f32).collect(),
-        };
-        let zeros = vec![0f32; n * lc];
         // The UNet keeps the text's cross-attention keys and values for the steps (per-op path;
-        // the device plan keeps its own); dropped when the generation ends, however it ends.
+        // the device plan keeps its own); dropped when the batch ends, however it ends.
         struct ClearText<'a>(&'a unet::Unet);
         impl Drop for ClearText<'_> {
             fn drop(&mut self) {
@@ -627,81 +625,132 @@ impl Pipeline {
             }
         }
         let _clear = ClearText(&self.unet);
-        for i in start..steps {
-            let (t, sigma, next) = (timesteps[i], sigmas[i], sigmas[i + 1]);
-            let s = Schedule::scale_input(sigma);
-            let xs: Vec<f32> = x.iter().map(|&v| v * s).collect();
-            let xin = match &extra {
-                Some((ex, ce)) => concat_channels(&xs, lc, ex, *ce, n),
-                None => xs.clone(),
-            };
-            fn item<'a>(x: &'a [f32], c: &'a Cond) -> unet::BatchItem<'a> {
-                unet::BatchItem {
-                    latent: x,
-                    ctx: &c.ctx,
-                    added: c.added.as_deref(),
-                }
-            }
-            // The guidance branches of the step, in one batch where the device runs whole passes.
-            let xin0 = match (&uncond, kind) {
-                (Some(_), Some(EditKind::Instruct)) => Some(concat_channels(&xs, lc, &zeros, lc, n)),
-                _ => None,
-            };
-            let mut items = vec![item(&xin, &cond)];
-            if let Some(u) = &uncond {
-                items.push(item(&xin, u));
-                if let Some(x0) = &xin0 {
-                    // Three passes: text + image, image only, neither (image latents zeroed).
-                    items.push(item(x0, u));
-                }
-            }
-            let outs = self.unet.forward_batch(&items, lh, lw, t as f32, m);
-            tm.unet_calls += items.len();
-            let mut outs = outs.into_iter();
-            let mut out = outs.next().unwrap();
-            if uncond.is_some() {
-                let un = outs.next().unwrap();
-                if let Some(un0) = outs.next() {
-                    let img = un;
-                    for ((o, &im), &un) in out.iter_mut().zip(&img).zip(&un0) {
-                        *o = un + p.guidance * (*o - im) + image_guidance * (im - un);
-                    }
-                } else {
-                    for (o, &n) in out.iter_mut().zip(&un) {
-                        *o = n + p.guidance * (*o - n);
-                    }
-                }
-            }
-            if i == start {
-                dump_chw("unet_out0.bin", &out, lh, lw, lc);
-            }
-            self.schedule.step(&mut x, &out, sigma, next, p.sampler, &mut rng);
-            if let (Some(bm), Some(z)) = (&blend_mask, &image_latents) {
-                // Keep the unmasked area: the input's latents noised to the next level.
-                let nsig = if i + 1 < steps { sigmas[i + 1] as f32 } else { 0.0 };
-                for (j, xv) in x.iter_mut().enumerate() {
-                    let mk = bm[j / lc];
-                    let keep = z[j] + noise[j] * nsig;
-                    *xv = (1.0 - mk) * keep + mk * *xv;
-                }
-            }
-            progress(i + 1 - start, steps - start);
+
+        let mut results = Vec::new();
+        for index in 0..count {
             if self.cancel.load(Relaxed) {
                 bail!("cancelled");
             }
-        }
-        dump_chw("latents_out.bin", &x, lh, lw, lc);
-        tm.denoise = t1.elapsed().as_secs_f64();
+            let mut tm = Timings::default();
+            let te = Instant::now();
+            if index == 0 {
+                tm.text = text;
+                tm.encode = encode;
+            }
+            let mut rng = Rng::new(p.seed.wrapping_add(index as u64));
+            // Preserve diffusers' draw order: source sample, latent noise, masked sample.
+            let sample = |d: &vae::LatentDist, role: &str, rng: &mut Rng| -> Result<Vec<f32>> {
+                let noise = draw_noise(role, n, lc, lh, lw, rng)?;
+                let mut z = d.sample_with(&noise);
+                for x in &mut z {
+                    *x *= sf;
+                }
+                Ok(z)
+            };
+            let image_latents = match (&source, kind) {
+                (Some(_), Some(EditKind::Instruct)) => None,
+                (Some(d), _) => Some(sample(d, "enc_image", &mut rng)?),
+                _ => None,
+            };
+            let noise = draw_noise("latents_in", n, lc, lh, lw, &mut rng)?;
+            let mut extra = None;
+            if let (Some(ml), Some(d)) = (&mask, &masked) {
+                let ml_lat = sample(d, "enc_masked", &mut rng)?;
+                let mut x = Vec::with_capacity(n * (lc + 1));
+                for i in 0..n {
+                    x.push(ml[i]);
+                    x.extend_from_slice(&ml_lat[i * lc..(i + 1) * lc]);
+                }
+                extra = Some(x);
+            }
+            let extra = match (&source, kind) {
+                // InstructPix2Pix uses the unscaled mode.
+                (Some(d), Some(EditKind::Instruct)) => Some((&d.mean, lc)),
+                _ => extra.as_ref().map(|x| (x, lc + 1)),
+            };
+            tm.encode += te.elapsed().as_secs_f64();
+            let t1 = Instant::now();
+            let mut x: Vec<f32> = match (&image_latents, kind) {
+                (Some(z), Some(EditKind::Img2Img)) => z.iter().zip(&noise).map(|(&z, &e)| z + e * sigmas[start] as f32).collect(),
+                (Some(z), Some(EditKind::Inpaint | EditKind::InpaintBlend)) if strength < 1.0 => {
+                    z.iter().zip(&noise).map(|(&z, &e)| z + e * sigmas[start] as f32).collect()
+                }
+                _ => noise.iter().map(|&v| v * init as f32).collect(),
+            };
+            for i in start..steps {
+                let (t, sigma, next) = (timesteps[i], sigmas[i], sigmas[i + 1]);
+                let s = Schedule::scale_input(sigma);
+                let xs: Vec<f32> = x.iter().map(|&v| v * s).collect();
+                let combined = extra.map(|(ex, ce)| concat_channels(&xs, lc, ex, ce, n));
+                let xin = combined.as_deref().unwrap_or(&xs);
+                fn item<'a>(x: &'a [f32], c: &'a Cond) -> unet::BatchItem<'a> {
+                    unet::BatchItem {
+                        latent: x,
+                        ctx: &c.ctx,
+                        added: c.added.as_deref(),
+                    }
+                }
+                // The guidance branches of the step, in one batch where the device runs whole passes.
+                let xin0 = match (&uncond, kind) {
+                    (Some(_), Some(EditKind::Instruct)) => Some(concat_channels(&xs, lc, &zeros, lc, n)),
+                    _ => None,
+                };
+                let mut items = vec![item(xin, &cond)];
+                if let Some(u) = &uncond {
+                    items.push(item(xin, u));
+                    if let Some(x0) = &xin0 {
+                        // Three passes: text + image, image only, neither (image latents zeroed).
+                        items.push(item(x0, u));
+                    }
+                }
+                let outs = self.unet.forward_batch(&items, lh, lw, t as f32, m);
+                tm.unet_calls += items.len();
+                let mut outs = outs.into_iter();
+                let mut out = outs.next().unwrap();
+                if uncond.is_some() {
+                    let un = outs.next().unwrap();
+                    if let Some(un0) = outs.next() {
+                        let img = un;
+                        for ((o, &im), &un) in out.iter_mut().zip(&img).zip(&un0) {
+                            *o = un + p.guidance * (*o - im) + image_guidance * (im - un);
+                        }
+                    } else {
+                        for (o, &n) in out.iter_mut().zip(&un) {
+                            *o = n + p.guidance * (*o - n);
+                        }
+                    }
+                }
+                if i == start {
+                    dump_chw("unet_out0.bin", &out, lh, lw, lc);
+                }
+                self.schedule.step(&mut x, &out, sigma, next, p.sampler, &mut rng);
+                if let (Some(bm), Some(z)) = (blend_mask, &image_latents) {
+                    // Keep the unmasked area: the input's latents noised to the next level.
+                    let nsig = if i + 1 < steps { sigmas[i + 1] as f32 } else { 0.0 };
+                    for (j, xv) in x.iter_mut().enumerate() {
+                        let mk = bm[j / lc];
+                        let keep = z[j] + noise[j] * nsig;
+                        *xv = (1.0 - mk) * keep + mk * *xv;
+                    }
+                }
+                if !progress(index, i + 1 - start, steps - start) || self.cancel.load(Relaxed) {
+                    bail!("cancelled");
+                }
+            }
+            dump_chw("latents_out.bin", &x, lh, lw, lc);
+            tm.denoise = t1.elapsed().as_secs_f64();
 
-        let t2 = Instant::now();
-        let (px, h, w) = self.vae.decode(&x, lh, lw);
-        dump_chw("image.bin", &px, h, w, 3);
-        let rgb = px
-            .iter()
-            .map(|&v| (((v + 1.0) * 0.5).clamp(0.0, 1.0) * 255.0).round() as u8)
-            .collect();
-        tm.decode = t2.elapsed().as_secs_f64();
-        Ok((Image { width: w, height: h, rgb }, tm))
+            let t2 = Instant::now();
+            let (px, h, w) = self.vae.decode(&x, lh, lw);
+            dump_chw("image.bin", &px, h, w, 3);
+            let rgb = px
+                .iter()
+                .map(|&v| (((v + 1.0) * 0.5).clamp(0.0, 1.0) * 255.0).round() as u8)
+                .collect();
+            tm.decode = t2.elapsed().as_secs_f64();
+            results.push((Image { width: w, height: h, rgb }, tm));
+        }
+        Ok(results)
     }
 }
 

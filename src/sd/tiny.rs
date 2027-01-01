@@ -61,22 +61,22 @@ fn transformer(t: &mut Writer, p: &str, c: usize, cross: usize) {
 /// 32 and 64 channels, one ResNet each, cross-attention (two heads) in the first block and the
 /// middle, 4 latent channels.
 pub fn write_unet(dir: &Path) -> Result<()> {
-    write_unet_with(dir, CROSS, None)
+    write_unet_with(dir, CROSS, None, 4)
 }
 
 /// [`write_unet`] with a cross-attention width of `cross` and (`add`: the pooled embedding's
 /// width and a time id's) SDXL's added conditioning.
-fn write_unet_with(dir: &Path, cross: usize, add: Option<(usize, usize)>) -> Result<()> {
+fn write_unet_with(dir: &Path, cross: usize, add: Option<(usize, usize)>, input: usize) -> Result<()> {
     let (c0, c1, temb) = (32, 64, 128);
     let mut cfg = json!({
-        "_class_name": "UNet2DConditionModel", "sample_size": 8, "in_channels": 4, "out_channels": 4,
+        "_class_name": "UNet2DConditionModel", "sample_size": 8, "in_channels": input, "out_channels": 4,
         "block_out_channels": [c0, c1], "layers_per_block": 1, "attention_head_dim": 2,
         "cross_attention_dim": cross, "norm_eps": 1e-5, "flip_sin_to_cos": true, "freq_shift": 0,
         "down_block_types": ["CrossAttnDownBlock2D", "DownBlock2D"],
         "up_block_types": ["UpBlock2D", "CrossAttnUpBlock2D"],
     });
     let mut t = Writer::new(0x5d);
-    conv(&mut t, "conv_in", c0, 4, 3);
+    conv(&mut t, "conv_in", c0, input, 3);
     t.linear("time_embedding.linear_1", temb, c0);
     t.linear("time_embedding.linear_2", temb, temb);
     if let Some((pooled, time_dim)) = add {
@@ -272,7 +272,7 @@ pub fn write_xl_pipeline(dir: &Path) -> Result<()> {
     });
     std::fs::write(dir.join("model_index.json"), serde_json::to_vec(&index)?)?;
     write_clip_with(&dir.join("text_encoder_2"), &dir.join("tokenizer_2"), h2, Some(pooled))?;
-    write_unet_with(&dir.join("unet"), CROSS + h2, Some((pooled, time_dim)))
+    write_unet_with(&dir.join("unet"), CROSS + h2, Some((pooled, time_dim)), 4)
 }
 
 /// A deterministic LoCon on the input convolution and a PEFT pair on the first CLIP
@@ -308,6 +308,68 @@ pub fn run_pipeline(dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::sd::{EditInput, Pipeline};
+    use crate::video::RgbImage;
+
+    #[test]
+    fn batches_match_individual_seeds_for_generation_and_edits() -> Result<()> {
+        crate::gpu::on_cpu(|| {
+            let dir = crate::testdir::TestDir::new("sd-batch-edits");
+            write_pipeline(&dir)?;
+            let im = RgbImage {
+                width: 64,
+                height: 64,
+                data: (0..64 * 64 * 3).map(|i| i as u8).collect(),
+            };
+            let edit = EditInput::new(im.clone()).with_strength(0.5);
+            let mask = EditInput::new(im.clone()).with_mask(im).with_strength(0.5);
+            for (channels, inputs) in [
+                (4, vec![None, Some(&edit), Some(&mask)]),
+                (8, vec![Some(&edit)]),
+                (9, vec![Some(&mask)]),
+            ] {
+                write_unet_with(&dir.join("unet"), CROSS, None, channels)?;
+                let pipe = Pipeline::load(&dir)?;
+                let mut params = pipe.params("forest");
+                params.steps = 2;
+                params.guidance = 2.;
+                assert!(pipe.generate_batch(&params, None, 0, &mut |_, _, _| true).is_err());
+                for e in inputs {
+                    params.seed = u64::MAX;
+                    let mut events = Vec::new();
+                    let batch = pipe.generate_batch(&params, e, 2, &mut |i, k, n| {
+                        events.push((i, k, n));
+                        true
+                    })?;
+                    assert_eq!(batch.len(), 2);
+                    assert_eq!(events.first().unwrap().0, 0);
+                    assert_eq!(events.last().unwrap().0, 1);
+                    assert_eq!(batch[1].1.text, 0.);
+                    for (i, (im, _)) in batch.into_iter().enumerate() {
+                        params.seed = u64::MAX.wrapping_add(i as u64);
+                        let (single, _) = match e {
+                            None => pipe.generate(&params, &mut |_, _| {})?,
+                            Some(edit) => pipe.generate_from(&params, edit, &mut |_, _| {})?,
+                        };
+                        assert!(single.rgb == im.rgb, "batch image {i}, {channels} channels");
+                    }
+                }
+                if channels == 4 {
+                    let mut events = 0;
+                    let r = pipe.generate_batch(&params, None, 2, &mut |_, _, _| {
+                        events += 1;
+                        false
+                    });
+                    assert!(r.is_err());
+                    assert_eq!(events, 1);
+                    pipe.generate(&params, &mut |_, _| {})?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// The SDXL pipeline (both text encoders, the added conditioning) loads, generates and
     /// edits.
     #[test]

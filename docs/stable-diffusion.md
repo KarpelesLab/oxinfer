@@ -330,6 +330,16 @@ model bit for bit. In the library, `sd::Pipeline::load_with_loras(dir, &[LoraSpe
 report)` does the same (`examples/sd_lora.rs`); in the browser build, `web_sd_load` takes the
 LoRA files (`sdLoad(dir, [{ path, scale }])` in `oxinfer.js`).
 
+### Generating a batch
+
+Call `Pipeline::generate_batch(&params, edit, count, progress)` to share the
+text encoding, cross-attention cache, resized edit inputs and VAE encoding
+within one request. Pass `None` for text to image or `Some(&edit_input)` for
+an edit. Each image still draws its own noise from the seed plus its index,
+wrapping at 64 bits. The first image's timings include the shared work.
+Return false from the progress callback to stop the batch. The server uses
+this path for `n` on both generation and edit requests.
+
 ### Switching LoRAs
 
 Use [named adapters on the server](server.md#per-request-stable-diffusion-loras)
