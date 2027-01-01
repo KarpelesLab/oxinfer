@@ -467,7 +467,9 @@ impl Experts {
         if !exact && segs.iter().all(|&(_, n)| n <= decode) && gate.iter().chain(&up).chain(&down).all(|m| !m.kind.is_float()) {
             // All selected gate / up products, activation and requantization
             // in a single parallel region, followed by all down products.
-            let xs: Vec<_> = segs
+            // At decode all selected experts see the same latent row.
+            let src = if t == 1 { &segs[..1] } else { &segs[..] };
+            let xs: Vec<_> = src
                 .iter()
                 .map(|&(s, n)| crate::quant::quantize_act_with(&input[s * r..(s + n) * r], n, r, true, false))
                 .collect();
@@ -480,7 +482,7 @@ impl Experts {
                     g0: 0,
                     up: u,
                     u0: 0,
-                    x: i,
+                    x: if t == 1 { 0 } else { i },
                     down_q8k: false,
                 })
                 .collect();
