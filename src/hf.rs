@@ -170,12 +170,7 @@ pub fn resolve_for(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral
     }
     // One file of a repository (`org/name/path/file.safetensors`: a single-file checkpoint).
     if let Some((repo, file)) = crate::model_cache::file_spec(spec) {
-        if zonos_small::is_repo(&repo)
-            && let Some(&(q, _)) = zonos_small::BACKBONES.iter().find(|(_, name)| *name == file)
-        {
-            return resolve_gguf_for(&repo, q, cache_dir, mmproj, draft);
-        }
-        if let Some(q) = crate::ajax::gguf_quant(&file) {
+        if let Some(q) = bundled_gguf_quant(&repo, &file) {
             return resolve_gguf_for(&repo, q, cache_dir, mmproj, draft);
         }
         return resolve_file(spec, cache_dir);
@@ -189,6 +184,15 @@ pub fn resolve_for(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral
     let dir = repo_dir(spec, cache_dir);
     fetch_repo(spec, &dir)?;
     Ok(dir)
+}
+
+// Some named GGUF files select a checkpoint with mandatory companions.
+// Resolving, planning and verifying the same spec must agree on those files.
+fn bundled_gguf_quant(repo: &str, file: &str) -> Option<&'static str> {
+    if zonos_small::is_repo(repo) {
+        return zonos_small::BACKBONES.iter().find(|(_, name)| *name == file).map(|&(q, _)| q);
+    }
+    crate::ajax::gguf_quant(file)
 }
 
 /// Errors unless `spec` has the form of a repo id (`org/name`).
@@ -1120,7 +1124,7 @@ fn with_planned<T>(spec: &str, cache_dir: Option<&Path>, choose: Option<fn(Vec<G
     let dir = repo_dir(repo, cache_dir);
     with_listing(repo, &dir, &|list| {
         let names = match &file {
-            Some((_, path)) if let Some(q) = crate::ajax::gguf_quant(path) => {
+            Some((_, path)) if let Some(q) = bundled_gguf_quant(repo, path) => {
                 spec_files(repo, Some(q), &dir, list, crate::dspark::Fetch::Default, &mut |name| {
                     peek_meta(repo, &dir, list, name)
                 })?
@@ -3180,6 +3184,37 @@ mod tests {
         assert!(gguf_parts(repo, q4, &list, None).is_err());
         assert!(list_ggufs(repo, &dir, &list).is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn zonos_small_plans_the_same_bundle_for_backbone_and_quant() -> Result<()> {
+        let root = crate::testdir::TestDir::new("zonos-small-hf-plan");
+        let repo = crate::zonos::small::REPO;
+        let dir = repo_dir(repo, Some(&root));
+        std::fs::create_dir_all(dir.join("gguf"))?;
+        for file in zonos_small::BACKBONES
+            .map(|(_, name)| name)
+            .into_iter()
+            .chain(zonos_small::COMPANIONS)
+        {
+            std::fs::write(dir.join(file), [1; 8])?;
+        }
+        cache_only(|| {
+            for (q, name) in zonos_small::BACKBONES {
+                for spec in [format!("{repo}:{q}"), format!("{repo}/{name}")] {
+                    let p = plan(&spec, Some(&root))?;
+                    assert_eq!(p.files.len(), 4);
+                    assert_eq!(p.files[0].name, name);
+                    assert_eq!(p.total(), 32);
+                    assert_eq!(p.missing(), 0);
+                    assert_eq!(resolve(&spec, Some(&root))?, dir.join(name));
+                }
+            }
+            assert_eq!(plan(repo, Some(&root))?.files[0].name, zonos_small::BACKBONES[0].1);
+            std::fs::remove_file(dir.join(zonos_small::COMPANIONS[1]))?;
+            assert!(plan(&format!("{repo}/{}", zonos_small::BACKBONES[0].1), Some(&root)).is_err());
+            Ok(())
+        })
     }
 
     #[test]

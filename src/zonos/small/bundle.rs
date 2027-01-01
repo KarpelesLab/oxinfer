@@ -9,7 +9,7 @@ pub(crate) const BACKBONES: [(&str, &str); 2] = [("Q4_0", "gguf/backbone-q4_0.gg
 pub(crate) const COMPANIONS: [&str; 3] = ["gguf/zac.gguf", "gguf/wave-encoder.gguf", "gguf/refcomp.gguf"];
 
 pub(crate) fn is_repo(repo: &str) -> bool {
-    repo.split('@').next().is_some_and(|v| v.eq_ignore_ascii_case(REPO))
+    repo.split('/').count() == 2 && repo.split('@').next().is_some_and(|v| v.eq_ignore_ascii_case(REPO))
 }
 
 fn spec(s: &str) -> Option<(&str, &str)> {
@@ -109,6 +109,11 @@ mod tests {
         }
         assert!(!is_small(Path::new(crate::zonos::REPO)));
         assert!(!is_small(Path::new("Zyphra/ZONOS3-Small/gguf/zac.gguf")));
+        assert!(!is_small(Path::new("Zyphra/ZONOS3-Small@main/gguf/zac.gguf")));
+        assert_eq!(
+            spec("Zyphra/ZONOS3-Small@main/gguf/backbone-q8_0.gguf"),
+            Some(("Zyphra/ZONOS3-Small@main", "Q8_0"))
+        );
         assert!(resolve(&format!("{REPO}:Q6_K"), &ZonosOptions::default()).is_err());
         let root = crate::testdir::path("zonos-small-bundle");
         let dir = root.join(REPO.replace('/', "--"));
