@@ -18,17 +18,23 @@ async function smoke(page, url) {
     if (pathname === '/api/web/status') {
       return send({ role: admin ? 'admin' : 'user', admin, models: [
         { id: 'local', source: 'AtomicChat/MiniCPM-o-5_5-Uncensored-GGUF', kind: 'chat', loaded: true },
+        { id: 'studio', kind: 'speech', source: 'Zyphra/ZONOS3-Small:Q4_0', capabilities_source: 'catalog',
+          capabilities: ['text-to-speech', 'voice-cloning', 'audio-input', 'speech-to-text', 'translation', 'text', 'text-to-audio'] },
         { id: 'sky', source: 'Accio-Lab/SkyCUA-27B', kind: 'computer-use', runtime: 'skycua', loaded: false },
       ], downloads: [], cluster: admin ? 0 : 1 });
     }
     if (pathname === '/v1/cluster/models') {
       await cluster;
-      return send({ members: [], models: [] });
+      return send({ members: [{ name: 'worker' }], models: [{
+        id: 'remote', source: 'org/remote', usable: true, kind: 'image', capabilities: ['image-to-image', 'text-to-image', 'upscaling'],
+        state: 'loaded', loaded: [{ name: 'worker' }], members: [], loading: [], disk: [],
+      }] });
     }
     if (pathname === '/v1/chat/completions') {
       chat = route.request().postDataJSON();
       return route.fulfill({ contentType: 'text/event-stream', body: 'data: [DONE]\n\n' });
     }
+    if (pathname === '/v1/audio/voices') return send({ data: [] });
     if (!admin) errors.push(pathname);
     if (pathname === '/api/web/cache') return send({ entries: [] });
     if (pathname === '/api/web/catalog') return send({
@@ -77,10 +83,36 @@ async function smoke(page, url) {
   assert.equal(chat.messages.at(-1).pan_and_scan, true);
   assert.equal(chat.messages.at(-1).content[0].type, 'image_url');
 
+  const find = page.getByRole('combobox', { name: 'Search tools and models' });
+  const hits = page.getByRole('listbox', { name: 'Matches' });
+  await page.keyboard.press('Control+k');
+  await find.fill('api keys');
+  assert.equal(await hits.getByRole('option').count(), 0);
+  await find.fill('worker upscale');
+  await hits.getByText('remote', { exact: true }).waitFor();
+  await find.fill('studio');
+  assert.equal(await hits.getByRole('option').count(), 3);
+  await find.press('ArrowDown');
+  assert.equal(await find.getAttribute('aria-activedescendant'), 'finder-item-1');
+  await find.fill('zonos3 voice cloning');
+  await find.press('Enter');
+  await page.getByText(/Capabilities estimated/).waitFor();
+  assert.equal(await page.getByRole('combobox', { name: 'Text-to-speech model' }).inputValue(), 'studio');
+  await page.getByRole('button', { name: 'Transcribe', exact: true }).click();
+  assert.equal(await page.getByRole('combobox', { name: 'Speech or emotion model' }).inputValue(), 'studio');
+  await page.getByRole('button', { name: 'Find tools and models' }).click();
+  await find.press('Escape');
+  await find.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: /Appearance is system/ }).click();
+  await page.getByRole('button', { name: /Appearance is light/ }).click();
+  assert.equal(await page.locator('html').getAttribute('data-appearance'), 'dark');
+
   admin = true;
   await page.goto(url + '?mode=keys');
   await page.getByText('sample', { exact: true }).waitFor();
-  for (const width of [320, 360, 1280]) {
+  assert.equal(await page.locator('html').getAttribute('data-appearance'), 'dark');
+  await page.getByRole('button', { name: /Appearance is dark/ }).click();
+  for (const width of [320, 360, 375, 768, 1120, 1150, 1280]) {
     await page.setViewportSize({ width, height: 820 });
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
     assert.equal(overflow, 0, 'Keys page overflow at ' + width);

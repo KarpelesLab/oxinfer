@@ -3,8 +3,8 @@
 // of the server's models, or a downloaded one loaded here. Setting models up (the catalog,
 // downloads, the cache) is the Models view (`manage`). In a cluster the list is the cluster's:
 // each model says where it is, and a load goes to the member that suits it.
-import { computed, ref, watch } from 'vue';
-import { store, modelsOf, serves, cachedCheckpoints, modelLine, whereLine, loadModel, unloadModel, refresh, fmtBytes, fmtWeights } from '../lib/native.js';
+import { computed, inject, ref, watch } from 'vue';
+import { store, modelsOf, modelTools, selectModelView, serves, cachedCheckpoints, modelLine, whereLine, loadModel, unloadModel, refresh, fmtBytes, fmtWeights } from '../lib/native.js';
 
 const props = defineProps({
   kind: { type: String, required: true },
@@ -16,7 +16,14 @@ const emit = defineEmits(['update:modelValue', 'manage']);
 const KIND_WORD = { decision: 'decision', chat: 'chat', image: 'image', depth: 'depth estimation', ocr: 'OCR', transcription: 'speech-to-text', speech: 'text-to-speech', embedding: 'embedding', rerank: 'reranking', voice: 'voice-chat', isolation: 'voice isolation', audio_embedding: 'audio embedding', video: 'video' };
 const word = computed(() => KIND_WORD[props.kind] || props.kind);
 const models = computed(() => modelsOf(props.kind));
+const selectPage = inject('selectPage', null);
 const current = computed(() => models.value.find((m) => m.id === props.modelValue));
+const shortcuts = computed(() => current.value ? modelTools(current.value).filter(t => t.kind !== props.kind) : []);
+function switchTool(kind) {
+  const page = selectModelView(current.value, kind);
+  if (page) selectPage(page);
+}
+
 // A user key picks among the models that are downloaded; it loads one by using it.
 const userKey = computed(() => store.status?.role === 'user');
 const cached = ref([]);
@@ -60,7 +67,7 @@ watch(
   (list) => {
     if (list.some((m) => m.id === props.modelValue)) return;
     const m = list.find((x) => x.loaded) || list[0];
-    if (m) emit('update:modelValue', m.id);
+    if (m || props.modelValue) emit('update:modelValue', m?.id || '');
   },
   { immediate: true },
 );
@@ -86,7 +93,7 @@ async function loadCurrent() {
   if (!current.value) return;
   error.value = '';
   try {
-    await loadModel(current.value.source, { id: current.value.id, options: Object.fromEntries(current.value.options.map((o) => o.split('='))) });
+    await loadModel(current.value.source, { id: current.value.id, options: Object.fromEntries((current.value.options || []).map(o => o.split(/=(.*)/s).slice(0, 2))) });
     await refresh();
   } catch (e) {
     error.value = e.message;
@@ -164,6 +171,14 @@ watch(() => !!store.status && !userKey.value, (allowed) => {
       <p v-if="current" :class="['status', current.state === 'ready' || current.state === 'busy' ? 'ready' : current.state === 'error' ? 'error' : '']" role="status">
         {{ modelLine(current) }}<template v-if="current.loaded && current.memory">, {{ fmtBytes(current.memory) }} of memory</template>.
       </p>
+      <div v-if="current && (current.context_length || current.capabilities_source === 'catalog')" class="hint">
+        <span v-if="current.context_length">{{ current.context_length.toLocaleString() }} tokens of context.</span>
+        <span v-if="current.capabilities_source === 'catalog'">Capabilities estimated from the catalog until loaded.</span>
+      </div>
+      <div v-if="selectPage && shortcuts.length" class="links">
+        <span>Also use for</span>
+        <button v-for="t in shortcuts" :key="t.kind" type="button" class="link" :title="t.hint" @click="switchTool(t.kind)">{{ t.label }}</button>
+      </div>
       <p v-if="store.cluster && store.placed[current?.id]" class="hint" role="status">{{ store.placed[current.id] }}</p>
       <div v-if="moving && current.load?.total" class="bar" aria-hidden="true"><div class="fill" :style="{ width: `${(fraction * 100).toFixed(1)}%` }"></div></div>
       <div v-if="!userKey && kind !== 'computer-use' && current?.video_pipeline !== 'joi'" class="actions">
@@ -207,6 +222,8 @@ watch(() => !!store.status && !userKey.value, (allowed) => {
 </template>
 
 <style scoped>
+.links { display: flex; align-items: baseline; gap: .25rem .6rem; flex-wrap: wrap; color: var(--muted); font-size: .9rem; margin-top: .55rem; }
+.links .link { padding: 0; }
 .actions {
   display: flex;
   gap: 0.5rem;

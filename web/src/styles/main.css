@@ -13,19 +13,17 @@
   color-scheme: light;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --paper: #15232a;
-    --surface: #1b2c33;
-    --ink: #e3ecea;
-    --muted: #9db0ad;
-    --line: #2c3e44;
-    --verdigris: #5cc2b0;
-    --verdigris-deep: #8fd8cb;
-    --copper: #d9965f;
-    --error: #e07a70;
-    color-scheme: dark;
-  }
+:root[data-appearance=dark] {
+  --paper: #15232a;
+  --surface: #1b2c33;
+  --ink: #e3ecea;
+  --muted: #9db0ad;
+  --line: #2c3e44;
+  --verdigris: #5cc2b0;
+  --verdigris-deep: #8fd8cb;
+  --copper: #d9965f;
+  --error: #e07a70;
+  color-scheme: dark;
 }
 
 *,
@@ -92,7 +90,10 @@ code {
   grid-template-columns: minmax(17rem, 23rem) 1fr;
 }
 .side {
+  min-width: 0;
+  overflow-wrap: anywhere;
   overflow-y: auto;
+  background: var(--surface);
   padding: 1.25rem clamp(1rem, 3vw, 2rem) 2rem;
   border-right: 1px solid var(--line);
 }
@@ -174,6 +175,9 @@ button:disabled {
   cursor: default;
   opacity: 0.45;
 }
+.quiet:hover:not(:disabled), .field:focus, .num:focus { border-color: var(--verdigris); }
+.primary:hover:not(:disabled) { filter: brightness(1.1); }
+input, select { accent-color: var(--verdigris-deep); }
 .primary {
   margin-top: 1rem;
   padding: 0.55rem 1.2rem;
@@ -418,6 +422,7 @@ button:disabled {
 }
 
 .pane {
+  min-width: 0;
   overflow-y: auto;
   min-height: 0;
   padding: 1.25rem clamp(1rem, 4vw, 3rem) 3rem;

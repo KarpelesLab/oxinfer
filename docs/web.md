@@ -55,6 +55,16 @@ whichever they are given. `web/src/lib/api.js` is the client of the server (the 
 streamed chat, server-sent events). In native mode the page is titled `oxinfer on HOSTNAME` (the
 machine's name, from `/api/web/info`'s `hostname`).
 
+Choose **Find** in the native app or press **Ctrl K** (**⌘ K** on a Mac).
+Type a task, a model ID, a source repository or a node name. For example, try
+`ZONOS3 clone` or `worker upscale`. Use the arrow keys and Enter to open a tool
+with the model selected. Escape closes the search. The search runs in this tab,
+uses the models available to the current key and never starts a download.
+A model with several uses has shortcuts beside its picker and under **Models in use**.
+For a known checkpoint, the picker can show an estimate of its capabilities before
+loading. The running model takes precedence. The appearance button cycles between the
+system setting, light and dark and saves the preference in this browser.
+
 The pages are in two levels (`web/src/components/NavBar.vue`). The top row has six entries:
 **Models**, **Chat**, **Create** (Image, Video), **Audio** (Transcribe, Speak, Voice chat, Isolate),
 **Tools** (Files, Embed, Rerank, Segment, Depth, OCR, Text tools, Decisions, Reports, Connect apps) and **Server** (Status, Cluster, API keys). Models and Chat are

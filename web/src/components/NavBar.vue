@@ -159,6 +159,7 @@ function go(e, m) {
 
 <template>
   <nav class="nav" aria-label="Pages">
+    <slot name="brand" />
     <ul :class="['top', { many: entries.length > 4 }]">
       <li v-for="e in entries" :key="e.key">
         <a :href="href(e.target)" :aria-current="e.active ? (e.items ? 'true' : 'page') : undefined" :data-group="e.items ? e.key : undefined" @click="go($event, e.target)">
@@ -166,7 +167,7 @@ function go(e, m) {
         </a>
       </li>
     </ul>
-    <div v-if="grouped" class="sub">
+    <div v-if="grouped && open" class="sub">
       <ul v-if="open" :aria-label="open.label">
         <li v-for="i in open.items" :key="i.mode">
           <a :href="href(i.mode)" :aria-current="i.mode === mode ? 'page' : undefined" @click="go($event, i.mode)">
@@ -182,10 +183,9 @@ function go(e, m) {
 <style scoped>
 .nav {
   display: grid;
-  grid-template-columns: auto auto;
-  justify-content: start;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
-  gap: 0 1.25rem;
+  gap: 0 1rem;
 }
 ul {
   display: flex;
@@ -197,101 +197,68 @@ ul {
 a {
   display: block;
   font-family: var(--display);
-  font-weight: 600;
+  font-weight: 590;
   text-decoration: none;
   white-space: nowrap;
 }
-
-/* The top row: one bordered strip. Its cells stretch, so that a strip that wraps (a phone)
-   keeps full rows; the lines between them are the strip's own colour showing through. */
 .top {
-  gap: 1px;
+  padding: .2rem;
+  border-radius: .7rem;
+  gap: .15rem;
+  background: var(--paper);
   border: 1px solid var(--line);
-  border-radius: 4px;
-  overflow: hidden;
-  background: var(--line);
-}
-.top li {
-  flex: 1 1 auto;
-  display: flex;
 }
 .top a {
-  flex: 1;
-  padding: 0.35rem 0.9rem;
-  background: var(--paper);
+  padding: .35rem clamp(.6rem, 1.25vw, 1.25rem);
+  border-radius: .5rem;
   color: var(--ink);
   text-align: center;
 }
-.top a[aria-current] {
-  background: var(--verdigris-deep);
-  color: var(--paper);
-}
-/* The strip clips what is outside it: the focus ring goes inside the cell. */
-.top a:focus-visible {
-  outline: 2px solid currentColor;
-  outline-offset: -4px;
-}
-
-/* The second row: the pages of the group shown. Its height is kept when the page shown is in no
-   group, so that the page below does not move from one page to the next. */
-.sub {
-  grid-row: 2;
-  grid-column: 1 / -1;
-  min-height: 2.4rem;
-  padding-top: 0.4rem;
-}
+.top a:hover, .sub a:hover { background: var(--surface); color: var(--verdigris-deep); }
+.top a[aria-current] { background: var(--verdigris-deep); color: var(--paper); }
 .aside {
   grid-row: 1;
-  grid-column: 2;
+  grid-column: 3;
+  display: flex;
+  align-items: center;
+  justify-content: end;
+  gap: .6rem;
 }
-.sub ul {
-  gap: 0 1.4rem;
+.sub {
+  grid-column: 1 / -1;
+  border-top: 1px solid var(--line);
+  margin: .7rem 0 -.7rem;
 }
+.sub ul { gap: 0 1.15rem; justify-content: center; }
 .sub a {
-  padding: 0.15rem 0 0.2rem;
+  padding: .48rem .05rem;
   border-bottom: 2px solid transparent;
   color: var(--muted);
-  font-size: 0.95rem;
+  font-size: .91rem;
 }
-.sub a:hover {
-  color: var(--ink);
-}
-.sub a[aria-current] {
-  border-bottom-color: var(--verdigris);
-  color: var(--ink);
-}
-
+.sub a[aria-current] { border-bottom-color: var(--verdigris); color: var(--verdigris-deep); }
 .mark {
   display: inline-block;
-  width: 0.45rem;
-  height: 0.45rem;
-  margin-left: 0.4rem;
+  width: .43rem;
+  height: .43rem;
+  margin-left: .4rem;
   border-radius: 50%;
-  vertical-align: 0.12em;
+  vertical-align: .12em;
   background: var(--verdigris);
 }
-.mark.warn {
-  background: var(--copper);
+.mark.warn { background: var(--copper); }
+.top a[aria-current] .mark.busy { background: currentColor; }
+@media (max-width: 1120px) {
+  .nav { grid-template-columns: minmax(0, 1fr) auto; }
+  .top { grid-row: 2; grid-column: 1 / -1; margin-top: .6rem; }
+  .top li { flex: 1 1 auto; }
+  .aside { grid-column: 2; }
+  .sub ul { gap: 0 1rem; }
 }
-.top a[aria-current] .mark.busy {
-  background: currentColor;
-}
-
-@media (max-width: 520px) {
-  .nav {
-    grid-template-columns: 1fr;
-  }
-  .aside {
-    grid-row: 3;
-    grid-column: 1;
-    margin-top: 0.25rem;
-  }
-  .top a {
-    padding: 0.4rem 0.6rem;
-  }
-  /* Five entries or more take two rows there: three to a row. */
-  .top.many li {
-    flex-basis: 30%;
-  }
+@media (max-width: 620px) {
+  .top.many { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .top a { padding: .4rem .15rem; font-size: .95rem; }
+  .aside { gap: .3rem; }
+  .sub ul { gap: 0 .85rem; }
 }
 </style>

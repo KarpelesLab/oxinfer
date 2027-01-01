@@ -4,14 +4,14 @@
 // models in use and the cache on disk. In a cluster: also the models loaded on the other
 // members, their downloads, and what is in their caches.
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { cacheJobRunning as running, cacheJobFraction as dlFraction, verificationLine, serves, viewKind, selectModelView, store, refresh, fmtBytes, fmtWeights, fmtSecs, fmtAgo, allModels, modelLine, whereLine, unloadModel, opencode } from '../lib/native.js';
+import { cacheJobRunning as running, cacheJobFraction as dlFraction, verificationLine, serves, modelTools, selectModelView, store, refresh, fmtBytes, fmtWeights, fmtSecs, fmtAgo, allModels, modelLine, whereLine, unloadModel, opencode } from '../lib/native.js';
 import SetupDialog from './SetupDialog.vue';
 import CatalogList from './CatalogList.vue';
 import OpencodeButtons from './OpencodeButtons.vue';
 
 const emit = defineEmits(['use', 'connect']);
 
-const KIND_LABEL = { 'computer-use': 'computer use', decision: 'decisions', audio_embedding: 'audio embeddings', voice: 'voice chat', chat: 'chat', embedding: 'embeddings', rerank: 'reranking', image: 'images', isolation: 'voice isolation', depth: 'depth', ocr: 'OCR', transcription: 'speech to text', speech: 'text to speech' };
+const KIND_LABEL = { language: 'text tools', segmentation: 'segmentation', 'computer-use': 'computer use', decision: 'decisions', audio_embedding: 'audio embeddings', voice: 'voice chat', chat: 'chat', embedding: 'embeddings', rerank: 'reranking', image: 'images', isolation: 'voice isolation', depth: 'depth', ocr: 'OCR', transcription: 'speech to text', speech: 'text to speech' };
 
 const catalog = ref(null);
 const catalogError = ref('');
@@ -166,8 +166,8 @@ function dlLine(d) {
   return parts.join(' · ');
 }
 
-function useKind(kind, id) {
-  const tab = selectModelView(allModels().find((m) => m.id === id) || { kind, id });
+function useKind(kind, id, tool) {
+  const tab = selectModelView(allModels().find((m) => m.id === id) || { kind, id }, tool);
   if (tab) emit('use', tab);
 }
 
@@ -261,7 +261,7 @@ onUnmounted(() => clearInterval(timer));
             <strong class="mono">{{ m.id }}</strong>
             <span :class="['state', m.state]">{{ modelLine(m) }}</span>
             <span class="row-actions">
-              <button v-if="m.kind" type="button" class="link" @click="useKind(m.kind, m.id)">Use for {{ KIND_LABEL[viewKind(m)] || m.kind }}</button>
+              <button v-for="t in modelTools(m)" :key="t.kind" type="button" class="link" :title="t.hint" @click="useKind(m.kind, m.id, t.kind)">Use for {{ KIND_LABEL[t.kind] || t.label.toLowerCase() }}</button>
               <button v-if="(m.kind || 'chat') === 'chat'" type="button" class="link" @click="emit('connect', m.id)">Connect apps</button>
               <button v-if="m.kind !== 'computer-use' && (m.loaded || ['queued', 'waiting', 'downloading', 'loading'].includes(m.state))" type="button" class="link" :disabled="m.busy && m.loaded" @click="unload(m.id)">Unload</button>
             </span>

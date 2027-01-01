@@ -108,7 +108,7 @@ export function serves(m, want) {
   if (want === 'image' && has('text-to-image')) return true;
   if (want === 'chat' && (kind === 'image' || kind === 'speech') && has('text')) return true;
   if (want === 'transcription' && kind === 'speech' && has('speech-to-text')) return true;
-  if (want === 'language') return kind === 'chat' && !decisions;
+  if (want === 'language') return kind === 'chat' && !decisions && m.runtime !== 'fermion';
   if (want === 'chat' && decisions) return false;
   // GigaAM SSL only produces audio vectors. Older servers and some
   // cluster members report just the kind, so allow selection there.
@@ -123,7 +123,7 @@ export function serves(m, want) {
 const PAGES = {
   chat: 'chat', decision: 'decide', voice: 'voice', image: 'image', video: 'video',
   transcription: 'transcribe', speech: 'speak', isolation: 'isolate', embedding: 'embed',
-  'computer-use': 'computer-use',
+  'computer-use': 'computer-use', language: 'text',
   audio_embedding: 'embed', rerank: 'rerank', segmentation: 'segment', depth: 'depth', ocr: 'ocr',
 };
 
@@ -132,11 +132,54 @@ export function viewKind(m) {
   if (serves(m, 'decision') && !serves(m, 'chat')) return 'decision';
   if (serves(m, 'voice') && !serves(m, 'speech') && m.kind === 'speech') return 'voice';
   if (m.kind === 'transcription' && !serves(m, 'transcription')) return 'audio_embedding';
-  return m.kind;
+  return m.kind || 'chat';
 }
 
-export function selectModelView(m) {
-  const kind = viewKind(m);
+// Expose the same destinations as the pickers. Match the abilities of a
+// single destination, so "clone" on an omni model opens Speak, not Chat.
+const TOOLS = {
+  chat: ['Chat', 'conversation questions', { 'image-input': 'images vision', 'audio-input': 'audio', 'video-input': 'video', tools: 'tools', thinking: 'reasoning' }],
+  decision: ['Decisions', 'choices scores classify', { choice: 'choice', 'image-input': 'images', 'video-input': 'video' }],
+  language: ['Text tools', 'tokenize detokenize tokens complete completion prompts'],
+  voice: ['Voice chat', 'speech to speech recording', { 'voice-cloning': 'clone a voice' }],
+  image: ['Images', 'image', {
+    'text-to-image': 'generate', 'image-to-image': 'transform', 'image-edit': 'edit', inpainting: 'inpaint mask',
+    control: 'control', 'layer-decomposition': 'separate layers RGBA', upscaling: 'upscale resolution', 'size-conditioning': 'SDXL framing',
+  }],
+  video: ['Video', 'movie', { 'text-to-video': 'generate', 'image-to-video': 'image frames', 'audio-input': 'audio', 'video-input': 'video references' }],
+  transcription: ['Transcribe', 'speech to text', { translation: 'translate', 'emotion-recognition': 'emotion classification' }],
+  speech: ['Speak', 'text to speech TTS', { 'voice-cloning': 'clone a voice', 'text-to-audio': 'generate sounds' }],
+  isolation: ['Isolate', 'voice isolation remove noise background'],
+  embedding: ['Embed', 'embeddings text vectors similarity'],
+  audio_embedding: ['Audio embeddings', 'audio vectors'],
+  rerank: ['Rerank', 'sort documents by relevance'],
+  segmentation: ['Segment', 'segmentation objects masks'],
+  depth: ['Depth', 'estimation maps 3D scenes panorama', { 'video-input': 'video' }],
+  ocr: ['OCR', 'extract text from images'],
+  'computer-use': ['Computer use', 'screenshot propose actions'],
+};
+
+export function modelTools(m) {
+  const first = viewKind(m);
+  const tools = [];
+  for (const [kind, [label, hint, optional]] of Object.entries(TOOLS)) {
+    if (!serves(m, kind)) continue;
+    if (kind === 'audio_embedding' && !m.capabilities?.includes('embeddings') && !/gigaam/i.test(m.source || m.id)) continue;
+    const caps = (m.capabilities || []).filter((c) => optional?.[c]);
+    const extras = caps.map((c) => optional[c]);
+    if (kind === 'image' && m.world_mode) extras.push('panorama');
+    if (kind === 'image' && (m.lora_ids?.length || m.cluster?.lora_ids?.length)) extras.push('LoRA');
+    if (kind === 'chat' && m.kind === 'speech') extras.push('captions');
+    const title = kind === 'transcription' && caps.includes('emotion-recognition') ? 'Recognize emotion' : label;
+    const tool = { kind, page: PAGES[kind], label: title, hint: extras.join(' · '), terms: [title, hint, ...caps, ...extras].join(' ') };
+    if (kind === first) tools.unshift(tool);
+    else tools.push(tool);
+  }
+  return tools;
+}
+
+export function selectModelView(m, kind = viewKind(m)) {
+  if (!kind || !serves(m, kind)) return null;
   const page = PAGES[kind];
   if (!page) return null;
   if (m.id) store.chosen[kind] = m.id;

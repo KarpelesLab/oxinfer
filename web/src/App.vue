@@ -3,7 +3,7 @@
 // tab as WebAssembly with WebGPU (lib/oxinfer.js). Served by `oxinfer web`, /api/web/info answers
 // and the page drives that machine's engine over HTTP instead (lib/api.js), with views for every
 // kind of model it serves and for setting models up.
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, provide, reactive, ref, watch } from 'vue';
 import { Oxinfer, WebGpuHost, hasJspi } from './lib/oxinfer.js';
 import { cachedBytes, clearCache, loadFromFolder, loadModel } from './lib/loader.js';
 import { WasmChat, HttpChat } from './lib/chat.js';
@@ -32,6 +32,8 @@ import StatusView from './components/StatusView.vue';
 import ClusterView from './components/ClusterView.vue';
 import KeysView from './components/KeysView.vue';
 import UpdateBanner from './components/UpdateBanner.vue';
+import ToolFinder from './components/ToolFinder.vue';
+import Appearance from './components/Appearance.vue';
 import NavBar, { ALL_MODES } from './components/NavBar.vue';
 
 const WASM_URL = `${import.meta.env.BASE_URL}oxinfer.wasm`;
@@ -55,6 +57,13 @@ const userKey = computed(() => native.value && store.status?.role === 'user');
 const modes = computed(() => (!native.value ? WASM_MODES : (userKey.value ? USER_MODES : NATIVE_MODES).filter((m) => m !== 'files' || store.api?.files.enabled)));
 
 const connectId = ref('');
+provide('selectPage', setMode);
+const hostLine = computed(() => {
+  if (!native.value) return 'In this browser';
+  const host = store.info?.hostname || 'Local server';
+  const members = store.cluster?.members.length;
+  return [host, members ? members + ' nodes' : '', userKey.value ? 'User key' : ''].filter(Boolean).join(' · ');
+});
 function setMode(m, id = '') {
   if (!modes.value.includes(m)) return;
   connectId.value = m === 'connect' ? id : '';
@@ -302,14 +311,23 @@ onMounted(async () => {
 
 <template>
   <header class="masthead">
-    <h1 class="wordmark">oxinfer</h1>
-    <p v-if="userKey" class="lede">This key runs the models that are already downloaded on {{ store.cluster ? 'this cluster' : 'this server' }}: chat, make images and videos, transcribe, speak, talk or search. Downloading and managing models takes an admin key.</p>
-    <p v-else-if="native && store.cluster" class="lede">Models run on this computer and on the {{ store.cluster.members.length - 1 }} other member{{ store.cluster.members.length === 2 ? '' : 's' }} of its cluster, each where it is loaded. Pick one in Models, then chat, make images and videos, transcribe, speak, talk or search.</p>
-    <p v-else-if="native" class="lede">Every model runs on {{ store.status?.platform ? 'this computer' : 'the computer that serves this page' }}. Pick one in Models, then chat, make images and videos, transcribe, speak, talk or search.</p>
-    <p v-else class="lede">Chat with a language model or make images, all in this tab. The weights download once and stay in this browser; nothing you type leaves the page.</p>
-    <NavBar v-if="!native || (store.status && !store.needKey)" class="nav" :mode="mode" :available="modes" @select="setMode">
-      <a class="repo" :href="REPO">Source on GitHub</a>
+    <NavBar v-if="backend && (!native || (store.status && !store.needKey))" :mode="mode" :available="modes" @select="setMode">
+      <template #brand>
+        <div class="identity">
+          <h1 class="wordmark">oxinfer</h1>
+          <span :title="hostLine" class="host">{{ hostLine }}</span>
+        </div>
+      </template>
+      <ToolFinder v-if="native" :available="modes" @select="setMode" />
+      <Appearance />
+      <a class="repo" :href="REPO" aria-label="Source on GitHub" title="Source on GitHub">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/>
+        </svg>
+      </a>
     </NavBar>
+    <h1 v-else class="wordmark">oxinfer</h1>
+    <p v-if="backend && !native" class="lede">Models run in this tab. Weights stay in this browser and your messages stay on this device.</p>
   </header>
   <UpdateBanner v-if="native && store.api && store.status && !store.needKey && !userKey" />
 
@@ -487,30 +505,30 @@ onMounted(async () => {
 
 <style scoped>
 .masthead {
-  display: grid;
-  grid-template-columns: auto 1fr auto;
-  align-items: baseline;
-  gap: 0 1.5rem;
-  padding: 1.5rem clamp(1rem, 4vw, 2.5rem) 1rem;
+  padding: .7rem clamp(1rem, 2.6vw, 2rem);
   border-bottom: 1px solid var(--line);
+  background: var(--surface);
 }
+.identity { display: flex; flex-wrap: wrap; gap: .15rem .85rem; align-items: center; min-width: 0; }
 .wordmark {
   margin: 0;
   font-family: var(--display);
-  font-size: clamp(2.4rem, 6vw, 3.6rem);
-  font-weight: 750;
-  font-stretch: 78%;
-  letter-spacing: -0.035em;
-  line-height: 0.9;
+  font-size: 2.15rem;
+  font-weight: 760;
+  font-stretch: 80%;
+  letter-spacing: -.04em;
+  line-height: 1;
   color: var(--verdigris-deep);
 }
-.lede {
-  margin: 0;
-  max-width: 52ch;
-  color: var(--muted);
-}
-.repo {
-  white-space: nowrap;
+.host { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .83rem; color: var(--muted); }
+.host::before { content: ''; display: inline-block; width: .48rem; height: .48rem; margin-right: .4rem; border-radius: 50%; background: var(--verdigris); vertical-align: .1rem; }
+.lede { margin: .55rem 0 0; font-size: .9rem; color: var(--muted); }
+.repo { display: grid; place-items: center; width: 2.2rem; height: 2.2rem; border-radius: .5rem; color: var(--muted); }
+.repo:hover { background: var(--paper); color: var(--ink); }
+@media (max-width: 620px) {
+  .masthead { padding-inline: .75rem; }
+  .wordmark { font-size: 1.85rem; }
+  .host { flex-basis: 100%; }
 }
 .single {
   grid-template-columns: 1fr;
@@ -529,16 +547,4 @@ onMounted(async () => {
   background: var(--surface);
 }
 
-/* Narrower than the wordmark, the lede and the navigation side by side: one under the other. */
-@media (max-width: 1440px) {
-  .masthead {
-    grid-template-columns: 1fr;
-  }
-  .lede {
-    margin-top: 0.5rem;
-  }
-  .nav {
-    margin-top: 0.75rem;
-  }
-}
 </style>
