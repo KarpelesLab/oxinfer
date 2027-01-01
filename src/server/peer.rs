@@ -2228,6 +2228,21 @@ fn cached_bytes(raw: &Value, model: &str) -> Option<u64> {
         .and_then(|e| e.get("bytes").and_then(Value::as_u64))
 }
 
+/// The public list is the union across copies, never the paths from a node's load options.
+/// A peer can run a request only if its own advertisement has the whole selection.
+pub(super) fn merge_lora_ids(model: &mut Value, advert: &Value) {
+    let Some(ids) = advert["lora_ids"].as_array() else { return };
+    let all: std::collections::BTreeSet<_> = ids
+        .iter()
+        .chain(model["lora_ids"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .filter(|id| super::media::valid_lora_id(id))
+        .collect();
+    if !all.is_empty() {
+        model["lora_ids"] = json!(all);
+    }
+}
+
 fn parse_info(v: &Value) -> Option<Info> {
     if v.get("object")?.as_str()? != "cluster.node" {
         return None;
@@ -2565,7 +2580,7 @@ impl Peers {
 
     /// The peers' models as `/v1/models` entries, with the peers that list each: `(id, entry,
     /// addresses)`, in the peers' order.
-    pub fn models(&self) -> Vec<(String, Value, Vec<String>)> {
+    pub fn models(&self, user: bool) -> Vec<(String, Value, Vec<String>)> {
         let mut out: Vec<(String, Value, Vec<String>)> = Vec::new();
         for p in self.peers().iter().filter(|p| !p.is_gone()) {
             let st = lock(&p.st);
@@ -2579,9 +2594,20 @@ impl Peers {
                 .unwrap_or(&p.addr)
                 .to_string();
             for m in &info.models {
-                match out.iter_mut().find(|(id, ..)| *id == m.id) {
-                    Some((_, _, at)) => at.push(name.clone()),
-                    None => out.push((m.id.clone(), m.entry.clone(), vec![name.clone()])),
+                let entry = match out.iter_mut().find(|(id, ..)| *id == m.id) {
+                    Some((_, entry, at)) => {
+                        at.push(name.clone());
+                        entry
+                    }
+                    None => {
+                        let mut entry = m.entry.clone();
+                        entry.as_object_mut().unwrap().remove("lora_ids");
+                        out.push((m.id.clone(), entry, vec![name.clone()]));
+                        &mut out.last_mut().unwrap().1
+                    }
+                };
+                if !user || m.downloaded() {
+                    merge_lora_ids(entry, &m.entry);
                 }
             }
         }
@@ -4179,6 +4205,25 @@ mod tests {
         let decide = |speed| offload_decision(&[2.0], 1, 30, 256.0, speed, &[other], o);
         assert!(decide(o.unknown_speed).is_some(), "the old guess sends it away");
         assert!(decide(speed_here(&[], None, &[100.0], o)).is_none(), "{:?}", decide(100.0));
+    }
+
+    #[test]
+    fn peer_adapters_are_public_ids_from_eligible_copies_only() {
+        let peers = Peers::new(
+            &crate::server::ServerOptions::from_pairs("peer=127.0.0.1:1,key=a;peer=127.0.0.1:2,key=b;peer=127.0.0.1:3,key=c").unwrap(),
+        )
+        .unwrap();
+        let rows = [
+            json!({"id":"paint","kind":"image","lora_ids":["ink","/private/file",42],"on_disk":false}),
+            json!({"id":"paint","kind":"image","lora_ids":["wash","ink"],"loaded":true}),
+            json!({"id":"paint","kind":"image","lora_ids":["extra"],"on_disk":false}),
+        ];
+        for (p, row) in peers.peers().iter().zip(rows) {
+            assert!(p.pushed(&json!({"object":"cluster.node","models":[row]})));
+            lock(&p.st).up = true;
+        }
+        assert_eq!(peers.models(false)[0].1["lora_ids"], json!(["extra", "ink", "wash"]));
+        assert_eq!(peers.models(true)[0].1["lora_ids"], json!(["ink", "wash"]));
     }
 
     #[test]

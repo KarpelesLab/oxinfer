@@ -645,6 +645,9 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
             let mut v = s.json();
             v["listed"] = json!(true);
             v["loaded"] = json!(loaded);
+            if user.is_none() || loaded || flag(m, "on_disk") {
+                peer::merge_lora_ids(&mut v, m);
+            }
             v["state"] = json!(text(m, "state").unwrap_or(if loaded { "ready" } else { "unloaded" }));
             if view == View::Full {
                 v["load"] = m.get("load").cloned().unwrap_or(Value::Null);
@@ -761,6 +764,9 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                 "listed": r.listed, "usable": usable, "state": state, "loaded": loaded,
                 "loading": loading, "disk": disk, "split": split,
             });
+            for (_, advert) in &r.at {
+                peer::merge_lora_ids(&mut model, advert);
+            }
             if let Some(caps) = r.capabilities {
                 if r.kind.as_deref() == Some("chat") && caps == ["decisions"] {
                     model["systemone"] = json!(true);

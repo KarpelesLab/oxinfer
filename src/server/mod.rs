@@ -1912,7 +1912,7 @@ impl Api {
 
     /// `/v1/models` for a user key: the models it can use ([`Api::user_can_use`]).
     fn models_json_user(&self, req: &ApiRequest) -> Value {
-        let mut v = self.models_json();
+        let mut v = self.models_json_for(true);
         if let Some(data) = v["data"].as_array_mut() {
             data.retain(|m| m["id"].as_str().is_some_and(|id| self.user_can_use(req, id)));
             for m in data {
@@ -2807,14 +2807,22 @@ impl Api {
     /// `/v1/models`: this machine's models and, with peers, theirs (`nodes`: where each is
     /// listed, `local` for this machine).
     fn models_json(&self) -> Value {
+        self.models_json_for(false)
+    }
+
+    fn models_json_for(&self, user: bool) -> Value {
         let mut data = self.models_local_json();
         if self.peers.any() {
             for m in &mut data {
                 m["nodes"] = json!(["local"]);
+                if user && m.get("lora_ids").is_some() && m["id"].as_str().and_then(|id| self.models.locally_available(id)) != Some(true) {
+                    m.as_object_mut().unwrap().remove("lora_ids");
+                }
             }
-            for (id, entry, at) in self.peers.models() {
+            for (id, entry, at) in self.peers.models(user) {
                 match data.iter_mut().find(|m| m["id"] == id.as_str()) {
                     Some(m) => {
+                        peer::merge_lora_ids(m, &entry);
                         if let Some(n) = m["nodes"].as_array_mut() {
                             n.extend(at.into_iter().map(Value::String));
                         }
@@ -2843,6 +2851,7 @@ impl Api {
                                 "size",
                                 "need",
                                 "options",
+                                "load",
                                 "device",
                                 "split",
                             ] {
