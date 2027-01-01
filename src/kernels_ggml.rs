@@ -3414,6 +3414,7 @@ pub(super) unsafe fn dequant_row(kind: GgmlType, row: *const u8, n: usize, out: 
         GgmlType::Q4_1 => deq_affine32::<false>(row, n, out),
         GgmlType::Q5_1 => deq_affine32::<true>(row, n, out),
         GgmlType::NVFP4 => deq_nvfp4(row, n, out),
+        GgmlType::MLX8 if std::arch::is_aarch64_feature_detected!("bf16") => deq_mlx8(row, n, out),
         GgmlType::Q2_K => deq_q2k(row, n, out),
         GgmlType::Q1_0 => deq_low(row, n, out, 18, 0, q1_0_unpack),
         GgmlType::Q2_0 => deq_low(row, n, out, 18, 0, q2_0_unpack),
@@ -3424,6 +3425,41 @@ pub(super) unsafe fn dequant_row(kind: GgmlType, row: *const u8, n: usize, out: 
         _ => return false,
     }
     true
+}
+
+/// The MLX8 weights for a CPU reference pass or fallback. Narrow to
+/// BF16 once and widen with zeros, exactly as expanded at load. On
+/// M3 Ultra this halves the time to unpack an 8M-weight projection.
+#[target_feature(enable = "bf16")]
+unsafe fn deq_mlx8(row: *const u8, n: usize, out: *mut f32) {
+    // The caller supplies whole blocks (68 bytes per 64 weights).
+    let src = std::slice::from_raw_parts(row, n / 64 * 68);
+    let dst = std::slice::from_raw_parts_mut(out, n);
+    for (b, y) in src.as_chunks::<68>().0.iter().zip(dst.as_chunks_mut::<64>().0) {
+        let d = vdupq_n_f32(super::bf16_to_f32(u16::from_le_bytes([b[0], b[1]])));
+        let m = vdupq_n_f32(super::bf16_to_f32(u16::from_le_bytes([b[2], b[3]])));
+        for i in 0..4 {
+            let codes = vld1q_u8(b.as_ptr().add(4 + 16 * i));
+            let lo = vmovl_u8(vget_low_u8(codes));
+            let hi = vmovl_high_u8(codes);
+            let words = [
+                vmovl_u16(vget_low_u16(lo)),
+                vmovl_high_u16(lo),
+                vmovl_u16(vget_low_u16(hi)),
+                vmovl_high_u16(hi),
+            ];
+            for (j, w) in words.into_iter().enumerate() {
+                let x = vaddq_f32(vmulq_f32(d, vcvtq_f32_u32(w)), m);
+                let v: uint16x4_t;
+                std::arch::asm!(
+                    "bfcvtn {v:v}.4h, {x:v}.4s",
+                    v = lateout(vreg) v, x = in(vreg) x,
+                    options(pure, nomem, nostack)
+                );
+                vst1q_f32(y.as_mut_ptr().add(i * 16 + j * 4), vreinterpretq_f32_u32(vshll_n_u16::<16>(v)));
+            }
+        }
+    }
 }
 
 /// The four rows of the group at `g` of an interleaved Q8_0 or Q4_0 matrix ([`super::repack`])
