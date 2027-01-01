@@ -46,6 +46,7 @@ async function smoke(page, url) {
   const deleted = [];
   const videos = [];
   let supported = true;
+  let holdImage, finishImage, holdAudio, finishAudio;
   let login = false;
   page.on('pageerror', (e) => errors.push(e.message));
   await page.route(/\/(api|v1)\//, async (route) => {
@@ -99,6 +100,7 @@ async function smoke(page, url) {
         if (body.audio) return send({ choices: [{ message: { audio: { ...file('reply', 'audio/wav'), transcript: 'Welcome!' } } }] });
         return route.fulfill(sse([{ choices: [{ delta: { content: 'Answer.' }, finish_reason: 'stop' }] }]));
       case '/v1/audio/speech':
+        await holdAudio;
         if (!Array.isArray(body.input)) return send(file('clip1', 'audio/wav'));
         return send({ data: [1, 0].map((i) => ({ ...file('clip' + (i + 1), 'audio/wav'), index: i })) });
       case '/v1/cua/act':
@@ -118,6 +120,7 @@ async function smoke(page, url) {
       case '/v1/images/segment': return send({ width: 1, height: 1, instances: [{ area: 1, score: 0.95, mask: file('mask') }] });
       case '/v1/images/generations':
       case '/v1/images/edits': {
+        await holdImage;
         const edit = body instanceof FormData;
         const rows = Array.from({ length: Number(edit ? body.get('n') || 1 : body.n) }, (_, i) => ({
           loras: edit ? JSON.parse(body.get('loras')) : body.loras,
@@ -267,7 +270,15 @@ async function smoke(page, url) {
   await select('Image model', 'janus');
   await label('Image description').fill('Lake');
   await label('Image count').fill('2');
+  holdImage = new Promise(resolve => { finishImage = resolve; });
   await button('Generate').click();
+  await link('Chat').click();
+  const imageMark = page.locator('nav [title="generating an image"]');
+  await imageMark.waitFor();
+  finishImage();
+  await imageMark.waitFor({ state: 'hidden' });
+  await go('Create', 'Image');
+  assert.equal(await label('Image description').inputValue(), 'Lake');
   await button('Image 2').click();
   assert.equal(requests['/v1/images/generations'].size, undefined);
   assert.equal(requests['/v1/images/generations'].file_mode, 'reference');
@@ -349,12 +360,20 @@ async function smoke(page, url) {
   assert.equal(requests['/v1/images/generations'].loras, undefined);
 
   await go('Audio', 'Speak');
-  await select('Reuse voice reference', 'file-2');
+  // A previous Files handoff and the voice input survive navigation.
   await label('Reference transcript').fill('Hello.');
   await page.getByLabel('Generate one clip per line').check();
   await label('Text to say').fill('First\nSecond');
+  holdAudio = new Promise(resolve => { finishAudio = resolve; });
   await button('Speak').click();
+  await link('Chat').click();
+  const audioMark = page.locator('nav [title="generating audio"]');
+  await audioMark.waitFor();
+  finishAudio();
+  await audioMark.waitFor({ state: 'hidden' });
+  await go('Audio', 'Speak');
   await page.locator('.clips audio').nth(1).waitFor();
+  assert.equal(await page.locator('.clips audio[autoplay]').count(), 0);
   const speech = requests['/v1/audio/speech'];
   assert.deepEqual(speech.input, ['First', 'Second']);
   assert.equal(speech.voice_reference_text, 'Hello.');

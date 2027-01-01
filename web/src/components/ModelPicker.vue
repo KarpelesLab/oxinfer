@@ -164,7 +164,7 @@ watch(() => !!store.status && !userKey.value, (allowed) => {
     <template v-if="models.length">
       <label class="block">
         <span class="sr-only">{{ title }}</span>
-        <select class="field" :value="modelValue" @change="emit('update:modelValue', $event.target.value)">
+        <select class="field" :disabled="!!store.running[kind]" :value="modelValue" @change="emit('update:modelValue', $event.target.value)">
           <option v-for="m in models" :key="m.id" :value="m.id">{{ m.id }}{{ note(m) }}</option>
         </select>
       </label>

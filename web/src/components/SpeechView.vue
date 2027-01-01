@@ -2,14 +2,14 @@
 import SettingsPanel from './SettingsPanel.vue';
 // Text to speech on the native backend (/v1/audio/speech): text in, a WAV file out, played here
 // and saved on demand. Each clip stays in the list until the page is closed.
-import { computed, onUnmounted, ref, watch } from 'vue';
+import { computed, inject, onActivated, onDeactivated, onUnmounted, ref, watch } from 'vue';
 import MediaInput from './MediaInput.vue';
 import { mediaUrl, releaseUrl } from '../lib/files.js';
 import { wavResult } from '../lib/audio.js';
 import { modelsOf, store } from '../lib/native.js';
 import ModelPicker from './ModelPicker.vue';
 
-const emit = defineEmits(['manage']);
+const emit = defineEmits(['manage', 'busy']);
 
 const model = computed({ get: () => store.chosen.speech || '', set: (v) => (store.chosen.speech = v) });
 // The model's voices (GET /v1/audio/voices, which loads the model when it is not loaded yet).
@@ -77,6 +77,23 @@ const working = ref(false);
 const error = ref('');
 const clips = ref([]);
 let controller;
+let visible = true;
+const players = ref([]);
+const opening = inject('openingFile', null);
+watch(working, value => emit('busy', value));
+onActivated(() => {
+  visible = true;
+  if (opening?.value?.target === 'speech') sound.value = false;
+});
+onDeactivated(() => {
+  visible = false;
+  for (const player of players.value) player.pause();
+  for (const clip of clips.value) clip.autoplay = false;
+});
+function clearClips() {
+  for (const clip of clips.value) releaseUrl(clip.url);
+  clips.value = [];
+}
 
 watch(model, () => {
   controller?.abort();
@@ -150,7 +167,7 @@ async function speak() {
     if (signal.aborted) return;
     const secs = (performance.now() - t0) / 1e3;
     clips.value.unshift(...results.map((audio, i) => ({
-      url: mediaUrl(audio), text: inputs[i], voice: names[i] || speaker, secs, multiple,
+      url: mediaUrl(audio), autoplay: i === 0 && visible, text: inputs[i], model: model.value, voice: names[i] || speaker, secs, multiple,
     })));
   } catch (e) {
     if (!signal.aborted) error.value = e.message;
@@ -173,7 +190,7 @@ function onKey(e) {
 
 onUnmounted(() => {
   controller?.abort();
-  clips.value.forEach((c) => releaseUrl(c.url));
+  clearClips();
 });
 </script>
 
@@ -268,12 +285,13 @@ onUnmounted(() => {
         <p v-if="working" class="working" role="status">Generating the audio…</p>
 
         <p v-if="!clips.length && !working" class="empty">Write something, then press Speak.</p>
+        <button v-if="clips.length" type="button" class="link" @click="clearClips">Clear audio results</button>
         <ul class="plain clips">
           <li v-for="(c, i) in clips" :key="c.url" class="clip">
             <p class="said">{{ c.text }}</p>
-            <audio :src="c.url" controls class="player" :autoplay="i === 0"></audio>
+            <audio ref="players" :src="c.url" controls class="player" :autoplay="i === 0 && c.autoplay"></audio>
             <p class="hint">
-              {{ c.voice }} · {{ c.secs.toFixed(1) }} s {{ c.multiple ? 'for batch' : 'to make' }} ·
+              {{ c.model }} · {{ c.voice }} · {{ c.secs.toFixed(1) }} s {{ c.multiple ? 'for batch' : 'to make' }} ·
               <a :href="c.url" :download="name(c, i)">Download WAV</a>
             </p>
           </li>

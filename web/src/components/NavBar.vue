@@ -63,7 +63,6 @@ import { computed, reactive, watch } from 'vue';
 import { cacheJobRunning, store } from '../lib/native.js';
 
 const props = defineProps({
-  chatBusy: Boolean,
   // The page shown.
   mode: { type: String, required: true },
   // The pages that exist for this backend and this key.
@@ -88,7 +87,9 @@ function readLast() {
 const MOVING = ['queued', 'waiting', 'downloading', 'loading'];
 const marks = computed(() => {
   const out = {};
-  if (props.chatBusy && props.mode !== 'chat') out.chat = { kind: 'busy', text: 'writing a reply' };
+  if (store.running.image && props.mode !== 'image') out.image = { kind: 'busy', text: 'generating an image' };
+  if (store.running.speech && props.mode !== 'speak') out.speak = { kind: 'busy', text: 'generating audio' };
+  if (store.running.chat && props.mode !== 'chat') out.chat = { kind: 'busy', text: 'writing a reply' };
   const s = store.status;
   const c = store.cluster;
   if (

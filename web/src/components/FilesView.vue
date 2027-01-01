@@ -4,7 +4,6 @@ import { store, fmtBytes, allModels } from '../lib/native.js';
 import { expired, linkExpired } from '../lib/files.js';
 import { fileTools } from '../lib/fileTools.js';
 
-defineProps({ chatBusy: Boolean });
 const emit = defineEmits(['open']);
 const files = store.api.files;
 const pending = ref([]);
@@ -166,13 +165,13 @@ onBeforeUnmount(() => { clearInterval(timer); controller?.abort(); });
               <label class="block">Tool and model
                 <select class="field" v-model="destination" :disabled="!!busy">
                   <option value="">Choose a destination…</option>
-                  <option v-for="tool in tools" :key="tool.key" :value="tool.key" :disabled="chatBusy && tool.kind === 'chat'">
-                    {{ tool.label }} · {{ tool.model.id }}{{ tool.model.remote ? ' (cluster)' : '' }}
+                  <option v-for="tool in tools" :key="tool.key" :value="tool.key" :disabled="!!store.running[tool.kind]">
+                    {{ tool.label }} · {{ tool.model.id }}{{ tool.model.remote ? ' (cluster)' : '' }}{{ store.running[tool.kind] ? ' · busy' : '' }}
                   </option>
                 </select>
               </label>
               <p class="hint">Review the input and settings before you run the model.</p>
-              <button class="primary" :disabled="!!busy || !route || (chatBusy && route.kind === 'chat')">Open</button>
+              <button class="primary" :disabled="!!busy || !route || !!store.running[route.kind]">Open</button>
             </template>
             <p v-else class="hint">No available model accepts this file type.</p>
           </form>

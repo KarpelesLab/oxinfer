@@ -11,6 +11,9 @@ export const store = reactive({
   needKey: false,
   // Model chosen per kind (chat, embedding, rerank, image, transcription, speech), by id.
   chosen: {},
+  // Native views kept alive while browsing another tool. Keys match the
+  // picker kinds. A new access scope clears both selections and activity.
+  running: {},
   embedAudio: false,
   // In a cluster with other members: its models, members and downloads (GET /v1/cluster/models).
   // Null otherwise, and every view is then about this computer alone.
@@ -182,6 +185,8 @@ export function selectModelView(m, kind = viewKind(m)) {
   if (!kind || !serves(m, kind)) return null;
   const page = PAGES[kind];
   if (!page) return null;
+  if (store.running[kind] && m.id !== store.chosen[kind] &&
+      !window.confirm('Changing the model will stop its current request. Continue?')) return null;
   if (m.id) store.chosen[kind] = m.id;
   if (page === 'embed') store.embedAudio = kind === 'audio_embedding';
   return page;

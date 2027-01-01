@@ -22,7 +22,7 @@ const props = defineProps({
   log: { type: Function, required: true },
   native: { type: Boolean, default: false },
 });
-const emit = defineEmits(['storage', 'manage']);
+const emit = defineEmits(['storage', 'manage', 'busy']);
 
 const WASM_URL = `${import.meta.env.BASE_URL}oxinfer.wasm`;
 // Presets carry their own sampling defaults: the LCM-LoRA makes SD 1.5 a 4-step model without
@@ -195,6 +195,7 @@ if (props.native) {
 }
 
 const busy = computed(() => ['loading', 'preparing', 'generating'].includes(phase.value));
+if (props.native) watch(busy, (active) => emit('busy', active));
 const canLoad = computed(() => !busy.value && (PRESETS[source.value] || (source.value === 'custom' && custom.value.trim()) || (source.value === 'folder' && folderFiles.value?.length)));
 const progressLine = computed(() => {
   const p = progress;
@@ -457,7 +458,7 @@ async function generate() {
     if (session.value !== active) return;
     if (props.native) {
       visibleLayers.value = img.layers?.map((_, i) => i) || [];
-      result.value = { ...img, secs, description };
+      result.value = { ...img, model: nativeModel.value, secs, description };
     } else {
       draw(img);
       result.value = { width: img.width, height: img.height, secs, seed: requestedSeed, description, loras: img.loras, sizes: img.sizes };
@@ -801,6 +802,8 @@ onMounted(async () => {
           <button v-if="native && result.seed != null && !features.upscale" type="button" class="link" @click="reuseSeed">Reuse seed</button>
           <button v-if="!native" class="link" type="button" @click="save">Save as PNG</button>
           <template v-else-if="result.url">
+            <span v-if="result.model && result.model !== nativeModel" class="hint">Made with {{ result.model }}</span>
+            <button type="button" class="link" :disabled="busy" @click="result = null">Dismiss result</button>
             <a class="link" :href="result.url" :download="`oxinfer-${result.seed ?? 'image'}.png`">Save as PNG</a>
             <button v-if="features.edit" class="link" type="button" @click="useInput(result.url)">Use as input</button>
           </template>

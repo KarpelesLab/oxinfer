@@ -136,10 +136,13 @@ with its progress, an error), *Load now* / *Unload*, and the downloaded models o
 loaded yet (with a precision for chat checkpoints). A kind is told from the files as the server
 does (`kind` option to override it).
 
-**Working across tools**. Chat stays active while you visit another page in the
-native app. A dot beside Chat shows a reply in progress. The current transcript
-and draft stay in memory in this tab. Changing the chat model starts a separate
-conversation. Reloading the page or signing in again clears the tab's conversation.
+**Working across tools**. Chat, Image and Speak keep working while you visit
+another page in the native app. A dot marks a tool with a request in progress.
+The chat transcript, drafts, latest image result and speech clips stay in this
+tab. Leaving Speak pauses playback. Audio completed in the background waits
+for you to play it. Dismissing a result here keeps its server file available
+in Files until it expires. Changing the chat model starts a new conversation.
+Reloading the page or signing in again clears the tab's state.
 Use **Retry** to rerun the latest prompt or **Edit** to resend an earlier message
 with its original media. A successful edit replaces subsequent turns. An unsent
 draft stays in the composer. Each reply shows the time to the first token and

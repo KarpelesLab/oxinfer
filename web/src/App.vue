@@ -242,13 +242,12 @@ const chatModel = computed({
 const chatModelInfo = computed(() => modelsOf('chat').find((m) => m.id === chatModel.value));
 // Keep one in-memory conversation for this tab. An authentication boundary
 // must discard both the visible transcript and the messages replayed over HTTP.
-const chatBusy = ref(false);
 // Carry the file only through this navigation. Never put an ID, link or
 // API key in the page URL, history state or persistent storage.
 const openingFile = shallowRef(null);
 provide('openingFile', openingFile);
 function openFile({ route, file }) {
-  if (route.kind === 'chat' && chatBusy.value) return;
+  if (store.running[route.kind]) return;
   if (route.kind === 'chat' && chatModel.value && chatModel.value !== route.model.id &&
     !window.confirm('Changing the chat model will clear the conversation. Continue?')) return;
   const page = selectModelView(route.model, route.kind);
@@ -267,7 +266,7 @@ watch(access, (_, old) => {
   if (!old) return;
   openingFile.value = null;
   logs.value = [];
-  chatBusy.value = false;
+  store.running = {};
   store.chosen = {};
   store.placed = {};
 });
@@ -357,7 +356,7 @@ onMounted(async () => {
 
 <template>
   <header class="masthead">
-    <NavBar v-if="backend && (!native || (store.status && !store.needKey))" :mode="mode" :available="modes" :chat-busy="chatBusy" @select="setMode">
+    <NavBar v-if="backend && (!native || (store.status && !store.needKey))" :mode="mode" :available="modes" @select="setMode">
       <template #brand>
         <div class="identity">
           <h1 class="wordmark">oxinfer</h1>
@@ -402,7 +401,7 @@ onMounted(async () => {
           :capabilities="chatModelInfo?.capabilities"
           :context-length="chatModelInfo?.context_length"
           :tools-available="supportsTools"
-          @busy="chatBusy = $event"
+          @busy="store.running.chat = $event"
           :image-chat="imageChat"
           :audio-chat="audioChat"
           :model-name="chatModel"
@@ -425,11 +424,11 @@ onMounted(async () => {
             </details>
           </template>
         </ChatView>
+        <ImageStudio v-else-if="mode === 'image'" :device="device" :log="log" native @manage="setMode('models')" @busy="store.running.image = $event" />
+        <SpeechView v-else-if="mode === 'speak'" @manage="setMode('models')" @busy="store.running.speech = $event" />
       </KeepAlive>
       <ModelsView v-if="mode === 'models'" @use="setMode" @connect="setMode('connect', $event)" />
-      <ImageStudio v-else-if="mode === 'image'" :device="device" :log="log" native @manage="setMode('models')" />
       <TranscribeView v-else-if="mode === 'transcribe'" @manage="setMode('models')" />
-      <SpeechView v-else-if="mode === 'speak'" @manage="setMode('models')" />
       <IsolateView v-else-if="mode === 'isolate'" @manage="setMode('models')" />
       <VoiceView v-else-if="mode === 'voice'" @manage="setMode('models')" />
       <VideoView v-else-if="mode === 'video'" @manage="setMode('models')" />
@@ -440,7 +439,7 @@ onMounted(async () => {
       <SegmentView v-else-if="mode === 'segment'" @manage="setMode('models')" />
       <EmbedView v-else-if="mode === 'embed' || mode === 'rerank'" :key="mode" :rerank="mode === 'rerank'" @manage="setMode('models')" />
       <TextTools v-else-if="mode === 'text'" @manage="setMode('models')" />
-      <FilesView v-else-if="mode === 'files'" :chat-busy="chatBusy" @open="openFile" />
+      <FilesView v-else-if="mode === 'files'" @open="openFile" />
       <ConnectView v-else-if="mode === 'connect'" :initial-model="connectId" @manage="setMode('models')" />
       <StatusView v-else-if="mode === 'status'" />
       <ClusterView v-else-if="mode === 'cluster'" />
