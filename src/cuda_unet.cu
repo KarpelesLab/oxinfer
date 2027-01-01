@@ -251,9 +251,12 @@ extern "C" __global__ void __launch_bounds__(256) u_unpad(const float* a, u32 he
 // no routing, per-expert scales or gate/up epilogue. Load the four planes
 // with ldmatrix, and keep the high and low sums separate across K steps.
 // A block handles 64 rows x 64 outputs, each warp 32 x 32. ni is a multiple of 32.
-extern "C" __global__ void __launch_bounds__(128, 3) u_bf16(
+// If every weight is exact in f16, the low weight plane and its product
+// are all zeros. Omit those, keeping both input planes and their accumulation.
+template<bool WLO>
+__device__ __forceinline__ void u_bf16_body(
     const float* x, const u32* w, float* y, u32 ni, u32 no, u32 rows, u32 xs, u32 ys, u32 add) {
-    __shared__ __align__(16) u32 ah[64 * GLD], al[64 * GLD], bh[64 * GLD], bl[64 * GLD];
+    __shared__ __align__(16) u32 ah[64 * GLD], al[64 * GLD], bh[64 * GLD], bl[WLO ? 64 * GLD : 4];
     const u32 t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const u32 m = blockIdx.y * 64, n = blockIdx.x * 64;
     const u32 lr = t / 2, half = t % 2, at = lr * GLD + half * 8;
@@ -277,7 +280,9 @@ extern "C" __global__ void __launch_bounds__(128, 3) u_bf16(
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 u32 pos = at + 4 * j + i;
-                split_h2(__uint_as_float(bits[i] << 16), __uint_as_float(bits[i] & 0xffff0000u), bh[pos], bl[pos]);
+                float a = __uint_as_float(bits[i] << 16), b = __uint_as_float(bits[i] & 0xffff0000u);
+                if constexpr (WLO) split_h2(a, b, bh[pos], bl[pos]);
+                else bh[pos] = pack_h2(a, b);
             }
         }
         __syncthreads();
@@ -290,7 +295,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) u_bf16(
                 ldmatrix4(ax[j], ah + la + 16 * j * GLD + 8 * kk);
                 ldmatrix4(axl[j], al + la + 16 * j * GLD + 8 * kk);
                 ldmatrix4(bw[j], bh + lb + 16 * j * GLD + 8 * kk);
-                ldmatrix4(bwl[j], bl + lb + 16 * j * GLD + 8 * kk);
+                if constexpr (WLO) ldmatrix4(bwl[j], bl + lb + 16 * j * GLD + 8 * kk);
             }
 #pragma unroll
             for (int r = 0; r < 2; ++r)
@@ -298,7 +303,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) u_bf16(
                 for (int c = 0; c < 4; ++c) {
                     mma16816(hi[r][c], ax[r], bw[c / 2] + 2 * (c % 2));
                     mma16816(lo[r][c], axl[r], bw[c / 2] + 2 * (c % 2));
-                    mma16816(lo[r][c], ax[r], bwl[c / 2] + 2 * (c % 2));
+                    if constexpr (WLO) mma16816(lo[r][c], ax[r], bwl[c / 2] + 2 * (c % 2));
                 }
         }
 #pragma unroll
@@ -326,4 +331,14 @@ extern "C" __global__ void __launch_bounds__(128, 3) u_bf16(
                 if (add) v += *o;
                 *o = v;
             }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3) u_bf16(
+    const float* x, const u32* w, float* y, u32 ni, u32 no, u32 rows, u32 xs, u32 ys, u32 add) {
+    u_bf16_body<true>(x, w, y, ni, no, rows, xs, ys, add);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) u_bf16_h(
+    const float* x, const u32* w, float* y, u32 ni, u32 no, u32 rows, u32 xs, u32 ys, u32 add) {
+    u_bf16_body<false>(x, w, y, ni, no, rows, xs, ys, add);
 }

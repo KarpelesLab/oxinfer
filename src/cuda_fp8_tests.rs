@@ -253,7 +253,7 @@ fn fp8_views_match_copies() {
     }
     let mut rng = Rng(11);
     let boxed = |cw: CudaWeight, ranges: Option<Vec<(usize, usize)>>, owned: u64| -> crate::gpu::DeviceWeight {
-        Box::new(CudaWeightBox(cw, be.cu.clone(), be.ctx, ranges, owned))
+        Box::new(CudaWeightBox(cw, be.cu.clone(), be.ctx, ranges, owned, Default::default()))
     };
     for (n_out, n_in) in [(192usize, 352usize), (128, 1024)] {
         for layout in LAYOUTS {

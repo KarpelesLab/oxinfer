@@ -4881,8 +4881,16 @@ fn check(cu: &Cu, rc: c_int, what: &str) -> Result<()> {
 
 /// A device weight, freed when its model drops it (with the context to make current for that);
 /// or, with the host ranges it reads (`3`, [`CudaBackend::view_weight`]), a view of the host's
-/// memory, whose pages are unlocked instead.
-struct CudaWeightBox(CudaWeight, std::sync::Arc<Cu>, *mut c_void, Option<Vec<(usize, usize)>>, u64);
+/// memory, whose pages are unlocked instead. The UNet plan checks once whether a bf16
+/// matrix fits exactly in one f16 plane (`5`), tied to this upload even as adapters change.
+struct CudaWeightBox(
+    CudaWeight,
+    std::sync::Arc<Cu>,
+    *mut c_void,
+    Option<Vec<(usize, usize)>>,
+    u64,
+    std::sync::OnceLock<bool>,
+);
 unsafe impl Send for CudaWeightBox {}
 unsafe impl Sync for CudaWeightBox {}
 
@@ -5859,7 +5867,14 @@ impl Backend for CudaBackend {
             && weights_in_place()
             && let Some((cw, ranges, owned)) = self.view_weight(w)
         {
-            return Some(Box::new(CudaWeightBox(cw, self.cu.clone(), self.ctx, Some(ranges), owned)));
+            return Some(Box::new(CudaWeightBox(
+                cw,
+                self.cu.clone(),
+                self.ctx,
+                Some(ranges),
+                owned,
+                Default::default(),
+            )));
         }
         if self.dfloat11 == Some(true)
             && let WeightRef::Bf16(v) = w
@@ -5867,7 +5882,14 @@ impl Backend for CudaBackend {
         {
             return Some(p);
         }
-        Some(Box::new(CudaWeightBox(self.upload_weight(w)?, self.cu.clone(), self.ctx, None, 0)))
+        Some(Box::new(CudaWeightBox(
+            self.upload_weight(w)?,
+            self.cu.clone(),
+            self.ctx,
+            None,
+            0,
+            Default::default(),
+        )))
     }
 
     fn conv2d(&self, x: &[f32], g: &crate::gpu::ConvGeom, norm: Option<&crate::gpu::NormSpec>, job: &mut Job) -> bool {

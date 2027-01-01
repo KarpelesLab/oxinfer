@@ -626,8 +626,8 @@ order and excluding the first image of each run. The images differed by at most 
 of the final hidden state was 2.54e-6 against the per-operation path.
 
 **Dense bf16 layers on CUDA** use a specialized kernel in the UNet, CLIP and ViT
-passes. It keeps the three tensor-core products and float32 accumulation order of the
-general kernel, and uses `ldmatrix` for the shared-memory reads. Set
+passes. It uses `ldmatrix` for shared-memory reads and accumulates the same three
+tensor-core products in float32 as the general kernel. Set
 `OXINFER_CUDA_SD_BF16=0` to use the general kernel. On the Spark, after the VAE
 and buffer changes below, median SD-Turbo text encoding went from 13.5 to 11.3 ms,
 denoising from 104.3 to 87.8 ms, and total time from 270 to 250 ms (512x512,
@@ -635,6 +635,15 @@ one step, 14 warm images per build). The output was byte-identical. This path al
 avoids compiling the general bf16 module for that model. With both kernel caches
 disabled (`CUDA_CACHE_DISABLE=1 OXINFER_KERNEL_CACHE=0`), the first image after load
 took 4.59 s, down from 6.82 s in a single comparison.
+
+The kernel now skips one product when every bf16 weight in the matrix is
+exactly representable in float16. The other plane of weights is then all
+zeros. Both activation planes are kept. Each upload gets its own check
+on first use, including matrices replaced by adapters. In a second comparison
+on the Spark (20 warm images per build), this reduced median SD-Turbo
+denoising from 90.0 to 79.1 ms. The first pass with cached kernels took
+9–17 ms longer because it included the check. The final RGB bytes and
+the noise predictions at nine sizes from 512 through 1024 were identical.
 
 **Varying image sizes** share one CUDA UNet activation buffer per session. The
 planner tracks each tensor through its last use, including skip connections, and

@@ -618,6 +618,20 @@ fn activation_layout_handles_skips_and_growing_tensors() {
     assert!(tensor_layout(&g, 1).is_none());
 }
 
+#[test]
+fn bf16_half_check_covers_every_bit_pattern() {
+    let mut v = [0x3f80u16; 131];
+    for w in 0..=u16::MAX {
+        let x = unbf(w);
+        v[65] = w;
+        assert_eq!(exact_in_half(&v), x.is_finite() && half::f16::from_f32(x).to_f32() == x, "{w:04x}");
+    }
+    let mut large = vec![0x3f80; 512 * 1024 + 1];
+    assert!(exact_in_half(&large));
+    *large.last_mut().unwrap() = 0x3333;
+    assert!(!exact_in_half(&large));
+}
+
 /// Exercise both matrix tails, padded row strides, residual writes, and small
 /// bf16 weights whose low halves in the three-product GEMM are nonzero.
 #[test]
@@ -625,6 +639,7 @@ fn dense_bf16_matches_general_split_gemm() {
     let Some(be) = cuda() else { return };
     let mut sess = CudaUnet::new(be).unwrap();
     let mut seed = 87;
+    let mut seen = [false; 2];
     for (rows, ni, no, scale) in [(1, 32, 13, 0.1), (77, 96, 81, 0.00001), (128, 320, 192, 0.02)] {
         let w = W::new(be, no, ni, scale, &mut seed);
         let (xs, ys) = (ni + 32, no + 12);
@@ -639,7 +654,12 @@ fn dense_bf16_matches_general_split_gemm() {
             for dense in [false, true] {
                 sess.dense_bf16 = dense;
                 let l = sess.wl(&w.lin()).unwrap();
-                assert_eq!(l.k.is_none(), dense);
+                assert_eq!(matches!(l.k, Kernel::Bf16(_)), dense);
+                if let Kernel::Bf16(f) = l.k {
+                    let exact = exact_in_half(&w.w);
+                    assert_eq!(f == sess.f.bf16_h, exact);
+                    seen[usize::from(exact)] = true;
+                }
                 assert!(be.htod(yb, &initial));
                 assert!(sess.gemm(&l, xb, xs, rows, yb, ys, add));
                 let mut y = vec![0.0; initial.len()];
@@ -652,4 +672,5 @@ fn dense_bf16_matches_general_split_gemm() {
             }
         }
     }
+    assert_eq!(seen, [true, true]);
 }

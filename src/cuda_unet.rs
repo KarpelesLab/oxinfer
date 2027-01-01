@@ -8,7 +8,9 @@
 //! Aligned bf16 matrices use `u_bf16`, a specialization of the split GEMM of
 //! `inkling_cuda.cu` (`gemmi_K`). Weights and float32 activations are split into
 //! halves `hi + lo 2^-11` and the three leading products accumulated in float32.
-//! Other layouts and `OXINFER_CUDA_SD_BF16=0` use the general kernel.
+//! When every weight fits exactly in a half, its second plane is zero and
+//! `u_bf16_h` skips one product without rounding the activations. Other layouts
+//! and `OXINFER_CUDA_SD_BF16=0` use the general kernel.
 //! A convolution is that GEMM over rows of its taps
 //! (`u_im2col`, which folds the group norm, the SiLU and the 2x nearest upsampling in front of it
 //! into the rows it writes). The attention is FLUX.1's flash kernel over pairs of halves, heads
@@ -26,7 +28,7 @@
 //! `OXINFER_SD_UNET_GPU=0` for UNet / ViT or `OXINFER_CLIP_DEVICE_PASS=0` for CLIP.
 
 use super::{AttP, F, MAX_DYNAMIC_SHARED, flash_smem, weight_kernels};
-use crate::cuda::{CudaBackend, GemmP, GgKernels, Wg};
+use crate::cuda::{CudaBackend, GemmP, Wg};
 use crate::gpu::dit;
 use crate::gpu::unet::{Attn, Graph, Item, Lin, Norm, Op, Session, Vit, VitLayer};
 use std::collections::HashMap;
@@ -110,6 +112,7 @@ fn note(why: &str) {
 #[derive(Clone, Copy)]
 pub(in crate::cuda) struct Funcs {
     bf16: F,
+    bf16_h: F,
     gn_stats: F,
     im2col: F,
     epi: F,
@@ -180,11 +183,51 @@ struct ColP {
     silu: u32,
 }
 
+/// All bf16 values with exponents -17..=15 fit the f16 range and
+/// significand. Check that common case in blocks so the compiler can
+/// vectorize the scan. Smaller values may fit as subnormals.
+fn exact_in_half(weights: &[u16]) -> bool {
+    fn common(w: u16) -> bool {
+        ((127 - 17) << 7..(127 + 16) << 7).contains(&(w & 0x7fff))
+    }
+    fn fits(weights: &[u16]) -> bool {
+        weights.chunks(64).all(|block| {
+            let mut check = false;
+            for &w in block {
+                check |= !common(w);
+            }
+            !check
+                || block.iter().all(|&w| {
+                    let x = crate::kernels::bf16_to_f32(w);
+                    common(w) || (x.is_finite() && half::f16::from_f32(x).to_f32() == x)
+                })
+        })
+    }
+
+    const CHUNK: usize = 256 * 1024;
+    if weights.len() <= CHUNK {
+        return fits(weights);
+    }
+    let ok = std::sync::atomic::AtomicBool::new(true);
+    crate::pool::run(weights.len().div_ceil(CHUNK), &|i| {
+        let end = ((i + 1) * CHUNK).min(weights.len());
+        if ok.load(Relaxed) && !fits(&weights[i * CHUNK..end]) {
+            ok.store(false, Relaxed);
+        }
+    });
+    ok.into_inner()
+}
+
+#[derive(Clone, Copy)]
+enum Kernel {
+    General(F),
+    Bf16(F),
+}
+
 /// A layer as the GEMM takes it.
 #[derive(Clone, Copy)]
 struct WL {
-    /// None for dense bf16, which needs only `w.q` and the UNet module.
-    k: Option<GgKernels>,
+    k: Kernel,
     w: Wg,
     n_out: usize,
     n_in: usize,
@@ -352,6 +395,7 @@ impl CudaUnet {
         };
         Some(Funcs {
             bf16: get("u_bf16")?,
+            bf16_h: get("u_bf16_h")?,
             gn_stats: get("u_gn_stats")?,
             im2col: get("u_im2col")?,
             epi: get("u_epi")?,
@@ -413,8 +457,13 @@ impl CudaUnet {
             && let Some(dev) = l.dev.downcast_ref::<crate::cuda::CudaWeightBox>()
             && dev.0.data.is_multiple_of(16)
         {
+            let f = if *dev.5.get_or_init(|| exact_in_half(v)) {
+                self.f.bf16_h
+            } else {
+                self.f.bf16
+            };
             return Some(WL {
-                k: None,
+                k: Kernel::Bf16(f),
                 w: Wg {
                     q: dev.0.data,
                     ..Wg::default()
@@ -425,7 +474,7 @@ impl CudaUnet {
         }
         let (k, w) = weight_kernels(self.be, &l.w, l.dev, l.n_out, l.n_in)?;
         Some(WL {
-            k: Some(k),
+            k: Kernel::General(k.gemmi),
             w,
             n_out: l.n_out,
             n_in: l.n_in,
@@ -446,11 +495,12 @@ impl CudaUnet {
             mode: add as u32,
             ..GemmP::default()
         };
+        let grid = (p.n_out.div_ceil(64), p.rows.div_ceil(64));
         match l.k {
-            Some(k) => self.be.gemm_gg_p(k, l.w, p),
-            None => self.be.launch(
-                self.f.bf16,
-                (p.n_out.div_ceil(64), p.rows.div_ceil(64)),
+            Kernel::General(f) => self.be.launch(f, grid, 128, &mut args![l.w, p]),
+            Kernel::Bf16(f) => self.be.launch(
+                f,
+                grid,
                 128,
                 &mut args![p.x, l.w.q, p.y, p.n_in, p.n_out, p.rows, p.xs, p.ys, p.mode],
             ),
