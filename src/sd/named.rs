@@ -142,17 +142,17 @@ impl SdModel {
     pub(crate) fn base(&self) -> &Pipeline {
         match self {
             Self::Fixed(p) => p,
-            Self::Selectable { pipe, .. } => pipe.base(),
+            Self::Selectable { pipe, .. } => pipe.configured(),
         }
     }
 
     /// Keep merge failures separate from inference failures so the server can
     /// redact local path information without losing image-parameter diagnostics.
     pub(crate) fn with_selection<T>(&mut self, selected: &[Selection], f: impl FnOnce(&Pipeline) -> T) -> Result<T> {
-        if selected.is_empty() {
-            return Ok(f(self.base()));
-        }
         let Self::Selectable { pipe, files } = self else {
+            if selected.is_empty() {
+                return Ok(f(self.base()));
+            }
             bail!("this model has no registered LoRAs")
         };
         let mut specs = Vec::with_capacity(selected.len());

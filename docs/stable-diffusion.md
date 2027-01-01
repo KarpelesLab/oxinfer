@@ -365,6 +365,11 @@ receives fresh noise except the last. Generation rejects more steps than
 the distillation grid supports. Select the sampler explicitly for an LCM
 adapter. Other models retain their existing defaults.
 
+For SD 1.5 with the 278-module LCM-LoRA, four LCM steps at 512×512 and
+guidance 1 on an RTX 5080 gave 83.3 dB against Diffusers 0.43.0 on CPU
+with the same noise draws and bf16-rounded weights. The final latent
+relative L2 error was 1.59e-6.
+
 Against diffusers' `load_lora_weights` + `fuse_lora` (`tools/ref_sd.py --lora`, bf16 weights on
 both sides), on SD 1.5: LCM-LoRA (kohya keys, 278 UNet modules including convolutions), 4 Euler
 steps, 79.6 dB; the ufotable LoCon (kohya, 278 UNet + 72 text-encoder modules) at 0.8, 20 steps
@@ -437,6 +442,23 @@ any device state tied to changed weights stay with each mix.
 Reusing an identical ordered list of files and scales avoids
 another merge. The least recently used mix goes first when the cache is full.
 The server queues requests for one image model. Each sees only its own mix.
+
+CUDA checks free device memory before switching. It reserves up to 5 GiB
+(one third of the card at most) for temporary buffers, based on a 1024×1024
+SDXL decode. Under pressure it releases inactive GPU copies in least-recent
+order, then copies of base matrices replaced by the active blend. Host
+blends stay cached. Switching large styles may therefore need a fresh upload.
+This is a planning estimate, and larger resolutions or another GPU user
+can still exhaust memory.
+
+On a 16 GiB RTX 5080, SDXL base 1.0, SDXL-Lightning's four-step adapter
+and LCM-LoRA-SDXL each produced the same pixels with fixed and selectable
+loading in the switching check at 512 and 1024 pixels per side. Both adapters
+replace 788 UNet matrices. A 1024×1024 switch that previously ran out of
+GPU space and took 40.7 s through the fallback path took 1.45 s to
+generate after the merge. These are single-step switching checks with
+guidance 1. For four-step LCM at 1024×1024, the first selectable merge
+took 2.68 s, followed by under 1 ms per selection of the same blend.
 
 For a single style, a fixed merge has the smallest memory footprint. The
 switchable path keeps the original checkpoint mapped and needs extra RAM

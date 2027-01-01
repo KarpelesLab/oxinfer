@@ -23,12 +23,61 @@ pub(super) struct Layers {
     table: Index<Table>,
 }
 
+impl Layers {
+    // Sum only the active matrices still to be uploaded. This estimate
+    // excludes padding and may count small layers that execute on the host.
+    fn upload_bytes(&self, overrides: Option<&Self>) -> u64 {
+        fn missing<T>(original: &Index<T>, changed: Option<&Index<T>>, bytes: impl Fn(&T) -> u64) -> u64 {
+            let changed = changed.map(|x| x.lock().unwrap_or_else(|e| e.into_inner()));
+            original
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(name, base)| bytes(changed.as_ref().and_then(|m| m.get(name)).unwrap_or(base)))
+                .sum()
+        }
+        missing(&self.linear, overrides.map(|o| &o.linear), Linear::upload_bytes)
+            + missing(&self.conv, overrides.map(|o| &o.conv), Conv::upload_bytes)
+    }
+
+    /// # Safety
+    /// All selected weights must be idle on the CUDA backend. When
+    /// `replaced` is present, keep all the non-overridden weights.
+    unsafe fn release_cuda(&self, replaced: Option<&Self>) {
+        fn release<T>(layers: &Index<T>, replaced: Option<&Index<T>>, drop_idle: impl Fn(&T)) {
+            let layers = layers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(overrides) = replaced {
+                let overrides = overrides.lock().unwrap_or_else(|e| e.into_inner());
+                for name in overrides.keys() {
+                    if let Some(layer) = layers.get(name) {
+                        drop_idle(layer);
+                    }
+                }
+            } else {
+                for layer in layers.values() {
+                    drop_idle(layer);
+                }
+            }
+        }
+        // SAFETY: only the inactive weights identified by the caller.
+        release(&self.linear, replaced.map(|o| &o.linear), |w| unsafe { w.release_cuda() });
+        release(&self.conv, replaced.map(|o| &o.conv), |w| unsafe { w.release_cuda() });
+    }
+}
+
 impl Tensors {
     fn shared_layer<T>(&self, name: &str, index: impl FnOnce(&Layers) -> &Index<T>, load: impl FnOnce() -> Result<T>) -> Result<Arc<T>> {
         let Some(base) = &self.shared else { return load().map(Arc::new) };
         if let Some(patches) = &self.request {
             if patches.targets(name) {
-                return load().map(Arc::new);
+                let layer = Arc::new(load()?);
+                if let Some(changed) = &self.changed {
+                    index(changed)
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(name.into(), layer.clone());
+                }
+                return Ok(layer);
             }
             return index(base)
                 .lock()
@@ -84,6 +133,8 @@ impl Source {
 struct Blend {
     specs: Vec<LoraSpec>,
     weight_bytes: u64,
+    /// Base index and its overrides for each modified component.
+    layers: Vec<(Arc<Layers>, Arc<Layers>)>,
     unet: Option<Unet>,
     text: Option<ClipText>,
     text2: Option<ClipText>,
@@ -115,6 +166,7 @@ impl Blend {
         }
         for (source, patches) in changes {
             let t = source.weights.for_request(Some(patches));
+            blend.layers.push((t.shared.clone().unwrap(), t.changed.clone().unwrap()));
             match source.part {
                 Part::Unet => blend.unet = Some(Unet::from_config(&source.config, t)?),
                 Part::Text => blend.text = Some(ClipText::from_config(&source.config, t)?),
@@ -183,6 +235,19 @@ pub struct AdapterPipeline {
     weight_limit: u64,
 }
 
+fn cuda_active() -> bool {
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    {
+        crate::gpu::active()
+            .and_then(|be| be.as_any())
+            .is_some_and(|be| be.is::<crate::cuda::CudaBackend>())
+    }
+    #[cfg(not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))))]
+    {
+        false
+    }
+}
+
 impl AdapterPipeline {
     /// Loads one base (including any permanently applied `fixed` adapters). Keep up to
     /// `capacity` additional blends warm. Zero discards each at the end of the call.
@@ -198,9 +263,73 @@ impl AdapterPipeline {
         })
     }
 
-    /// The base with its fixed merge. Generating directly on it skips the blend cache.
+    /// The base with its fixed merge. Like selecting an empty stack, this
+    /// may return inactive CUDA weights to host memory when VRAM is scarce.
     pub fn base(&self) -> &Pipeline {
+        if !self.recent.is_empty() && cuda_active() {
+            self.make_room(None);
+        }
         &self.pipe
+    }
+
+    /// Inspect defaults without changing residency ahead of an adapter request.
+    #[cfg(any(
+        feature = "capi",
+        all(feature = "server", not(target_arch = "wasm32")),
+        all(feature = "web", target_arch = "wasm32", target_os = "unknown")
+    ))]
+    pub(crate) fn configured(&self) -> &Pipeline {
+        &self.pipe
+    }
+
+    fn make_room(&self, active: Option<&Blend>) {
+        let Some(be) = crate::gpu::active() else { return };
+        let Some((mut free, total)) = be.device_memory() else { return };
+        // A measured 1024² SDXL decoder transient is just under 5 GiB.
+        // Leave this much where possible, scaling down on smaller cards.
+        let reserve = (5u64 << 30).min(total / 3);
+        let needed = self.upload_bytes(active).saturating_add(reserve);
+        // Reclaim the least recent GPU copies first. Keep the already merged
+        // host matrices and all unchanged base weights, including the VAE.
+        for blend in &self.recent {
+            if free >= needed {
+                return;
+            }
+            for (_, layers) in &blend.layers {
+                // SAFETY: overrides in the private LRU are unreachable from
+                // base(). with_loras takes &mut self and removed the active
+                // entry before this call. CUDA sessions retain no weight
+                // references between passes. The index locks serialize drops.
+                unsafe {
+                    layers.release_cuda(None);
+                }
+            }
+            free = be.device_memory().map_or(0, |m| m.0);
+        }
+        if free < needed
+            && let Some(blend) = active
+        {
+            for (base, overrides) in &blend.layers {
+                // SAFETY: the caller has the exclusive pipeline borrow. Only
+                // the old copies of matrices replaced in this pass are idle.
+                unsafe {
+                    base.release_cuda(Some(overrides));
+                }
+            }
+        }
+    }
+
+    fn upload_bytes(&self, active: Option<&Blend>) -> u64 {
+        self.sources
+            .iter()
+            .filter_map(|s| s.weights.shared.as_ref())
+            .map(|base| {
+                let changed = active
+                    .and_then(|b| b.layers.iter().find(|(src, _)| Arc::ptr_eq(base, src)))
+                    .map(|(_, c)| c.as_ref());
+                base.upload_bytes(changed)
+            })
+            .sum()
     }
 
     /// Additional blends kept warm, excluding the base.
@@ -242,7 +371,7 @@ impl AdapterPipeline {
         ensure!(specs.iter().all(|s| s.scale.is_finite()), "LoRA strengths must be finite");
         let specs: Vec<_> = specs.iter().filter(|s| s.scale != 0.).cloned().collect();
         if specs.is_empty() {
-            return run(&self.pipe);
+            return run(self.base());
         }
         let mut blend = if let Some(i) = self.recent.iter().position(|b| b.matches(&specs)) {
             self.recent.remove(i).unwrap()
@@ -264,12 +393,10 @@ impl AdapterPipeline {
             if let (Some(text), Some(xl)) = (&blend.text2, &self.pipe.xl) {
                 text.set_device_passes(xl.text.device_passes());
             }
-            #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
-            let keep_scratch = crate::gpu::active()
-                .and_then(|be| be.as_any())
-                .is_some_and(|be| be.is::<crate::cuda::CudaBackend>());
-            #[cfg(not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))))]
-            let keep_scratch = false;
+            let keep_scratch = cuda_active();
+            if keep_scratch {
+                self.make_room(Some(&blend));
+            }
             let active = Active::new(&mut self.pipe, &mut blend, keep_scratch);
             run(active.pipe)
         };

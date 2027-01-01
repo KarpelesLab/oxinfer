@@ -70,6 +70,8 @@ pub struct Tensors {
     /// request-specific set of patches. Apply both before the single bf16 rounding.
     pub(super) shared: Option<Arc<super::adapters::Layers>>,
     pub(super) request: Option<super::lora::Patches>,
+    /// Index the changed matrices separately for CUDA residency management.
+    pub(super) changed: Option<Arc<super::adapters::Layers>>,
     /// Names the loaders ask for -> names stored in the file (checkpoints in another layout).
     alias: Option<std::collections::HashMap<String, String>>,
     /// Weights stored as F32 load as two bf16 parts (`w = hi + lo`, ~16 significant bits
@@ -85,6 +87,7 @@ impl Tensors {
             st: Arc::new(SafeTensors::open(path, cfg!(target_arch = "wasm32"))?),
             shared: None,
             request: None,
+            changed: None,
             lora: None,
             alias: None,
             split_f32: false,
@@ -128,6 +131,7 @@ impl Tensors {
             st: self.st.clone(),
             lora: self.lora.clone(),
             shared: self.shared.clone(),
+            changed: request.as_ref().map(|_| Arc::default()),
             request,
             alias: None,
             split_f32: false,
@@ -993,6 +997,58 @@ impl Linear {
             return y;
         }
         self.forward(&pre.apply(x, rows), rows)
+    }
+}
+
+// Only the adapter loader's ordinary bf16 weights reach this index.
+// A whole-device plan may use a padded matrix instead of the original.
+impl Linear {
+    pub(super) fn upload_bytes(&self) -> u64 {
+        if self.w.resident_bytes() != 0
+            || self
+                .padded
+                .get()
+                .and_then(Option::as_ref)
+                .is_some_and(|p| p.w.resident_bytes() != 0)
+        {
+            0
+        } else {
+            self.w.bytes() as u64
+        }
+    }
+
+    /// # Safety
+    /// Neither this layer nor its padded matrix may have outstanding
+    /// device references. Only release between passes on an idle layer.
+    pub(super) unsafe fn release_cuda(&self) {
+        // SAFETY: the caller owns all the layer's device uses.
+        unsafe {
+            self.w.release_device();
+            if let Some(Some(p)) = self.padded.get() {
+                p.w.release_device();
+            }
+        }
+    }
+}
+
+impl Conv {
+    pub(super) fn upload_bytes(&self) -> u64 {
+        match self.plan_lin.get() {
+            Some(Some(p)) => self.lin.upload_bytes().min(p.upload_bytes()),
+            _ => self.lin.upload_bytes(),
+        }
+    }
+
+    /// # Safety
+    /// As for Linear::release_cuda, including the whole-pass weights.
+    pub(super) unsafe fn release_cuda(&self) {
+        // SAFETY: the caller owns all the convolution's device uses.
+        unsafe {
+            self.lin.release_cuda();
+            if let Some(Some(p)) = self.plan_lin.get() {
+                p.release_cuda();
+            }
+        }
     }
 }
 
