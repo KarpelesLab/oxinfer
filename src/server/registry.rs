@@ -413,7 +413,7 @@ fn spec_tasks(spec: &ModelSpec, kind: Option<Kind>, path: Option<&Path>) -> Opti
         match name {
             jeff::THINK => return Some(Tasks::choice(Some(jeff::THINK_LIMIT))),
             jeff::ROUTER => return Some(Tasks::choice(Some(jeff::ROUTER_LIMIT))),
-            _ if jeff::has_assets(Path::new(adapter)) => return Some(Tasks::choice(None)),
+            _ if jeff::has_assets(Path::new(adapter)) => return Some(Tasks::choice(jeff::local_limit(Path::new(adapter)))),
             _ => {}
         }
     }
@@ -1289,6 +1289,16 @@ impl Registry {
     /// Checks that `id` is listed and, when its kind is already known, that it is `want`.
     pub fn check(&self, id: &str, want: Kind) -> ApiResult<()> {
         self.checked_entry(id, want).map(|_| ())
+    }
+
+    /// A choice-only engine shares the language model pool, but cannot
+    /// generate text. Reject it before a model load or the first SSE header.
+    pub(super) fn check_chat(&self, id: &str) -> ApiResult<()> {
+        let entry = self.checked_entry(id, Kind::Chat)?;
+        if entry.tasks().is_some_and(|t| t.caps.contains(&crate::advisor::Cap::Choice)) {
+            return Err(ApiError::bad("This model scores choices only. Use /v1/decide with kind=choice").param("model"));
+        }
+        Ok(())
     }
 
     fn checked_entry(&self, id: &str, want: Kind) -> ApiResult<&Entry> {

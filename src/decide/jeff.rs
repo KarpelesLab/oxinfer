@@ -73,6 +73,20 @@ fn config(dir: &Path) -> Result<Value> {
     Ok(v)
 }
 
+fn max_options(c: &Value) -> Option<usize> {
+    c["max_options"]
+        .as_u64()
+        .filter(|&n| (1..=N as u64).contains(&n))
+        .map(|n| n as usize)
+}
+
+/// A standalone base or local adapter can have a different limit from the
+/// catalog bundle. Inspect the small config when registering the model.
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub(crate) fn local_limit(dir: &Path) -> Option<usize> {
+    max_options(&config(dir).ok()?)
+}
+
 fn check_base(c: &Value, dir: &Path) -> Result<()> {
     let b = config(dir).with_context(|| format!("Jeff adapter requires the trained Jeff checkpoint ({BASE})"))?;
     for key in ["base_model", "revision", "architecture", "codes", "token_ids"] {
@@ -109,10 +123,7 @@ pub(super) fn load(dir: &Path, tok: &Tokenizer, base: &BaseCheck) -> Result<(Dec
         .as_f64()
         .filter(|t| *t > 0. && t.is_finite())
         .context("Jeff requires a positive temperature")?;
-    let max = c["max_options"]
-        .as_u64()
-        .filter(|&n| (1..=N as u64).contains(&n))
-        .context("Jeff max_options must be 1–255")? as usize;
+    let max = max_options(&c).context("Jeff max_options must be 1–255")?;
     let slots = Slots {
         verbalizers: serde_json::from_value(c["codes"].clone()).context("Jeff codes")?,
         ids: serde_json::from_value(c["token_ids"].clone()).context("Jeff token_ids")?,
@@ -218,6 +229,9 @@ pub(crate) fn validate(req: &DecisionRequest, max: usize) -> Result<()> {
     }
     if !(1..=max).contains(&req.options.len()) {
         bail!("Jeff choice needs 1–{max} options, got {}", req.options.len());
+    }
+    if req.state.as_object().is_some_and(|o| o.is_empty()) {
+        bail!("Jeff live-last needs an object state with at least one field");
     }
     if !req.attachments.is_empty()
         || req
@@ -355,6 +369,8 @@ mod tests {
             tiny::write_adapter(&adapter, 123, 0.001)?;
             cfg["max_options"] = json!(limit);
             std::fs::write(adapter.join("decision_config.json"), cfg.to_string())?;
+            #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+            assert_eq!(local_limit(&adapter), Some(limit));
             let mut weights = vec![0u8; 2 * N * tiny::H];
             weights[..2].copy_from_slice(&((scale.to_bits() >> 16) as u16).to_le_bytes());
             let mut head = json!({"weight":{"dtype":"BF16","shape":[N,tiny::H],"data_offsets":[0,weights.len()]}}).to_string();
@@ -384,6 +400,8 @@ mod tests {
             let p = d.read(&plan, &[1.; tiny::H], None)?;
             assert!((p[0] - 1. / (1. + (-0.5f64 * scale).exp())).abs() < 1e-8);
             assert!(!engine.capabilities().tools);
+            assert!(!engine.accepts_images());
+            assert!(engine.image_input_error().unwrap().contains("Jeff"));
             let res = engine.decide(&req)?.to_json(model, PROTOCOL);
             assert!(res["confidence"].is_number());
             assert_eq!(res["usage"]["completion_tokens"], 0);

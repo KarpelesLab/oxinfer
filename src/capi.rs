@@ -670,7 +670,7 @@ pub extern "C" fn oxi_warnings() -> *mut c_char {
     })
 }
 
-/// A typed decision (Jev models, see `oxinfer.h`): a `/v1/decide` JSON request in, the JSON
+/// A typed decision (Jev or Jeff, see `oxinfer.h`): a `/v1/decide` JSON request in, the JSON
 /// response out.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oxi_decide(e: *mut OxiEngine, request_json: *const c_char) -> *mut c_char {

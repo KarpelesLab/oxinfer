@@ -57,8 +57,8 @@ impl Tasks {
             if source == crate::decide::jeff::REPO || path.is_some_and(crate::decide::jeff::bundled) {
                 return Some(Self::choice(Some(crate::decide::jeff::ROUTER_LIMIT)));
             }
-            if path.is_some_and(crate::decide::jeff::has_assets) {
-                return Some(Self::choice(None));
+            if let Some(dir) = path.filter(|p| crate::decide::jeff::has_assets(p)) {
+                return Some(Self::choice(crate::decide::jeff::local_limit(dir)));
             }
         }
         let decision = || path.is_some_and(crate::decide::has_assets) || known().is_some_and(|m| m.can(Decisions) && m.can(Text));
@@ -261,6 +261,7 @@ impl Tasks {
         write_caps(row, self.caps);
         if self.caps.contains(&Choice) {
             row["modalities"] = json!({"input":["text"],"output":["choice"]});
+            row["context_length"] = json!(crate::decide::jeff::MAX_TOKENS);
             if let Some(max) = self.choice_max {
                 row["max_options"] = json!(max);
             }
@@ -378,6 +379,11 @@ impl Api {
             let tasks = self.models.lookup(id).and_then(|e| e.tasks());
             if let Some(tasks) = tasks {
                 tasks.describe(row);
+                if tasks.caps.contains(&Choice)
+                    && let Some(limit) = observed.and_then(|c| c.context)
+                {
+                    row["context_length"] = json!(limit);
+                }
                 if !tasks.caps.contains(&Text) {
                     return;
                 }

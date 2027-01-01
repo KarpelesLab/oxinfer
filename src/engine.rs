@@ -5770,6 +5770,9 @@ impl Engine {
 
     /// Errors when the model cannot take attachments.
     fn check_media(&self) -> Result<()> {
+        if self.decision_assets().is_some_and(DecisionAssets::is_jeff) {
+            bail!("Jeff choices take text or JSON without media attachments");
+        }
         if self.info.coreml.is_some() {
             bail!("attachments are not supported for Core ML models");
         }
@@ -5938,7 +5941,7 @@ impl Engine {
         Ok(reply)
     }
 
-    /// The decision assets, when loaded (a Jev bundle, or [`EngineOptions::decision_from`]).
+    /// The decision assets, when loaded (a Jev or Jeff bundle, or [`EngineOptions::decision_from`]).
     pub fn decision_assets(&self) -> Option<&DecisionAssets> {
         self.decision.as_deref()
     }
@@ -5954,7 +5957,7 @@ impl Engine {
         let d = self
             .decision
             .as_deref()
-            .context("no decision assets loaded: load a Jev model directory, or set EngineOptions::decision_from")?;
+            .context("no decision assets loaded: load a Jev or Jeff model directory, or set EngineOptions::decision_from")?;
         if d.is_tournament(req) {
             return self.decide_tournament(req);
         }

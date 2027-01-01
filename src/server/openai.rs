@@ -1484,7 +1484,7 @@ pub(super) fn chat(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiRe
     if let Some(kind) = api.models.vision_chat(&req.model) {
         vision_chat::check(&req, kind)?;
     } else {
-        api.models.check(&req.model, Kind::Chat)?;
+        api.models.check_chat(&req.model)?;
     }
     if let Some(port) = api.fermion(&req.model) {
         return fermion_chat(port, req, body);
@@ -1984,7 +1984,7 @@ fn messages_inner(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiRes
         return Err(ApiError::bad("max_tokens is required").param("max_tokens"));
     }
     let req = anthropic_request(body, Some(&api.signer))?.resolved(api, session)?;
-    api.models.check(&req.model, Kind::Chat)?;
+    api.models.check_chat(&req.model)?;
     req.check_images(api)?;
     if api.opts.log {
         let (ok, dropped) = thinking_blocks(api, body);
@@ -2207,7 +2207,7 @@ pub(super) fn count_tokens(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
             .ok_or_else(|| ApiError::bad("model is required").param("model"))?;
         // (`MODEL@PROFILE` counts as `MODEL`: the profile's adapter does not change the prompt.)
         let model = &super::learn::resolve(api, model)?.0;
-        api.models.check(model, Kind::Chat)?;
+        api.models.check_chat(model)?;
         let mut text = String::new();
         let mut n_msgs = 0;
         let msgs = oa["messages"].as_array().cloned().unwrap_or_default();
@@ -2259,7 +2259,7 @@ fn exact_count(api: &Api, oa: &Value) -> ApiResult<Option<usize>> {
         return Ok(None);
     };
     req.model = super::learn::resolve(api, &req.name)?.0;
-    api.models.check(&req.model, Kind::Chat)?;
+    api.models.check_chat(&req.model)?;
     let lease = api.models.acquire_chat(&req.model, None)?;
     if req.has_images()
         && !lease.pool.counts_minicpmo_media()
@@ -2354,7 +2354,7 @@ pub(super) fn completions(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     if params.stream && prompts.len() > 1 {
         return Err(ApiError::bad("several prompts cannot be streamed").param("prompt"));
     }
-    api.models.check(&model, Kind::Chat)?;
+    api.models.check_chat(&model)?;
     let id = api.new_id("cmpl-");
     let created = now();
     let job = Completion {
@@ -2593,7 +2593,7 @@ pub(super) fn perturbations(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     let model = string(body, "model")?.ok_or_else(|| ApiError::bad("model is required").param("model"))?;
     // (Checked before the model is acquired: a malformed request loads nothing.)
     crate::cellgemma::PerturbationRequest::from_json(body).map_err(|e| ApiError::bad(format!("{e:#}")))?;
-    api.models.check(model, Kind::Chat)?;
+    api.models.check_chat(model)?;
     let lease = api.models.acquire_chat(model, None)?;
     let mut engine = lease.engine(&[], None, None)?;
     let mut body = body.clone();

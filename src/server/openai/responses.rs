@@ -328,7 +328,7 @@ pub(in crate::server) fn create(api: &Arc<Api>, client: &ApiRequest, mut body: V
     let pending = store::prepare(api, client, &mut body, false)?;
     let oa = chat_body(&body)?;
     let req = ChatRequest::parse(&oa)?.resolved(api, client.session.as_deref())?;
-    api.models.check(&req.model, Kind::Chat)?;
+    api.models.check_chat(&req.model)?;
     req.check_images(api)?;
     let id = store::response_id(api, &pending);
     let mut response = envelope(&body, &req, &id)?;

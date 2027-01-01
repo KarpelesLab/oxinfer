@@ -2,7 +2,11 @@
 //! a question about a piece of text answered with calibrated probabilities from one prefill pass,
 //! with no generation.
 //!
-//! Kinds: `noul` (yes / no: probabilities for `["false", "true"]`), `score` (a 0-5 scale) and
+//! For `pewdsiepie/Ajax-Router` pass a [`DecisionRequest::choice`] with text or JSON
+//! state. Jeff v1.3 puts the last field of an object after the options and accepts
+//! 1–93 options (1–5 with `decision_from=ajax-think-router`). See [`DecisionAssets::is_jeff`].
+//!
+//! Jev kinds: `noul` (yes / no: probabilities for `["false", "true"]`), `score` (a 0-5 scale) and
 //! `choice` (2-16 options labelled A-P, up to 256 with the "wide labels" Q-Z, AA, AB, ...).
 //! The prompt (template `bare-v1`) is tokenized as one string without special tokens:
 //!
@@ -228,7 +232,8 @@ pub struct DecisionRequest {
     /// "image_url": {"url": REF}}` an image (see [`ImageSource::parse`]), anything else JSON.
     pub state: Value,
     pub question: String,
-    /// `choice`: 2-256 options (one line each). `noul` / `score`: empty, or their verbalizers.
+    /// `choice` takes 2–256 options for Jev or 1 to [`DecisionAssets::max_choice_options`]
+    /// for Jeff. For `noul` or `score`, leave this empty or supply their verbalizers.
     pub options: Vec<String>,
     /// Image files (and decoded pictures, `image_frames`) placed at the start of the state,
     /// before its text, and the image token budget (`max_soft_tokens`, for the state's own images
@@ -606,7 +611,7 @@ pub struct DecisionAssets {
     pub source: PathBuf,
     /// The decision model's name (`judge_config.json` `model_name`, or the directory name).
     pub model_name: String,
-    /// The template version (`bare-v1`).
+    /// The template version (e.g. `bare-v1` or `live-last`).
     pub template: String,
     pub readout: Readout,
     slots: Slots,

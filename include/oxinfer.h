@@ -426,7 +426,12 @@ int64_t oxi_engine_clear_prompt_cache(OxiEngine *engine);
  *    "adaptation": "native" | "wide-labels", "protocol", "model",
  *    "usage": {"prompt_tokens", "completion_tokens", "total_tokens"}, "num_model_requests",
  *    "elapsed_seconds"}
- * noul options are ["false", "true"], score options "0".."5". */
+ * noul options are ["false", "true"], score options "0".."5".
+ *
+ * For pewdsiepie/Ajax-Router (Jeff v1.3) use kind=choice and text or JSON state.
+ * Put the latest field last in a JSON object. The default adapter takes 1-93 options,
+ * decision_from=ajax-think-router takes 1-5. The response includes confidence.
+ * Jeff accepts no media attachments or tournament strategy. */
 char *oxi_decide(OxiEngine *engine, const char *request_json);
 
 /* The loaded decision assets as JSON (protocol, model, readout, adapter, max_options,

@@ -37,11 +37,11 @@ pub(super) fn systemone(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
         .get("model")
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::bad("model and state are required").param("model"))?;
+    api.models.check_chat(model)?;
     // (Checked before the model is acquired: a malformed request loads nothing.)
     crate::clef::Request::from_json(body).map_err(|e| ApiError::bad(format!("{e:#}")))?;
     let mut temp = TempFiles::default();
     let body = localize(api, body, &mut temp)?;
-    api.models.check(model, Kind::Chat)?;
     let lease = api.models.acquire_chat(model, None)?;
     let mut engine = lease.engine(&[], None, None)?;
     let out = crate::generate::with_prefill_progress(&mut |done, total| super::activity::prompt(done, total), || {
@@ -115,7 +115,10 @@ pub(super) fn decide(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
             }
         }
     }
-    request.state_parts().map_err(bad)?;
+    // Jeff encodes arrays as JSON data. Only Jev interprets them as typed parts.
+    if !tasks.is_some_and(|t| t.caps.contains(&crate::advisor::Cap::Choice)) {
+        request.state_parts().map_err(bad)?;
+    }
     api.models.check(model, Kind::Chat)?;
     let lease = api.models.acquire_chat(model, None)?;
     let mut engine = lease.engine(&[], None, None)?;
@@ -150,12 +153,30 @@ mod tests {
             let max = if id == "route" { 93 } else { 5 };
             assert_eq!(row["capabilities"], json!(["decisions", "choice"]), "{row}");
             assert_eq!(row["max_options"], max);
+            assert_eq!(row["context_length"], 8192);
             assert_ne!(row["systemone"], true);
-            for (state, n) in [(json!("s"), max + 1), (json!([{"image":"file:///not-read"}]), 2)] {
+            for (state, n, msg) in [
+                (json!("s"), max + 1, "Jeff choice"),
+                (json!([{"image":"file:///not-read"}]), 2, "Jeff choice"),
+                (json!({}), 2, "Jeff live-last"),
+            ] {
                 let v = json!({"model":id,"kind":"choice","question":"Which?","options":vec!["option";n],"state":state});
                 let r = api.handle(&ApiRequest::post_json("/v1/decide", &v.to_string())).collect();
                 assert_eq!(r.status, 400);
-                assert!(String::from_utf8_lossy(&r.body).contains("Jeff choice"));
+                assert!(String::from_utf8_lossy(&r.body).contains(msg));
+            }
+            let chat = json!({"model":id,"stream":true,"max_tokens":1,"messages":[{"role":"user","content":"Hi"}]});
+            for (path, v) in [
+                ("/v1/chat/completions", chat.clone()),
+                ("/v1/messages", chat),
+                ("/v1/completions", json!({"model":id,"stream":true,"prompt":"Hi"})),
+                ("/v1/responses", json!({"model":id,"stream":true,"input":"Hi"})),
+                ("/v1/systemone", json!({"model":id,"state":"Hi","questions":{}})),
+            ] {
+                let r = api.handle(&ApiRequest::post_json(path, &v.to_string())).collect();
+                let body = String::from_utf8_lossy(&r.body);
+                assert_eq!(r.status, 400, "{path}: {body}");
+                assert!(body.contains("/v1/decide"), "{path}: {body}");
             }
         }
     }
