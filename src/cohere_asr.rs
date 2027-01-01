@@ -514,6 +514,11 @@ pub struct Encoded {
     pub taps: Vec<(usize, Vec<f32>)>,
 }
 
+enum EncoderInput<'a> {
+    Features(&'a [f32]),
+    Subsampled(&'a [f32]),
+}
+
 struct Encoder<'a> {
     cfg: EncoderConfig,
     sub: Subsampler<'a>,
@@ -730,16 +735,24 @@ impl<'a> Encoder<'a> {
         out
     }
 
-    /// The layers over the subsampled positions `x` in one device session pass
+    /// The layers and optionally subsampling in one device session pass
     /// ([`crate::gpu::cohere`]), when the active backend has one and takes every layer (not in
     /// exact mode, where the per-op path keeps the CPU's arithmetic; `OXINFER_COHERE_DEVICE=0`
     /// keeps the per-op path too).
-    fn forward_device(&self, x: &[f32], n: usize, taps: &[usize]) -> Option<Encoded> {
+    fn forward_device(&self, input: EncoderInput, n: usize, taps: &[usize]) -> Option<Encoded> {
         use crate::gpu::cohere::{Encoder as DEnc, Ffn as DFfn, Layer as DLayer, Lin as DLin};
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let be = crate::gpu::active()?;
         let off = *OFF.get_or_init(|| std::env::var("OXINFER_COHERE_DEVICE").is_ok_and(|v| v == "0"));
         if crate::gpu::exact() || n == 0 || off {
+            return None;
+        }
+        let mut sess = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        if sess.is_none() {
+            *sess = Some(be.cohere_session()?);
+        }
+        let sess = sess.as_mut()?;
+        if matches!(input, EncoderInput::Features(_)) && !sess.subsamples() {
             return None;
         }
         let c = &self.cfg;
@@ -799,19 +812,61 @@ impl<'a> Encoder<'a> {
             layers,
             out_norm: &self.out_norm,
         };
-        let mut sess = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        if sess.is_none() {
-            *sess = Some(be.cohere_session()?);
-        }
+
         let (mut states, mut out_taps) = (Vec::new(), Vec::new());
-        sess.as_mut()?
-            .encode(&enc, x, n, taps, &mut states, &mut out_taps)
-            .then_some(Encoded { states, n, taps: out_taps })
+        let ok = match input {
+            EncoderInput::Subsampled(x) => sess.encode(&enc, x, n, taps, &mut states, &mut out_taps),
+            EncoderInput::Features(features) => {
+                use crate::gpu::cohere::{SubStage, Subsampler as DSub};
+                let s = &self.sub;
+                let ch = c.subsampling_conv_channels;
+                let sub = DSub {
+                    features,
+                    mels: c.num_mel_bins,
+                    kernel: c.subsampling_conv_kernel_size,
+                    conv: &s.conv0,
+                    conv_bias: &s.conv0_b,
+                    stages: s
+                        .stages
+                        .iter()
+                        .map(|(dw, dw_bias, pw, pw_bias)| {
+                            Some(SubStage {
+                                dw,
+                                dw_bias,
+                                pointwise: lin(pw, ch, ch, Some(pw_bias))?,
+                            })
+                        })
+                        .collect::<Option<_>>()?,
+                    out: lin(&s.out, d, ch * self.positions(c.num_mel_bins), Some(&s.out_b))?,
+                };
+                sess.encode_features(&enc, &sub, taps, &mut states, &mut out_taps)
+            }
+        };
+        ok.then_some(Encoded { states, n, taps: out_taps })
     }
 
     /// Runs the encoder over normalized features; `taps` are block indices whose outputs (before
     /// the final norm) are kept.
     fn forward(&self, feats: &[f32], frames: usize, valid: usize, taps: &[usize]) -> Encoded {
+        let c = &self.cfg;
+        if c.subsampling_factor == 8
+            && c.subsampling_conv_kernel_size == 3
+            && c.num_mel_bins == 128
+            && c.subsampling_conv_channels.is_multiple_of(32)
+        {
+            let n = self.positions(valid);
+            let input = EncoderInput::Features(&feats[..valid * c.num_mel_bins]);
+            let t0 = crate::clock::Instant::now();
+            if let Some(e) = self.forward_device(input, n, taps) {
+                if std::env::var_os("OXINFER_COHERE_PROF").is_some() {
+                    eprintln!(
+                        "[cohere encoder: {n} positions, subsampling and layers on the device {:.1} ms]",
+                        t0.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+                return e;
+            }
+        }
         let x = self.subsample(feats, frames, valid);
         self.layers_forward(x, taps)
     }
@@ -821,7 +876,7 @@ impl<'a> Encoder<'a> {
     fn layers_forward(&self, x: Vec<f32>, taps: &[usize]) -> Encoded {
         let n = x.len() / self.cfg.hidden_size;
         let t0 = crate::clock::Instant::now();
-        if let Some(e) = self.forward_device(&x, n, taps) {
+        if let Some(e) = self.forward_device(EncoderInput::Subsampled(&x), n, taps) {
             if std::env::var_os("OXINFER_COHERE_PROF").is_some() {
                 eprintln!(
                     "[cohere encoder: {n} positions, layers on the device {:.1} ms]",

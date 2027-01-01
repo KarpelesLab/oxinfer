@@ -57,7 +57,46 @@ pub struct Encoder<'a> {
     pub out_norm: &'a [f32],
 }
 
+/// A depthwise convolution, then a biased pointwise projection and SiLU.
+pub struct SubStage<'a> {
+    pub dw: &'a [f32],
+    pub dw_bias: &'a [f32],
+    pub pointwise: Lin<'a>,
+}
+
+/// Subsampling input and weights. Each spatial convolution uses stride two and
+/// same padding. Filter layouts are `[channels, kernel, kernel]`.
+pub struct Subsampler<'a> {
+    /// Only the audio's valid frames, `[frames, mels]`.
+    pub features: &'a [f32],
+    pub mels: usize,
+    pub kernel: usize,
+    pub conv: &'a [f32],
+    pub conv_bias: &'a [f32],
+    pub stages: Vec<SubStage<'a>>,
+    /// The last channel-major frequency rows projected to the encoder width.
+    pub out: Lin<'a>,
+}
+
 pub trait Session: Send {
+    /// Whether to prepare the device copies of subsampling weights.
+    fn subsamples(&self) -> bool {
+        false
+    }
+
+    /// Like [`Self::encode`], starting from normalized features. If this
+    /// returns false the caller can still offer the subsampled rows.
+    fn encode_features(
+        &mut self,
+        _m: &Encoder,
+        _sub: &Subsampler,
+        _taps: &[usize],
+        _out: &mut Vec<f32>,
+        _tap_out: &mut Vec<(usize, Vec<f32>)>,
+    ) -> bool {
+        false
+    }
+
     /// Runs every layer over the `n` subsampled positions `x` (`[n, d]`): the final-normed output
     /// into `out` (`[n, d]`) and, for each block index of `taps`, that block's output before the
     /// final norm into `tap_out` (in the order of `taps`). False when the device declined or

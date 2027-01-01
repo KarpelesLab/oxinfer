@@ -421,3 +421,89 @@ extern "C" __global__ void __launch_bounds__(256) co_dec_attn(
         __syncthreads();
     }
 }
+
+// ---- Subsampling, 128 mel bins and three stride-two 3x3 convolutions.
+// One block of channels per output position and frequency. Scale the result
+// of each depthwise convolution for the pointwise GEMM.
+__device__ __forceinline__ void co_sub_half(float value, u16* xh, float* rs, float* red) {
+    const u32 r = blockIdx.x, c = threadIdx.x;
+    float inv;
+    const float v = value * co_row_scale(co_max(fabsf(value), red), inv);
+    const float other = __shfl_xor_sync(0xffffffffu, v, 1);
+    if (!(c & 1)) ((u32*)xh)[(r * blockDim.x + c) / 2] = co_h2(v, other);
+    if (c == 0) rs[r] = inv;
+}
+
+// Fuse the first convolution and the following depthwise one. Recomputing
+// overlapping windows avoids materializing 100 MiB of intermediate features
+// per full chunk. The filter taps are stored channel-last.
+extern "C" __global__ void co_sub_first(const float* mel, const float* conv, const float* bias,
+                                       const float* dw, const float* dwb, u16* xh, float* rs, int valid) {
+    __shared__ float red[8];
+    const int c = threadIdx.x, ch = blockDim.x;
+    const int t = blockIdx.x / 32, f = blockIdx.x % 32;
+    float w[9];
+#pragma unroll
+    for (int j = 0; j < 9; j++) w[j] = conv[j * ch + c];
+    float a = dwb[c];
+    for (int j = 0; j < 9; j++) {
+        const int ti = 2 * t + j / 3 - 1, fi = 2 * f + j % 3 - 1;
+        if (ti < 0 || 2 * ti >= valid || fi < 0 || fi >= 64) continue;
+        float v = bias[c];
+#pragma unroll
+        for (int k = 0; k < 9; k++) {
+            const int tm = 2 * ti + k / 3 - 1, fm = 2 * fi + k % 3 - 1;
+            if (tm >= 0 && tm < valid && fm >= 0 && fm < 128) v += w[k] * mel[tm * 128 + fm];
+        }
+        a += dw[j * ch + c] * co_silu(v);
+    }
+    co_sub_half(a, xh, rs, red);
+}
+
+// Bias and activate the first pointwise output while reading each window
+// for the next depthwise convolution.
+extern "C" __global__ void co_sub_next(const float* x, const float* scale, const float* bias,
+                                      const float* dw, const float* dwb, u16* xh, float* rs, int len) {
+    __shared__ float red[8];
+    const int c = threadIdx.x, ch = blockDim.x;
+    const int t = blockIdx.x / 16, f = blockIdx.x % 16;
+    float a = dwb[c];
+#pragma unroll
+    for (int j = 0; j < 9; j++) {
+        const int ti = 2 * t + j / 3 - 1, fi = 2 * f + j % 3 - 1;
+        if (ti >= 0 && ti < len && fi >= 0 && fi < 32) {
+            const int r = ti * 32 + fi;
+            a += dw[j * ch + c] * co_silu(x[r * ch + c] * scale[r] + bias[c]);
+        }
+    }
+    co_sub_half(a, xh, rs, red);
+}
+
+// Project from channel-major rows. The extra column avoids shared-memory
+// bank conflicts during the transpose. One block per subsampled position.
+extern "C" __global__ void co_sub_flat(const float* x, const float* scale, const float* bias, u16* xh, float* rs) {
+    __shared__ float red[8], row[256][17];
+    const u32 t = blockIdx.x, c = threadIdx.x, ch = blockDim.x;
+    float mx = 0.f;
+#pragma unroll
+    for (u32 j = 0; j < 16; j++) {
+        const u32 r = t * 16 + j;
+        const float y = co_silu(x[r * ch + c] * scale[r] + bias[c]);
+        row[c][j] = y;
+        mx = fmaxf(mx, fabsf(y));
+    }
+    float inv;
+    const float s = co_row_scale(co_max(mx, red), inv);
+    if (c == 0) rs[t] = inv;
+    for (u32 j = c; j < ch * 8; j += ch) {
+        const u32 i = 2 * (j % 8);
+        ((u32*)xh)[t * ch * 8 + j] = co_h2(row[j / 8][i] * s, row[j / 8][i + 1] * s);
+    }
+}
+
+extern "C" __global__ void co_sub_bias(float* out, const float* scale, const float* bias, u32 d) {
+    const u32 t = blockIdx.x;
+    for (u32 i = threadIdx.x; i < d; i += blockDim.x) {
+        out[t * d + i] = out[t * d + i] * scale[t] + bias[i];
+    }
+}

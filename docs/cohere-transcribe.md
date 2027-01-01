@@ -126,9 +126,9 @@ Single 10-25 s clips run 20-30x real time either way.
 ### CUDA: whole encoder passes
 
 With a CUDA card the encoder's 48 layers run as one device pass per chunk too (`cuda_cohere.rs`
-and `cuda_cohere.cu`, the same `crate::gpu::cohere` interface as Metal's): the subsampled
-positions go up once, the activations stay in device buffers, only the final states and the two
-tapped blocks come back. The matrix products are the prefill plans' fast GEMM (`gemmh*_K`, by
+and `cuda_cohere.cu`, the same `crate::gpu::cohere` interface as Metal's). The normalized
+mel frames go up once. CUDA subsamples them into encoder positions and keeps the activations
+in device buffers. Only the final states and the two tapped blocks come back. The matrix products are the prefill plans' fast GEMM (`gemmh*_K`, by
 stream-K where the tiles would not fill the GPU evenly: f16 input rows, the bf16 weights' values
 as f16, f32 sums), its input rows written with a power-of-two scale per row (as Metal's half
 GEMMs take them) that the kernel after the GEMM undoes; the rest f32 kernels: the residual steps
@@ -312,6 +312,29 @@ normalized per head. This avoids allocating and uploading a host copy of both ca
 For the same 321 s clip, the BF16 decoder including setup took about 460 ms for 882 tokens,
 down from 697 ms. The three token sequences and all 56 reference transcripts and word times
 still matched. Sessions without this operation can use the original projection path.
+
+### Subsampling on CUDA
+
+CUDA now accepts the valid mel frames directly for this model's three stages of stride-two
+convolution. The first convolution and the first depthwise convolution run together, avoiding
+a roughly 100 MiB intermediate buffer per full chunk. Both pointwise convolutions and the final
+projection use the encoder's scaled half-input matrix kernels. For other layouts the host
+can still supply subsampled positions to the same CUDA encoder.
+
+The final comparison includes both CUDA subsampling and direct cross-attention projection.
+The starting point here is the CUDA decoder with host cache setup. The same GB10 and ABBA
+procedure as above gave these warm BF16 medians.
+
+| Audio | Encoder before → after | Decoder before → after | Total before → after | Final speed |
+|---|---|---|---|---|
+| 24 s | 117 → 79 ms | 177 → 162 ms | 301 → 247 ms | 97× real time |
+| 150 s | 639 → 429 ms | 365 → 265 ms | 1,043 → 733 ms | 205× real time |
+| 321 s | 1,351 → 924 ms | 696 → 457 ms | 2,134 → 1,466 ms | 219× real time |
+
+Tokens matched at all three lengths. With BF16, Q8 and Q4 decoders, all 56 transcript and
+timestamp results also matched the preceding CUDA path at the same precision. Against the
+BF16 references the transcript counts were 56, 55 and 44 respectively. These runs kept
+the encoder at BF16.
 
 ## Remaining work
 

@@ -415,6 +415,46 @@ fn cuda_device_decoder_projects_chunk_cross_keys() {
 
 #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 #[test]
+fn cuda_device_subsampling_matches_host() {
+    if cuda_backend().is_none() || std::env::var("OXINFER_COHERE_DEVICE").is_ok_and(|v| v == "0") {
+        return;
+    }
+    let dir = TinyDir(crate::testdir::path("cohere-tiny-cuda-sub"));
+    // All eight residues of the three stride-two stages. Include one input
+    // with the full model's channel count and a partial final tile.
+    for (channels, lengths) in [(32, &[1usize, 2, 3, 4, 5, 6, 7, 8, 111][..]), (256, &[73, 520][..])] {
+        tiny::write_with_channels(&dir.0, (128, 2, 256, 3, 9), (32, 4, 2, 8, 48, 2), channels).unwrap();
+        let m = CohereAsr::load(&dir.0, Quant::Bf16, Quant::Bf16, true).unwrap();
+        let enc = &m.encoder;
+        let taps = m.tap_blocks(true);
+        for &frames in lengths {
+            let x = (0..frames * 128)
+                .map(|i| ((i * 137 + i / 29) % 253) as f32 / 125. - 1.)
+                .collect::<Vec<_>>();
+            let host = crate::gpu::on_cpu(|| enc.forward(&x, frames, frames, &taps));
+            let dev = enc
+                .forward_device(EncoderInput::Features(&x), host.n, &taps)
+                .expect("CUDA subsampling pass");
+            assert_eq!(dev.n, frames.div_ceil(8));
+            assert_eq!(dev.taps.len(), host.taps.len());
+            let check = |a: &[f32], b: &[f32]| {
+                assert_eq!(a.len(), b.len());
+                assert!(a.iter().chain(b).all(|x| x.is_finite()));
+                let scale = b.iter().fold(0f32, |v, x| v.max(x.abs()));
+                let err = a.iter().zip(b).fold(0f32, |v, (a, b)| v.max((a - b).abs())) / scale;
+                assert!(err < 0.01, "frames={frames}, channels={channels}, relative error={err}");
+            };
+            check(&dev.states, &host.states);
+            for ((a, xa), (b, xb)) in dev.taps.iter().zip(&host.taps) {
+                assert_eq!(a, b);
+                check(xa, xb);
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+#[test]
 fn cuda_device_encoder_matches_host() {
     // CUDA's whole-pass encoder (f16 GEMM rows with a scale per row, f32 everything else) against
     // the host path on the same weights, taps included: the pass must be taken. Nothing to check
@@ -437,7 +477,7 @@ fn cuda_device_encoder_matches_host() {
         let x = m.encoder.subsample(&f.data, f.frames, f.valid);
         let dev = m
             .encoder
-            .forward_device(&x, host.n, &m.tap_blocks(true))
+            .forward_device(EncoderInput::Subsampled(&x), host.n, &m.tap_blocks(true))
             .expect("the CUDA encoder pass was declined");
         assert_eq!((dev.n, dev.taps.len()), (host.n, host.taps.len()));
         let e = rel(&dev.states, &host.states);

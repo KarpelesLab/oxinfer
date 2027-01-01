@@ -1,5 +1,5 @@
-//! Whole Cohere Transcribe 2 encoder passes on CUDA ([`crate::gpu::cohere`]): the subsampled
-//! positions of a chunk go up once, every conformer layer runs with the activations in device
+//! Whole Cohere Transcribe 2 encoder passes on CUDA ([`crate::gpu::cohere`]): the features
+//! (or subsampled positions) of a chunk go up once, every conformer layer runs with the activations in device
 //! buffers, and only the final states and the block outputs the alignment heads read come back.
 //! The layers' norm weights, biases and convolution weights go up once per model.
 //!
@@ -26,6 +26,9 @@ use std::time::Instant;
 macro_rules! args {
     ($($v:expr),* $(,)?) => { [$( &$v as *const _ as *mut c_void ),*] };
 }
+
+#[path = "cuda_cohere_sub.rs"]
+mod sub;
 
 #[path = "cuda_cohere_dec.rs"]
 mod dec;
@@ -73,6 +76,10 @@ struct Funcs {
     /// `co_attn_<hd / 32>` for heads of 64, 128 and 160.
     attn: [F; 3],
     conv: F,
+    sub_first: F,
+    sub_next: F,
+    sub_flat: F,
+    sub_bias: F,
     dec_cross: F,
     dec_qk: F,
     dec_attn: F,
@@ -105,6 +112,7 @@ enum B {
     CrossK,
     CrossV,
     CrossNorm,
+    Sub,
     N,
 }
 
@@ -204,6 +212,10 @@ impl CudaCohere {
             qk: get("co_qk")?,
             attn: [get("co_attn_2")?, get("co_attn_4")?, get("co_attn_5")?],
             conv: get("co_conv")?,
+            sub_first: get("co_sub_first")?,
+            sub_next: get("co_sub_next")?,
+            sub_flat: get("co_sub_flat")?,
+            sub_bias: get("co_sub_bias")?,
             dec_cross: get("co_dec_cross")?,
             dec_qk: get("co_dec_qk")?,
             dec_attn: get("co_dec_attn")?,
@@ -327,10 +339,11 @@ impl CudaCohere {
         }
     }
 
+    // Without host rows, subsample already wrote the projections to B::X.
     fn run(
         &mut self,
         m: &Encoder,
-        x: &[f32],
+        x: Option<&[f32]>,
         n: usize,
         taps: &[usize],
         out: &mut Vec<f32>,
@@ -347,7 +360,13 @@ impl CudaCohere {
             160 => 2,
             _ => return Err(format!("heads of {hd}")),
         };
-        if n == 0 || x.len() != n * d || nh * hd != d || d > 2048 || !d.is_multiple_of(32) || !inter.is_multiple_of(32) {
+        if n == 0
+            || x.is_some_and(|rows| rows.len() != n * d)
+            || nh * hd != d
+            || d > 2048
+            || !d.is_multiple_of(32)
+            || !inter.is_multiple_of(32)
+        {
             return Err(format!("a width of {d} ({nh} heads), {inter} hidden"));
         }
         if kc == 0 || kc.is_multiple_of(2) || m.inv_freq.len() != hd / 2 || n > u32::MAX as usize / 4 {
@@ -450,7 +469,7 @@ impl CudaCohere {
         let at = |b: B| self.at(b);
         let rope = at(B::Rope);
         let sin_at = rope + (n * half * 4) as u64;
-        if !(be.htod(at(B::X), x) && be.htod(rope, &cos) && be.htod(sin_at, &sin)) {
+        if !(x.is_none_or(|rows| be.htod(at(B::X), rows)) && be.htod(rope, &cos) && be.htod(sin_at, &sin)) {
             return Err(fail());
         }
         mark(0);
@@ -597,6 +616,22 @@ impl CudaCohere {
 }
 
 impl Session for CudaCohere {
+    fn subsamples(&self) -> bool {
+        true
+    }
+
+    fn encode_features(
+        &mut self,
+        m: &Encoder,
+        sub: &crate::gpu::cohere::Subsampler,
+        taps: &[usize],
+        out: &mut Vec<f32>,
+        tap_out: &mut Vec<(usize, Vec<f32>)>,
+    ) -> bool {
+        let n = (sub.features.len() / 128).div_ceil(8);
+        self.subsample(sub, m.d, n).is_some() && self.run(m, None, n, taps, out, tap_out).is_ok()
+    }
+
     fn encode(
         &mut self,
         m: &Encoder,
@@ -606,7 +641,7 @@ impl Session for CudaCohere {
         out: &mut Vec<f32>,
         tap_out: &mut Vec<(usize, Vec<f32>)>,
     ) -> bool {
-        match self.run(m, x, n, taps, out, tap_out) {
+        match self.run(m, Some(x), n, taps, out, tap_out) {
             Ok(()) => true,
             Err(why) => {
                 if !why.is_empty() {

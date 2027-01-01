@@ -105,12 +105,17 @@ pub fn write_encoder(dir: &Path, d: usize, heads: usize, inter: usize, layers: u
 /// [`write_encoder`] with a decoder of width `dd`, `dh` heads of `dhd` over `dkv` key-value
 /// heads, feed-forwards of `dinter` and `dlayers` layers (shapes the device steps take: heads of
 /// 32 or more).
-pub fn write_sized(
+pub fn write_sized(dir: &Path, enc: (usize, usize, usize, usize, usize), dec: (usize, usize, usize, usize, usize, usize)) -> Result<()> {
+    write_with_channels(dir, enc, dec, 8)
+}
+
+pub(super) fn write_with_channels(
     dir: &Path,
     (d, heads, inter, layers, kc): (usize, usize, usize, usize, usize),
     (dd, dh, dkv, dhd, dinter, dlayers): (usize, usize, usize, usize, usize, usize),
+    ch: usize,
 ) -> Result<()> {
-    let (ch, mels, ah) = (8usize, 128usize, 16usize);
+    let (mels, ah) = (128usize, 16usize);
     std::fs::create_dir_all(dir.join(crate::cohere_asr::ALIGNMENT_TOKENIZER_DIR))?;
     let config = json!({
         "architectures": ["CohereAsrV2ForConditionalGeneration"],
