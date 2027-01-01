@@ -57,7 +57,7 @@ machine's name, from `/api/web/info`'s `hostname`).
 
 The pages are in two levels (`web/src/components/NavBar.vue`). The top row has six entries:
 **Models**, **Chat**, **Create** (Image, Video), **Audio** (Transcribe, Speak, Voice chat, Isolate),
-**Tools** (Embed, Rerank, Segment, Depth, OCR, Decisions, Reports, Connect apps) and **Server** (Status, Cluster, API keys). Models and Chat are
+**Tools** (Files, Embed, Rerank, Segment, Depth, OCR, Text tools, Decisions, Reports, Connect apps) and **Server** (Status, Cluster, API keys). Models and Chat are
 pages; the four others are groups, and the pages of the group shown are a second row under the
 first, with the group and the page both marked. A group opens on the page last used in it (kept
 in the browser's session storage, so it holds across a reload of the tab), on its first page
@@ -66,7 +66,7 @@ before that.
 - A group with a single page for this backend and this key shows as that page: the wasm site has
   Chat and Image and no second row, and a user key has Chat, Create, Audio and Tools.
 - Every page has its address, `?mode=NAME`, with the names the flat row of tabs had (`models`,
-  `chat`, `image`, `video`, `transcribe`, `speak`, `voice`, `isolate`, `embed`, `rerank`, `segment`, `depth`, `ocr`, `decide`, `perturb`, `connect`, `status`,
+  `chat`, `image`, `video`, `transcribe`, `speak`, `voice`, `isolate`, `files`, `embed`, `rerank`, `segment`, `depth`, `ocr`, `text`, `decide`, `perturb`, `connect`, `status`,
   `cluster`, `keys`): the entries are links to them, and the address follows the page shown.
   Without `mode`, an admin lands on Chat when a chat model is loaded and on Models otherwise; a
   name that is not a page of this backend and key gives the same page.
@@ -81,19 +81,21 @@ before that.
 | View | |
 |---|---|
 | **Models** | this computer (memory, the memory budget, one line per accelerator: the CPU with its SIMD features, each GPU with its memory, unified or not, and whether it runs prefill and decode, or that there is none, and the Neural Engine on Apple systems), the cache's disk (free and total), the models in use with their load state, the downloads, the [catalog](cli.md#what-runs-on-this-machine) grouped by kind (chat, vision-language, images, speech to text, text to speech, embeddings, video) with the download size, the memory of the recommended precision, whether it fits this machine, the accelerator it uses here (`GPU (Metal) prefill + decode`, `GPU (CUDA) prefill, CPU decode`, `CPU`, ...) and its estimated speed, whether it is downloaded and the notes; any other model by its spec; the downloaded models with size, kind, last use, `catalog` / `in use` / `downloading` / `incomplete` marks, *Load…* and *Delete* (after a confirmation; refused while the model is loaded or downloading) |
-| **Chat** | streamed replies, thinking on or off (shown apart, folded once the answer starts), images, audio and video attached to a message for the models that read them (vision checkpoints, Gemma 4's audio, Unlimited-OCR-2's page images), the page's tools (`get_datetime`, `run_javascript` in a sandboxed worker) through `tools` and `tool_calls`, temperature, top-p, the longest reply, the system prompt, the speed of the last reply, *Stop* (closing the request stops the generation) |
-| **Image** | Generate, edit, inpaint, upscale or make a panorama, depending on the selected model. Follow [progress](server.md#image-progress) through download, load and generation. The result shows dimensions, worker, steps, timing and seed when available. Choose *Reuse seed* to keep the exact seed for the next run. With [Qwen-Image-Layered](qwen-image.md#serve-qwen-image-layered), separate an input into transparent layers, toggle their visibility, save individual PNGs or use a layer as input. |
+| **Chat** | Stream replies, attach images, audio and video, set a system prompt, and enable the browser’s date or sandboxed JavaScript tools. Open *Sampling and output* for top-k, min-p, repetition penalty, seed, stop sequences, reasoning history and structured JSON replies. Janus and BAGEL accept text and pictures here and also appear in the Image picker. |
+| **Image** | Generate, edit, inpaint, upscale or make a panorama, depending on the selected model. Follow [progress](server.md#image-progress) through download, load and generation. The result shows dimensions, worker, steps, timing and seed when available. Choose *Reuse seed* to keep the exact seed for the next run. With [Qwen-Image-Layered](qwen-image.md#serve-qwen-image-layered), separate an input into transparent layers, toggle their visibility, save individual PNGs or use a layer as input. Request up to ten images in a batch. Choose additional references on multi-image editors. Configured Qwen ControlNet and FLUX control pipelines accept control images. *Pipeline settings* includes Stable Diffusion prompt syntax, Qwen transparency, MOSS-Image sampling and Nemotron generation options. |
 | **Transcribe** | Choose a file (including video) or record a 16 kHz WAV in the page. Transcribe or, when supported, translate into English. View timed segments. Copy or download plain text, SRT or WebVTT. Options include language, word timings, temperature, beam size and an initial prompt. For [GigaAM Emo](gigaam.md), view the predicted label and probabilities for the whole recording, copy the label or download the scores as JSON. |
-| **Speak** | text to speech (the speech models, and LFM3-Omni's) with a voice picker filled from [`/v1/audio/voices`](server.md#spoken-replies-lfm3-omni-haru) (the model is loaded to list them; ZONOS3's with their language, a text field for pretrained Orpheus checkpoints, which take any name), temperature, top-p, repetition penalty and seed; each clip with a player and a *Download WAV* link |
+| **Speak** | Select a [named voice](server.md#spoken-replies-lfm3-omni-haru) or give a voice reference on supported models. Supply the reference transcript when prompted. Speech models can generate up to 64 clips at once with one line per clip and a shared reference or individual voice IDs. ZONOS3 also exposes speaker conditioning and speaking rate. LFM3-Omni produces one clip per request. |
 | **Voice chat** | the models that answer in speech (LFM3-Omni, Haru): a recording from the microphone or an audio file (made into a 24 kHz WAV in the page), and for LFM3-Omni a typed question too; the system prompt (Haru: its character card), Haru's voice reference clip and longest answer, the seed; each turn with your recording, the model's transcript, a player and *Download WAV* (`/v1/chat/completions` with `modalities: ["text", "audio"]`) |
 | **Isolate** | [Separate voice and background](voice-isolation.md) from a recording, listen to each track, and download the two float32 WAVs. Choose an output sample rate or keep the original. Load the model with `mode=streaming` for the realtime checkpoint. |
-| **Video** | MiniMax-H3 video jobs (`/v1/videos`): the prompt, seconds, size, steps, seed, first and last frames, references (Ref2VA); the job's progress (its stage, *Step N of M*, the time so far) followed as server-sent events, *Cancel*; the jobs of the server listed (they run on without the page: leave and come back); the file format (MP4: H.264 + AAC, the default; WebM: VP9 + Opus; AVI: Motion JPEG + PCM); a finished video played in a `<video>` element with its soundtrack, *Download MP4* (or WebM / AVI) and *Download WAV*, *Delete* |
+| **Video** | Start, follow, cancel or delete jobs and download the available video and audio tracks. The selected pipeline determines the settings. MiniMax-H3 offers motion guidance and Ref2VA inputs. LTX offers audio, retakes, guidance, conditioning videos and adapter options. MAGI-2 preview takes a first frame or reference images. LongCat and Joi offer portrait and speech inputs. |
+| **Files** | Upload, retrieve, download, reuse and delete [temporary files](#temporary-files). Available when the server advertises file support for the current key. |
 | **Connect apps** | [Model and MCP setup commands](#connecting-other-programs), local MCP installation and removal, and copy-paste configuration for other programs, with this server's address, API key (hidden until shown) and chat model ids: an `opencode.json` provider block (`@ai-sdk/openai-compatible`), Claude Code's environment (it speaks Anthropic's API, which the server answers at [`/v1/messages`](server.md#anthropic-messages-api)), curl for both APIs, `OPENAI_BASE_URL` / `OPENAI_API_KEY`, the `openai` Python and JavaScript SDKs, Aider, and notes for Continue, Open WebUI and other OpenAI-compatible clients; a copy button on each; a warning when the server listens on loopback only (other machines cannot reach it) |
 | **Embed** | Compare a query with up to 2,047 texts by cosine similarity and download [vectors](embeddings.md), including optional BGE-M3 sparse weights and ColBERT vectors. Select *Audio* and a [GigaAM](gigaam.md) transcription model to compare recordings or inspect one vector per frame. Download the float32 values for each recording. |
 | **Rerank** | Score up to 128 passages with [Qwen3-Reranker](server.md#document-reranking) or a [text embedding model](embeddings.md#ranking-documents). Set the task instruction and token limit for cross-encoders or the prompt names, dimensions and score weights for embeddings. Limit the results and save the ranking as JSON. |
 | **Segment** | Find objects from a text description and save a combined mask or cutout of the selected objects. |
-| **Depth** | Estimate [depth](depth.md) from a photo and save the color preview or 16-bit inverse depth PNG. Select *Include per-pixel distances* to measure distances on the preview and download float32 meters. Servers with `media` also accept video and return an MP4 preview, per-frame statistics or raw float32 depth. |
-| **Decisions** | Submit typed questions about a state to [Clef-2](clef.md), with optional image and video inputs. |
+| **Depth** | Estimate [depth](depth.md) from a photo and save the color preview or 16-bit inverse depth PNG. Select *Include per-pixel distances* to measure distances on the preview and download float32 meters. Servers with `media` also accept video and return an MP4 preview, per-frame statistics or raw float32 depth. Choose *3D panorama* to export a 2:1 image as GLB, PLY, an offline HTML viewer or a radial float32 depth map. Supply masks to separate foreground and sky layers. An existing radial map lets you skip depth estimation. |
+| **Text tools** | Inspect token IDs and their vocabulary spellings, apply a chat template, decode IDs or complete raw prompts. Set a suffix for fill-in-the-middle models. Completions support multiple inputs, multiple choices and token log probabilities. |
+| **Decisions** | Submit several typed questions with optional images and videos to [Clef-2](clef.md), or ask one choice, score or yes/no question with [JEV or GEV](decisions.md). Choose a strategy for more than 16 options. Image decisions require a compatible vision checkpoint. |
 | **Reports** | Inspect a saved JSON perturbation report in the browser. The file stays on this device. |
 | **OCR** | Extract [text from images](ocr-nano.md), inspect each detected line and its confidence, and save text or JSON with boxes. Load the model with `layoutnet=1` for Markdown, tables and text with columns. |
 | **Status** | what the server is doing, refreshed every second while shown (`GET /api/web/activity`): the requests running (id, kind, model, what it does: waiting for the model, loading, reading the prompt with its progress, generating, *Step N of M*; time, tokens, tokens per second, the client) and those waiting for their model, each with *Cancel*; the running video jobs; the loaded models (state, device, memory and GPU memory, how they stream from disk: resident weights, the experts cached and their hit rate, predicted experts used, storage reads and waits, the page-cache budget, decode batch sizes and shared prompt restores; when they were loaded) with *Unload* (*Stop and unload* when a request uses one: its requests are cancelled first, after a confirmation) and *Free cache* for a streamed model's cached experts; the server (version, uptime, address, requests served and cancelled), this process (CPU use, memory, peak, GPU memory allocated) and the machine (memory, free memory, memory pressure), the models' memory against the budget; the prompt cache per directory and model (snapshots, tokens, size, last use) with *Clear* per model and *Clear all*; the last 20 requests finished with how they ended |
@@ -159,6 +161,32 @@ On **Models**, downloaded dependencies such as the SNAC audio codec,
 Depth Pro’s focal estimator and the LongCat video base carry a *component*
 badge. The row explains what uses the files. Choose *Set up* to open
 the parent model that runs inference.
+
+### Temporary files
+
+Open **Tools → Files** on a native server to choose how this tab sends media.
+
+- **Automatic** sends inputs of 1 MiB or more through temporary uploads. It requests file references for video downloads and 3D exports. Smaller inputs travel with the request.
+- **Temporary files** also uploads small media and requests signed results where supported. This includes generated images, speech, audio vectors, separated tracks, segmentation masks and depth maps.
+- **Inline** sends new media with each request. You can still choose an existing file by ID.
+
+Choose one or more files and press **Upload files**. The page reserves each ID with
+`POST /v1/files`, then sends the bytes directly to the signed upload URL with
+`PUT`. Subsequent requests use the file ID. For example, generate a panorama in
+**Create → Image**, open **Tools → Depth → 3D panorama**, then select it under
+**Reuse panorama**. The browser talks to its current server even when another
+cluster member holds the file or runs the model.
+
+The list and mode last until this tab reloads or the API key changes. Copy an ID
+to reuse it later with **Find by file ID**, including a file created through the
+API or MCP with the same access. Deleting a file removes it on the server.
+Reloading the page leaves the server copy available until expiry.
+
+Anyone with a signed link can use it until the link expires. The page keeps links
+in memory and omits the API key from signed transfers. Use **Refresh link** for a
+fresh download link while the file is still available. Selecting a file with an
+expired link refreshes it automatically. The standalone WebAssembly site keeps
+its browser-only workflow.
 
 ### Connecting other programs
 
@@ -551,6 +579,12 @@ The GUI is `web/` (Vue 3 + Vite). `npm run build:native` in `web/` writes it to
 and `build.rs` embeds whatever it holds (`include_bytes!`), so building oxinfer needs no node.
 Rebuild it after changing `web/src/` (`npm run build` still builds the GitHub Pages site into
 `web/dist/`). Without the folder the binary serves the APIs only and says so at start.
+
+After building the native bundle, run `npm run smoke:native` in `web/` with
+Playwright available on `NODE_PATH` and Chromium installed. Set
+`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to select an existing executable. The
+tests use local API fixtures for signed transfers, model requests, navigation
+and authentication.
 
 ## Not done yet
 
