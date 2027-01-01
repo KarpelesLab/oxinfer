@@ -5,8 +5,9 @@
 //! build time either; `tools/vulkan_shaders.sh` regenerates the SPIR-V (it needs `glslc`).
 //!
 //! Dense matmuls in both prefill and generation (see `wants`): bf16, Q8, Q4, affine Q4 and GGUF.
-//! Sampling stays on the CPU. With OXINFER_VULKAN_PLAN=1 eligible dense models also
-//! run the intervening kernels (including attention) in the same submission during decode.
+//! Sampling stays on the CPU. On discrete GPUs and GB10, eligible dense models also run
+//! attention and the intervening kernels in the same decode submission (OXINFER_VULKAN_PLAN=0|1
+//! overrides the automatic choice).
 //!
 //! Only Vulkan 1.0 core features are required (no extension, no 8- or 16-bit storage access:
 //! the shaders read the weights as 32-bit words), plus compute workgroups of 256 invocations
@@ -120,6 +121,7 @@ const ACCESS_HOST_READ: u32 = 8192;
 const COMMAND_POOL_RESET_COMMAND_BUFFER: u32 = 2;
 const COMMAND_BUFFER_ONE_TIME_SUBMIT: u32 = 1;
 const DEVICE_TYPE_INTEGRATED: u32 = 1;
+const DEVICE_TYPE_DISCRETE: u32 = 2;
 const DEVICE_TYPE_CPU: u32 = 4;
 
 #[repr(C)]
@@ -736,20 +738,59 @@ impl Drop for VulkanBackend {
     }
 }
 
+/// Compiling extra pipelines and populating a second KV cache may cost more than
+/// they save on a very short, one-shot job. GB10 is the integrated GPU on which
+/// whole steps have measured faster (docs/performance-vulkan.md).
+fn choose_steps(kind: u32, name: &str, mode: Option<&str>, limit: Option<usize>) -> bool {
+    match mode {
+        Some("1") => true,
+        Some("0") => false,
+        _ => (kind == DEVICE_TYPE_DISCRETE || kind == DEVICE_TYPE_INTEGRATED && name == "NVIDIA GB10") && limit.is_none_or(|n| n > 8),
+    }
+}
+
+/// A driver that declines a decode shader can still run the matrix kernels.
+/// The final shader is used only by models with Gated DeltaNet layers.
+fn init_pipelines(steps: bool, mut create: impl FnMut(usize) -> Result<()>, warn: impl FnOnce(String)) -> Result<bool> {
+    for i in 0..STEP_PIPELINE {
+        create(i)?;
+    }
+    if steps {
+        for i in STEP_PIPELINE..SPIRV.len() {
+            if let Err(e) = create(i) {
+                let feature = if i == GDN_PIPELINE {
+                    "Gated DeltaNet steps"
+                } else {
+                    "whole decode steps"
+                };
+                warn(format!(
+                    "Vulkan {feature} unavailable ({e}), using individual matrix kernels where needed"
+                ));
+                return Ok(i == GDN_PIPELINE);
+            }
+        }
+    }
+    Ok(steps)
+}
+
 impl VulkanBackend {
     /// The backend on physical device `index` (the loader's enumeration order, as in
     /// [`crate::platform::GpuInfo::index`]).
     pub fn new(index: usize) -> Result<Self> {
+        Self::new_for_reply(index, None)
+    }
+
+    pub(crate) fn new_for_reply(index: usize, limit: Option<usize>) -> Result<Self> {
         let staged = match std::env::var("OXINFER_VULKAN_STAGED").ok().as_deref() {
             Some("0") => Some(false),
             Some("1") => Some(true),
             _ => None,
         };
-        Self::with_mode(index, staged)
+        Self::with_mode(index, staged, limit)
     }
 
     /// [`Self::new`] with the memory mode forced (`staged`), or chosen from the device type.
-    fn with_mode(index: usize, staged: Option<bool>) -> Result<Self> {
+    fn with_mode(index: usize, staged: Option<bool>, limit: Option<usize>) -> Result<Self> {
         let vk = {
             use dlsym::Bindings;
             // SAFETY: the loader's initialisers have no preconditions.
@@ -962,7 +1003,8 @@ impl VulkanBackend {
             pipelines: [0; SPIRV.len()],
             cmd_pool: 0,
             staged: staged.unwrap_or(dev_type != DEVICE_TYPE_INTEGRATED && dev_type != DEVICE_TYPE_CPU),
-            whole_steps: std::env::var("OXINFER_VULKAN_PLAN").is_ok_and(|v| v == "1"),
+            whole_steps: (limit.is_none() || crate::gpu::decode_enabled())
+                && choose_steps(dev_type, &dev_name, std::env::var("OXINFER_VULKAN_PLAN").ok().as_deref(), limit),
             min_gemv: std::env::var("OXINFER_VULKAN_GEMV_MIN")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -999,45 +1041,9 @@ impl VulkanBackend {
             unsafe { vk.vkCreatePipelineLayout(dev, &pinfo, std::ptr::null(), &mut be.layout) },
             "vkCreatePipelineLayout",
         )?;
-        for (i, bytes) in SPIRV.iter().enumerate() {
-            if i >= STEP_PIPELINE && !be.whole_steps && !cfg!(test) {
-                continue;
-            }
-            // SPIR-V is a stream of little-endian words.
-            let code: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-            let minfo = ShaderModuleCreateInfo {
-                s_type: ST_SHADER_MODULE_CREATE_INFO,
-                p_next: std::ptr::null(),
-                flags: 0,
-                code_size: code.len() * 4,
-                code: code.as_ptr(),
-            };
-            check(
-                unsafe { vk.vkCreateShaderModule(dev, &minfo, std::ptr::null(), &mut be.modules[i]) },
-                "vkCreateShaderModule",
-            )?;
-            let cinfo = ComputePipelineCreateInfo {
-                s_type: ST_COMPUTE_PIPELINE_CREATE_INFO,
-                p_next: std::ptr::null(),
-                flags: 0,
-                stage: PipelineShaderStageCreateInfo {
-                    s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                    p_next: std::ptr::null(),
-                    flags: 0,
-                    stage: STAGE_COMPUTE,
-                    module: be.modules[i],
-                    name: c"main".as_ptr(),
-                    specialization_info: std::ptr::null(),
-                },
-                layout: be.layout,
-                base_pipeline: 0,
-                base_pipeline_index: -1,
-            };
-            check(
-                unsafe { vk.vkCreateComputePipelines(dev, 0, 1, &cinfo, std::ptr::null(), &mut be.pipelines[i]) },
-                "vkCreateComputePipelines",
-            )?;
-        }
+        // Unit tests also exercise the plan builder directly on software devices.
+        let available = init_pipelines(be.whole_steps || cfg!(test), |i| be.create_pipeline(i), crate::gpu::warn)?;
+        be.whole_steps &= available;
         let cpinfo = CommandPoolCreateInfo {
             s_type: ST_COMMAND_POOL_CREATE_INFO,
             p_next: std::ptr::null(),
@@ -1062,6 +1068,50 @@ impl VulkanBackend {
         )?;
         be.st.get_mut().unwrap().cmd = cmd;
         Ok(be)
+    }
+
+    fn create_pipeline(&mut self, i: usize) -> Result<()> {
+        let (vk, dev) = (&self.core.vk, self.core.dev);
+        let bytes = SPIRV[i];
+        // Only retain valid handles for Drop if a driver fails during creation.
+        let (mut module, mut pipeline) = (0, 0);
+        // SPIR-V is a stream of little-endian words.
+        let code: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let minfo = ShaderModuleCreateInfo {
+            s_type: ST_SHADER_MODULE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            code_size: code.len() * 4,
+            code: code.as_ptr(),
+        };
+        check(
+            unsafe { vk.vkCreateShaderModule(dev, &minfo, std::ptr::null(), &mut module) },
+            "vkCreateShaderModule",
+        )?;
+        self.modules[i] = module;
+        let cinfo = ComputePipelineCreateInfo {
+            s_type: ST_COMPUTE_PIPELINE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: PipelineShaderStageCreateInfo {
+                s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                p_next: std::ptr::null(),
+                flags: 0,
+                stage: STAGE_COMPUTE,
+                module,
+                name: c"main".as_ptr(),
+                specialization_info: std::ptr::null(),
+            },
+            layout: self.layout,
+            base_pipeline: 0,
+            base_pipeline_index: -1,
+        };
+        check(
+            unsafe { vk.vkCreateComputePipelines(dev, 0, 1, &cinfo, std::ptr::null(), &mut pipeline) },
+            "vkCreateComputePipelines",
+        )?;
+        self.pipelines[i] = pipeline;
+        Ok(())
     }
 
     /// Starts recording the command buffer (which resets it).
@@ -1578,6 +1628,12 @@ impl Backend for VulkanBackend {
         Some(Box::new(decode::Plan::new(self, g)?))
     }
 
+    // Only single-token plans are available. Keep drafts requiring cheap
+    // multi-token device verification opt-in, as on the host-driven path.
+    fn passes_cost_steps(&self) -> bool {
+        true
+    }
+
     fn hybrid_decode(&self) -> bool {
         crate::gpu::decode_enabled()
     }
@@ -1642,6 +1698,50 @@ mod tests {
     use crate::kernels;
     use crate::quant::{Q4Matrix, QMatrix, dequantize_rows_q4, from_mlx_q4, mlx_dequant_row, quantize_bf16, quantize_q4};
 
+    #[test]
+    fn automatic_steps_and_overrides() {
+        assert!(choose_steps(DEVICE_TYPE_DISCRETE, "GPU", None, None));
+        assert!(choose_steps(DEVICE_TYPE_DISCRETE, "GPU", None, Some(32)));
+        assert!(choose_steps(DEVICE_TYPE_INTEGRATED, "NVIDIA GB10", None, None));
+        for kind in [0, DEVICE_TYPE_INTEGRATED, 3, DEVICE_TYPE_CPU] {
+            assert!(!choose_steps(kind, "other", None, None));
+            assert!(choose_steps(kind, "other", Some("1"), Some(1)));
+        }
+        for n in [0, 1, 8] {
+            assert!(!choose_steps(DEVICE_TYPE_DISCRETE, "GPU", None, Some(n)));
+            assert!(choose_steps(DEVICE_TYPE_DISCRETE, "GPU", Some("1"), Some(n)));
+        }
+        assert!(!choose_steps(DEVICE_TYPE_DISCRETE, "GPU", Some("0"), Some(1024)));
+        assert!(!choose_steps(DEVICE_TYPE_INTEGRATED, "NVIDIA GB10", Some("0"), None));
+    }
+
+    #[test]
+    fn only_decode_pipelines_are_optional() {
+        for failure in 0..SPIRV.len() {
+            let mut warned = false;
+            let steps = init_pipelines(true, |i| check(if i == failure { -3 } else { 0 }, "test shader"), |_| warned = true);
+            assert_eq!(warned, failure >= STEP_PIPELINE);
+            if failure < STEP_PIPELINE {
+                assert!(steps.is_err());
+            } else {
+                assert_eq!(steps.unwrap(), failure == GDN_PIPELINE);
+            }
+        }
+        for enabled in [false, true] {
+            let mut count = 0;
+            let steps = init_pipelines(
+                enabled,
+                |_| {
+                    count += 1;
+                    Ok(())
+                },
+                |msg| panic!("{msg}"),
+            );
+            assert_eq!(steps.unwrap(), enabled);
+            assert_eq!(count, if enabled { SPIRV.len() } else { STEP_PIPELINE });
+        }
+    }
+
     /// The backend in each memory mode, or nothing without a Vulkan loader or device. With one,
     /// a backend that cannot start fails the tests (it would otherwise never be tested), except
     /// on a device whose compute limits are below the kernel's.
@@ -1652,7 +1752,7 @@ mod tests {
         };
         [true, false]
             .into_iter()
-            .filter_map(|staged| match VulkanBackend::with_mode(g.index, Some(staged)) {
+            .filter_map(|staged| match VulkanBackend::with_mode(g.index, Some(staged), None) {
                 Ok(b) => Some(b),
                 Err(e) if e.to_string().contains("limits too small") => None,
                 Err(e) => panic!("{e}"),

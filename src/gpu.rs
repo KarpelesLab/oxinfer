@@ -1777,6 +1777,17 @@ pub(crate) fn matmul_floor() -> Option<(usize, f64)> {
 /// when none can start; a device asked for by name that is missing
 /// or cannot start is an error (and nothing is installed, so the caller can still choose another).
 pub fn init(plat: &crate::platform::Platform, pref: crate::platform::DevicePref) -> anyhow::Result<Option<&'static dyn Backend>> {
+    init_for_reply(plat, pref, None)
+}
+
+/// Like [`init`], with the CLI's output limit for a single reply. A reusable backend
+/// must not base its choice of Vulkan shaders on the length of its first request.
+#[doc(hidden)]
+pub fn init_for_reply(
+    plat: &crate::platform::Platform,
+    pref: crate::platform::DevicePref,
+    _max_tokens: Option<usize>,
+) -> anyhow::Result<Option<&'static dyn Backend>> {
     use crate::platform::DevicePref;
     let start = |g: &crate::platform::GpuInfo| -> Result<Box<dyn Backend>, String> {
         match g.kind {
@@ -1789,7 +1800,7 @@ pub fn init(plat: &crate::platform::Platform, pref: crate::platform::DevicePref)
                 .map(|b| Box::new(b) as Box<dyn Backend>)
                 .map_err(|e| e.to_string()),
             #[cfg(all(feature = "gpu", target_pointer_width = "64", not(target_arch = "wasm32")))]
-            crate::platform::GpuKind::Vulkan => crate::vulkan::VulkanBackend::new(g.index)
+            crate::platform::GpuKind::Vulkan => crate::vulkan::VulkanBackend::new_for_reply(g.index, _max_tokens)
                 .map(|b| Box::new(b) as Box<dyn Backend>)
                 .map_err(|e| e.to_string()),
             #[allow(unreachable_patterns)]

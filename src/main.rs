@@ -818,8 +818,9 @@ fn usage() -> ! {
          \x20 --gpu-decode M       on (default) | off: generate a whole token per GPU submission\n\
          \x20                      (Metal; Llama 3, Orpheus, Qwen3, Qwen3.5 / 3.8 dense; CUDA: also\n\
          \x20                      Inkling-2, whose prefill then runs whole on the GPU too)\n\
-         \x20                      Vulkan: accelerate large resident matmuls during generation (set OXINFER_VULKAN_PLAN=1\n\
-         \x20                      to try whole steps on resident dense models with f32 or f16 caches)\n\
+         \x20                      Vulkan: whole steps on eligible dense models on discrete GPUs and GB10\n\
+         \x20                      (except short one-shot jobs), otherwise large decode matmuls. Set OXINFER_VULKAN_PLAN=0|1\n\
+         \x20                      to disable or request whole steps (f32 or f16 cache).\n\
          \x20 --gpu-chain M        on (default) | off: greedy decoding chained on the device (the argmax and\n\
          \x20                      the next token's embedding on the GPU, the next pass queued before the\n\
          \x20                      host reads a token; the same tokens)\n\
@@ -3098,7 +3099,12 @@ fn run(mut args: Args) -> Result<()> {
         }
         args.device = platform::DevicePref::Cpu;
     }
-    let gpu = oxinfer::gpu::init(plat, args.device)?;
+    let limit = if args.dump_logits.is_some() {
+        Some(0)
+    } else {
+        (!args.chat).then_some(args.max_tokens)
+    };
+    let gpu = oxinfer::gpu::init_for_reply(plat, args.device, limit)?;
     // (Again now that the device is known: how lookup's rounds are verified and what they are
     // expected to cost follow from where they run.)
     *LOOKUP.lock().unwrap() = make_lookup(&args, &[], DraftSource::Lookup);
