@@ -431,14 +431,34 @@ fn cuda_device_decoder_keeps_each_slots_history() {
 #[test]
 fn cuda_device_decoder_projects_chunk_cross_keys() {
     let Some(be) = cuda_backend() else { return };
+    device_decoder_projects_chunk_cross_keys(be);
+}
+
+#[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+#[test]
+fn metal_device_decoder_projects_chunk_cross_keys() {
+    let Some(be) = device_backend().filter(|_| !crate::gpu::exact()) else {
+        return;
+    };
+    device_decoder_projects_chunk_cross_keys(be);
+}
+
+#[cfg(all(
+    feature = "gpu",
+    any(
+        not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")),
+        all(any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")
+    )
+))]
+fn device_decoder_projects_chunk_cross_keys(be: &'static dyn crate::gpu::Backend) {
     if std::env::var("OXINFER_COHERE_DEC_DEVICE").is_ok_and(|v| v == "0") {
         return;
     }
-    let dir = TinyDir(crate::testdir::path("cohere-tiny-cuda-cross"));
+    let dir = TinyDir(crate::testdir::path("cohere-tiny-device-cross"));
     tiny::write_sized(&dir.0, (64, 2, 96, 3, 5), (256, 2, 1, 128, 384, 2)).unwrap();
     let m = CohereAsr::load(&dir.0, Quant::Bf16, Quant::Bf16, true).unwrap();
     let dec = &m.decoder;
-    let mut sess = be.cohere_dec_session().expect("CUDA decoder session");
+    let mut sess = be.cohere_dec_session().expect("device decoder session");
     let dd = dec.device().unwrap();
     let cross = dec.device_cross(64).unwrap();
     assert!(sess.projects_cross());

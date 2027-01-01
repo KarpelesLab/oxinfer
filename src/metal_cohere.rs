@@ -11,7 +11,7 @@
 
 use super::decode::{FastEnc, Fns, MvMode, MvWeight, MvkPipe, NormParams, encode_mvk_t, mv_variant, run_concurrent};
 use super::*;
-use crate::gpu::cohere::{DecSession, Decoder, Encoder, Ffn, Lin, Session};
+use crate::gpu::cohere::{Cross, DecSession, Decoder, Encoder, Ffn, Lin, Session};
 
 pub(crate) const SRC: &str = include_str!("metal_cohere.metal");
 
@@ -167,10 +167,10 @@ fn runnable(be: &MetalBackend, l: &Lin) -> bool {
 const FEW_TILES: usize = 160;
 
 /// `y = W x` over `rows` rows (a multiple of [`MMA_TM`]) of scaled half rows `xh` (inverse
-/// scales `rs`), rows `l.n_out` floats apart; no barrier. The row tiles as the prefill plans
+/// scales `rs`), at the given byte offset in `y`, rows `l.n_out` floats apart; no barrier. The row tiles as the prefill plans
 /// choose them: 128 rows on the matrix units unless that leaves few threadgroups, else 64, or 32
 /// where 64 still leaves few (a window's few hundred positions keep the GPU busy only so).
-fn gemm_nb(e: &FastEnc, be: &MetalBackend, l: &Lin, xh: Id, rs: Id, rows: usize, y: Id) {
+fn gemm_nb(e: &FastEnc, be: &MetalBackend, l: &Lin, xh: Id, rs: Id, rows: usize, y: (Id, usize)) {
     if skip_op("gemm") {
         return;
     }
@@ -196,7 +196,7 @@ fn gemm_nb(e: &FastEnc, be: &MetalBackend, l: &Lin, xh: Id, rs: Id, rows: usize,
     e.buf(mw.data.id, 0, 0);
     e.buf(mw.scales.as_ref().map(|s| s.id).unwrap_or(mw.data.id), 0, 1);
     e.buf(xh, 0, 2);
-    e.buf(y, 0, 3);
+    e.buf(y.0, y.1, 3);
     e.bytes(
         &MmaParams {
             n_out: l.n_out as u32,
@@ -452,8 +452,8 @@ impl Session for MetalCohere {
         };
         // The feed-forward from Xh (normed rows) into Y.
         let ffn = |e: &FastEnc, f: &Ffn, gb: usize, ub: usize| {
-            gemm_nb(e, be, &f.gate, id(B::Xh), id(B::Rs), r, id(B::G));
-            gemm_nb(e, be, &f.up, id(B::Xh), id(B::Rs), r, id(B::U));
+            gemm_nb(e, be, &f.gate, id(B::Xh), id(B::Rs), r, (id(B::G), 0));
+            gemm_nb(e, be, &f.up, id(B::Xh), id(B::Rs), r, (id(B::U), 0));
             e.barrier();
             e.pipe(p.glu_half);
             e.buf(id(B::G), 0, 0);
@@ -465,7 +465,7 @@ impl Session for MetalCohere {
             e.bytes(&[inter as u32, nu, 0, 0], 6);
             e.dispatch((r, 1), 256);
             e.barrier();
-            gemm_nb(e, be, &f.down, id(B::Xh), id(B::Rs), r, id(B::Y));
+            gemm_nb(e, be, &f.down, id(B::Xh), id(B::Rs), r, (id(B::Y), 0));
             e.barrier();
         };
         let parts: Vec<std::ops::Range<usize>> = (0..nl.div_ceil(LAYERS_PER_CB).max(1))
@@ -482,9 +482,9 @@ impl Session for MetalCohere {
                 ffn(e, &l.ff1, lc.ffb[0], lc.ffb[1]);
                 res_norm(e, Some((lc.ffb[2], m.ff_scale)), Some(lc.norms[1]), false);
                 // Self-attention.
-                gemm_nb(e, be, &l.q, id(B::Xh), id(B::Rs), r, id(B::Q));
-                gemm_nb(e, be, &l.k, id(B::Xh), id(B::Rs), r, id(B::K));
-                gemm_nb(e, be, &l.v, id(B::Xh), id(B::Rs), r, id(B::V));
+                gemm_nb(e, be, &l.q, id(B::Xh), id(B::Rs), r, (id(B::Q), 0));
+                gemm_nb(e, be, &l.k, id(B::Xh), id(B::Rs), r, (id(B::K), 0));
+                gemm_nb(e, be, &l.v, id(B::Xh), id(B::Rs), r, (id(B::V), 0));
                 e.barrier();
                 e.pipe(p.qk);
                 e.buf(id(B::Q), 0, 0);
@@ -531,11 +531,11 @@ impl Session for MetalCohere {
                 e.buf(id(B::Att), 0, 4);
                 e.dispatch((r, 1), 256);
                 e.barrier();
-                gemm_nb(e, be, &l.o, id(B::Xh), id(B::Rs), r, id(B::Y));
+                gemm_nb(e, be, &l.o, id(B::Xh), id(B::Rs), r, (id(B::Y), 0));
                 e.barrier();
                 res_norm(e, Some((lc.attb[3], 1.0)), Some(lc.norms[2]), false);
                 // The convolution module.
-                gemm_nb(e, be, &l.pw1, id(B::Xh), id(B::Rs), r, id(B::A));
+                gemm_nb(e, be, &l.pw1, id(B::Xh), id(B::Rs), r, (id(B::A), 0));
                 e.barrier();
                 if !skip_op("conv") {
                     e.pipe(p.conv_half);
@@ -551,7 +551,7 @@ impl Session for MetalCohere {
                     e.dispatch((r, 1), 256);
                 }
                 e.barrier();
-                gemm_nb(e, be, &l.pw2, id(B::Xh), id(B::Rs), r, id(B::Y));
+                gemm_nb(e, be, &l.pw2, id(B::Xh), id(B::Rs), r, (id(B::Y), 0));
                 e.barrier();
                 res_norm(e, Some((lc.pwb[1], 1.0)), Some(lc.norms[3]), false);
                 // The other half feed-forward, then the next layer's first norm (or the final
@@ -652,6 +652,7 @@ pub(crate) struct MetalCohereDec {
     cross: Vec<(usize, usize)>,
     pos: Vec<usize>,
     max_len: usize,
+    /// Layer stride in cross rows. A device projection pads only the final chunk.
     sum_n: usize,
 }
 
@@ -836,20 +837,25 @@ impl MetalCohereDec {
         });
         true
     }
-}
 
-impl DecSession for MetalCohereDec {
-    fn start(&mut self, m: &Decoder, cross: &[Vec<(Vec<f32>, Vec<f32>)>], ns: &[usize], max_len: usize) -> bool {
+    /// Allocate the group once, whether its cross caches are uploaded or computed in place.
+    fn begin(&mut self, m: &Decoder, ns: &[usize], max_len: usize, align: usize) -> bool {
+        self.pos.clear();
         let (d, nh, nkv, hd, nl) = (m.d, m.heads, m.kv_heads, m.head_dim, m.layers.len());
-        let s = cross.len();
-        let shapes = nh * hd == d
+        let s = ns.len();
+        let shapes = (1..=DEC_ROWS).contains(&s)
+            && (1..=128).contains(&nl)
+            && (1..=8192).contains(&d)
+            && nh.checked_mul(hd) == Some(d)
             && nkv > 0
             && nh.is_multiple_of(nkv)
             && hd.is_multiple_of(32)
             && (32..=256).contains(&hd)
             && (1..=CD_MAXK).contains(&max_len)
-            && s > 0
-            && ns.len() == s
+            && (1..=32768).contains(&m.inter)
+            && (1..=1048576).contains(&m.vocab)
+            && m.norm.len() == d
+            && m.head.n_in == d
             && ns.iter().all(|&n| (1..=CD_MAXK).contains(&n))
             && m.head.n_out == m.vocab
             && m.layers.iter().all(|l| {
@@ -857,19 +863,17 @@ impl DecSession for MetalCohereDec {
                     && [&l.k, &l.v].iter().all(|x| x.n_out == nkv * hd && x.n_in == d)
                     && [l.q_norm, l.k_norm, l.cq_norm].iter().all(|w| w.len() == hd)
                     && [l.self_norm, l.cross_norm, l.ffn_norm].iter().all(|w| w.len() == d)
+                    && l.ffn.gate.n_in == d
+                    && l.ffn.up.n_in == d
                     && l.ffn.gate.n_out == m.inter
                     && l.ffn.up.n_out == m.inter
                     && l.ffn.down.n_in == m.inter
                     && l.ffn.down.n_out == d
-            })
-            && cross
-                .iter()
-                .zip(ns)
-                .all(|(c, &n)| c.len() == nl && c.iter().all(|(k, v)| k.len() == n * d && v.len() == n * d));
+            });
         if !shapes || !self.prepare(m) {
             return false;
         }
-        let sum_n: usize = ns.iter().sum();
+        let sum_n = ns.iter().sum::<usize>().next_multiple_of(align);
         let kvd = nkv * hd;
         let ok = self.ensure(D::SelfK, nl * s * max_len * kvd * 4)
             && self.ensure(D::SelfV, nl * s * max_len * kvd * 4)
@@ -884,21 +888,129 @@ impl DecSession for MetalCohereDec {
             self.cross.push((off, n));
             off += n;
         }
+        self.pos = vec![0; s];
+        self.max_len = max_len;
+        self.sum_n = sum_n;
+        true
+    }
+}
+
+impl DecSession for MetalCohereDec {
+    fn start(&mut self, m: &Decoder, cross: &[Vec<(Vec<f32>, Vec<f32>)>], ns: &[usize], max_len: usize) -> bool {
+        let d = m.d;
+        if cross.len() != ns.len() || !self.begin(m, ns, max_len, 1) {
+            return false;
+        }
+        if !cross
+            .iter()
+            .zip(ns)
+            .all(|(c, &n)| c.len() == m.layers.len() && c.iter().all(|(k, v)| k.len() == n * d && v.len() == n * d))
+        {
+            self.pos.clear();
+            return false;
+        }
         // SAFETY: sized above; the device is idle. Layer l's rows of every sequence in order.
         unsafe {
             let (kb, vb) = (self.host(D::CrossK), self.host(D::CrossV));
             for (c, &(o, n)) in cross.iter().zip(&self.cross) {
                 for (l, (k, v)) in c.iter().enumerate() {
-                    let at = (l * sum_n + o) * d;
+                    let at = (l * self.sum_n + o) * d;
                     std::ptr::copy_nonoverlapping(k.as_ptr(), kb.add(at), n * d);
                     std::ptr::copy_nonoverlapping(v.as_ptr(), vb.add(at), n * d);
                 }
             }
         }
-        self.pos = vec![0; s];
-        self.max_len = max_len;
-        self.sum_n = sum_n;
         true
+    }
+
+    fn projects_cross(&self) -> bool {
+        self.be.mma().is_some()
+    }
+
+    fn start_encoded(&mut self, m: &Decoder, cross: &Cross, states: &[&[f32]], ns: &[usize], max_len: usize) -> bool {
+        let be = self.be;
+        let Some(mma) = be.mma() else { return false };
+        let (d, hd, enc) = (m.d, m.head_dim, cross.bridge.n_in);
+        let valid = |l: &Lin, ni| l.n_in == ni && l.n_out == d && l.bias.is_none() && runnable(be, l);
+        if !(32..=8192).contains(&enc)
+            || !enc.is_multiple_of(32)
+            || states.len() != ns.len()
+            || !ns.iter().zip(states).all(|(&n, x)| n.checked_mul(enc) == Some(x.len()))
+            || cross.layers.len() != m.layers.len()
+            || !valid(&cross.bridge, enc)
+            || !cross.layers.iter().all(|l| l.norm.len() == hd && valid(&l.k, d) && valid(&l.v, d))
+            || !self.begin(m, ns, max_len, MMA_TM)
+        {
+            return false;
+        }
+        // Reuse the token scratch. The bridge overwrites the original states once x_half
+        // has packed them. Each layer's projections then share the same packed bridge.
+        let r = self.sum_n;
+        let elems = r * d.max(enc);
+        if !self.ensure(D::X, elems * 4) || !self.ensure(D::H, elems * 2) || !self.ensure(D::G, r * 4) {
+            self.pos.clear();
+            return false;
+        }
+        // SAFETY: validated the input lengths above. All rows including padding fit X.
+        unsafe {
+            let x = self.host(D::X);
+            let mut off = 0;
+            for state in states {
+                std::ptr::copy_nonoverlapping(state.as_ptr(), x.add(off), state.len());
+                off += state.len();
+            }
+            std::ptr::write_bytes(x.add(off), 0, r * enc - off);
+        }
+        let id = |b: D| self.bufs[b as usize].id;
+        let (x, xh, rs) = (id(D::X), id(D::H), id(D::G));
+        let pack = |e: &FastEnc, width: usize| {
+            e.pipe(mma.x_half);
+            e.buf(x, 0, 0);
+            e.buf(xh, 0, 1);
+            e.buf(rs, 0, 2);
+            e.bytes(&[width as u32, 0, width as u32, 0], 3);
+            e.buf(x, 0, 4); // no gather
+            e.dispatch((r, 1), 256);
+            e.barrier();
+        };
+        let stride = r * d * 4;
+        let (ok, _) = run_concurrent(be, &self.f, std::slice::from_ref(&(0..cross.layers.len())), |e, layers| {
+            pack(e, enc);
+            gemm_nb(e, be, &cross.bridge, xh, rs, r, (x, 0));
+            e.barrier();
+            pack(e, d);
+            for li in layers.clone() {
+                let l = &cross.layers[li];
+                gemm_nb(e, be, &l.k, xh, rs, r, (id(D::CrossK), li * stride));
+                gemm_nb(e, be, &l.v, xh, rs, r, (id(D::CrossV), li * stride));
+            }
+            e.barrier();
+            // One SIMD group per key head. dec_rms_norm reads each head before writing it.
+            for li in layers {
+                e.pipe(self.norm);
+                e.buf(id(D::CrossK), li * stride, 0);
+                e.buf(id(D::CrossK), li * stride, 1);
+                e.bytes_slice(cross.layers[li].norm, 2);
+                e.bytes(
+                    &NormParams {
+                        n: hd as u32,
+                        eps: m.eps,
+                        has_w: 1,
+                        add: 0,
+                        x_stride: hd as u32,
+                        o_stride: hd as u32,
+                        pre: 1.0,
+                        _p: 0,
+                    },
+                    3,
+                );
+                e.dispatch((r * m.heads, 1), 32);
+            }
+        });
+        if !ok {
+            self.pos.clear();
+        }
+        ok
     }
 
     fn step(&mut self, m: &Decoder, slots: &[usize], x: &[f32], cos: &[f32], sin: &[f32], logits: Option<&mut [f32]>) -> bool {
