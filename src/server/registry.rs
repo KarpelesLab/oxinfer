@@ -112,7 +112,8 @@ impl ImageKind {
                 WorldMode::Image => &[ImageToImage, Inpainting],
                 WorldMode::Scene | WorldMode::Sky => &[Inpainting],
             },
-            Janus | Moss | H3Image => &[TextToImage],
+            Janus => &[Text, ImageInput, TextToImage],
+            Moss | H3Image => &[TextToImage],
             KandinskySr => &[Upscaling],
             QwenImage(crate::qwen_image::Kind::Layered) => &[LayerDecomposition],
             QwenImage(crate::qwen_image::Kind::TextToImage) if spec.and_then(|s| s.option("controlnet")).is_some_and(|s| !s.is_empty()) => {
@@ -198,6 +199,11 @@ impl Loaded {
         let h = match self {
             // (Per session: [`ChatLease::engine`].)
             Loaded::Language(..) => return None,
+            Loaded::Image(m) => {
+                let ImageModel::Janus(j) = m.as_ref() else { return None };
+                let h = j.cancel_handle();
+                return Some(Box::new(move || h.cancel()));
+            }
             Loaded::Speech(s) => s.cancel_handle(),
             Loaded::Zonos(z) => z.cancel_handle(),
             Loaded::Arktts(a) => a.cancel_handle(),
@@ -371,6 +377,7 @@ impl Entry {
                 let m = crate::advisor::lookup(&spec.source)?;
                 match m.kind {
                     crate::advisor::Kind::Embedding => Some((Kind::Embedding, None)),
+                    crate::advisor::Kind::Image if m.repo.starts_with("deepseek-ai/Janus") => Some((Kind::Image, Some(ImageKind::Janus))),
                     crate::advisor::Kind::Video if !crate::magi2::is_repo(m.repo) => Some((Kind::Video, None)),
                     crate::advisor::Kind::Chat if m.repo == crate::neutrino::REPO => Some((Kind::Chat, None)),
                     crate::advisor::Kind::Segmentation => Some((Kind::Segmentation, None)),
@@ -1177,6 +1184,12 @@ impl Registry {
             Some(k) if k != want => Err(self.wrong_kind(e, k, want)),
             _ => Ok(e),
         }
+    }
+
+    /// A Janus checkpoint shares one load between chat and image generation.
+    pub(super) fn is_janus(&self, id: &str) -> bool {
+        self.lookup(id)
+            .is_some_and(|e| matches!(*lock(&e.detected), Some((Kind::Image, Some(ImageKind::Janus)))))
     }
 
     /// A panorama entry selects one adapter at load time. Check its inputs

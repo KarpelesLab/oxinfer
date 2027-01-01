@@ -866,10 +866,7 @@ impl Janus {
     /// the language model; returns the last position's hidden state. Each image is expanded to
     /// the start tag, 576 image positions and the end tag.
     fn prefill_turn(&self, conv: &mut Conversation, question: &str, images: &[RgbImage], system: &str) -> Result<Vec<f32>> {
-        let llm = &self.parts.llm;
-        let h = llm.cfg.hidden_size;
-        let first = conv.is_empty();
-        let mut text = self.turn_text(question, images.len(), system, first);
+        let mut text = self.turn_text(question, images.len(), system, conv.is_empty());
         // The reference formats the whole conversation again at every turn, so the model reads
         // its previous answer as text (` ANSWER` after `Assistant:`, then the end-of-sentence
         // token), which is not always the tokens it wrote: those are replaced.
@@ -882,10 +879,16 @@ impl Janus {
                 text = format!(" {}{EOS_TEXT}{text}", answer.trim());
             }
         }
+        self.prefill_text(conv, &text, images, usize::MAX)
+    }
+
+    fn prefill_text(&self, conv: &mut Conversation, text: &str, images: &[RgbImage], limit: usize) -> Result<Vec<f32>> {
+        let llm = &self.parts.llm;
+        let h = llm.cfg.hidden_size;
         let per = if images.is_empty() { 0 } else { self.vision()?.tokens() };
         let mut ids = Vec::new();
         let mut starts = Vec::new();
-        for t in self.encode_with(&text, first)? {
+        for t in self.encode_with(text, conv.is_empty())? {
             if t == self.special.image {
                 ids.push(self.special.image_start);
                 starts.push(ids.len());
@@ -893,6 +896,9 @@ impl Janus {
                 ids.push(self.special.image_end);
             } else {
                 ids.push(t);
+            }
+            if ids.len() > limit {
+                bail!("Janus prompt including images exceeds the {limit} tokens left for input");
             }
         }
         if starts.len() != images.len() {
@@ -939,11 +945,43 @@ impl Janus {
         on_text: &mut dyn FnMut(&str) -> Flow,
     ) -> Result<String> {
         self.cancel.store(false, Ordering::Relaxed);
-        let llm = &self.parts.llm;
         let system = opts.system_prompt.as_deref().unwrap_or(SYSTEM_PROMPT);
         let hid = self.prefill_turn(conv, question, images, system)?;
+        self.answer(conv, &hid, opts, on_text)
+    }
+
+    /// A stateless request includes the client's prior answers. Render them with
+    /// the checkpoint's template in a single prefill and return exact token IDs.
+    #[cfg(feature = "server")]
+    pub(crate) fn chat_history(
+        &self,
+        messages: &[String],
+        images: &[RgbImage],
+        opts: &ChatOptions,
+        context: usize,
+        on_text: &mut dyn FnMut(&str) -> Flow,
+    ) -> Result<(Vec<u32>, Vec<u32>)> {
+        self.cancel.store(false, Ordering::Relaxed);
+        let f = &self.format;
+        let mut turns: Vec<_> = messages
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (if i % 2 == 0 { f.user } else { f.assistant }, m.as_str()))
+            .collect();
+        turns.push((f.assistant, ""));
+        let text = sft(&turns, opts.system_prompt.as_deref().unwrap_or(SYSTEM_PROMPT));
+        let mut conv = Conversation::new();
+        let hid = self.prefill_text(&mut conv, &text, images, context.saturating_sub(opts.max_tokens))?;
+        let prompt = conv.ids.len();
+        self.answer(&mut conv, &hid, opts, on_text)?;
+        let reply = conv.ids.split_off(prompt);
+        Ok((conv.ids, reply))
+    }
+
+    fn answer(&self, conv: &mut Conversation, hid: &[f32], opts: &ChatOptions, on_text: &mut dyn FnMut(&str) -> Flow) -> Result<String> {
+        let llm = &self.parts.llm;
         let start = conv.ids.len();
-        let mut logits = llm.logits(&hid, 1);
+        let mut logits = llm.logits(hid, 1);
         let mut sampler = Sampler::new(opts.temperature, opts.top_k, opts.top_p, opts.seed);
         let mut out: Vec<u32> = Vec::new();
         let mut text = String::new();

@@ -1,6 +1,7 @@
 //! Chat completions, Responses, Anthropic Messages, legacy completions and embeddings.
 
 pub(super) mod embeddings;
+mod janus;
 pub(super) mod rerank;
 pub(super) mod responses;
 pub(super) mod tokenize;
@@ -1148,6 +1149,9 @@ impl<'a> Stages<'a> {
 /// has one, and each choice is logged as an episode: `id` for the first, `id.1`, `id.2`... for
 /// the others of `n`.
 fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnStage<'_, '_>>) -> ApiResult<Vec<Choice>> {
+    if api.models.is_janus(&req.model) {
+        return janus::run(api, req, emit, on);
+    }
     let mut temp = TempFiles::default();
     req.check_images(api)?;
     let mut messages = req.messages(api, &mut temp)?;
@@ -1477,7 +1481,11 @@ pub(super) fn chat(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiRe
         return super::speech::spoken_chat(api, body);
     }
     let req = ChatRequest::parse(body)?.resolved(api, session)?;
-    api.models.check(&req.model, Kind::Chat)?;
+    if api.models.is_janus(&req.model) {
+        janus::check(&req)?;
+    } else {
+        api.models.check(&req.model, Kind::Chat)?;
+    }
     if let Some(port) = api.fermion(&req.model) {
         return fermion_chat(port, req, body);
     }
