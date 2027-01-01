@@ -5,14 +5,17 @@ weights stay as they were loaded (bf16, Q8 / Q4, MLX, any GGUF block format), an
 layer adds `strength * scale * B (A x)` to its output. The low-rank products run in f32 after the
 base matmul: on the CPU, or in the GPU decode and prefill plans (Metal, CUDA) as side paths of the
 matvecs (see [GPU plans](#gpu-plans)). On the CPU an adapter at strength 0 runs exactly the base
-model's code path. Two formats are read, for the same families:
+model's code path. Three adapter formats work with the same families.
 
 - **PEFT**: a folder with `adapter_config.json` and `adapter_model.safetensors`, as `peft` saves it,
   or a Hugging Face repo id holding one;
+- **MLX** adapters use `adapter_config.json` and `adapters.safetensors` in the same folder.
+  Pass the local directory, its weights file or a Hugging Face path such as
+  `org/repo/subfolder`. See [MLX adapters](#mlx-adapters).
 - **llama.cpp GGUF adapters**: `general.type = adapter` and `adapter.type = lora` files, as
   `convert_lora_to_gguf.py` writes them and `llama-cli --lora` / `--lora-scaled` reads them.
 
-A third kind of file is taken by the same option: a **directional edit**, the
+The same option accepts a **directional edit**, the
 `edit.safetensors` an abliterated release keeps beside its weights
 ([below](#directional-edit-files)).
 
@@ -37,7 +40,7 @@ flag as the image models' LoRA option: for a diffusion model it still names a ko
 LoRA, which is merged as before. `--lora-merge` merges language-model LoRAs into the weights at
 load; for MOSS-Image it merges low-rank LoRAs, as before. `FILE` may be a local file or folder,
 `org/name/path/file.gguf` on Hugging Face, or `org/name` (or `org/name/subfolder`) holding a PEFT
-adapter.
+or MLX adapter.
 
 ## Interfaces
 
@@ -246,6 +249,22 @@ other families. Other families (Mistral Large 4, GLM-5.3, Kimi, LongCat, Nemotro
 Core ML models) refuse `lora` with an error. An adapter module that matches no layer, or a layer of another shape,
 is an error at load: nothing is skipped silently. A looped Inkling layer is adapted once, so its
 update applies in every pass, as with the weights it updates (llama.cpp shares them the same way).
+
+## MLX adapters
+
+MLX-LM and MLX-VLM store a linear layer's factors as `.lora_a` of shape
+`[input, rank]` and `.lora_b` of shape `[rank, output]`. oxinfer transposes both at load
+and uses `lora_parameters.scale` directly. For example, with rank 32 and scale 2,
+`--lora ./adapter:0.5` gives a multiplier of 1. The reported PEFT-equivalent alpha
+is 64. The runtime switch, optional merging and prompt cache work as for PEFT.
+
+The loader also accepts token embedding pairs and per-expert stacks from
+`LoRASwitchLinear` with shapes `[experts, rank, input]` and `[experts, output, rank]`.
+The config must supply `lora_parameters.rank` and `lora_parameters.scale`. Full
+fine-tunes and MLX DoRA adapters are unsupported.
+
+For both Ajax-9B MLX releases, all 86,556,672 float32 values across 248 modules
+match the base Ajax-9B release's PEFT adapter after transposition.
 
 ## GGUF adapters
 

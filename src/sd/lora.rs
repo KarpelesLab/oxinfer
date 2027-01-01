@@ -331,7 +331,7 @@ impl Loras {
                 bail!("LoRA strengths must be finite");
             }
             let path = if s.path.is_dir() {
-                if !crate::lora::is_adapter_dir(&s.path) {
+                if !crate::lora::is_peft_dir(&s.path) {
                     bail!(
                         "LoRA {}: a PEFT directory needs adapter_config.json and adapter_model.safetensors",
                         s.path.display()

@@ -14,6 +14,10 @@
 //! embedding's `lora_embedding_A` (`[r, vocab]`) / `lora_embedding_B` (`[hidden, r]`) go on the
 //! embedding table ([`EmbedDelta`]).
 //!
+//! MLX adapters (`adapter_config.json` + `adapters.safetensors`) carry `.lora_a` and `.lora_b`
+//! in right-multiply order for linear layers. MLX supplies the scale directly in
+//! `lora_parameters.scale`.
+//!
 //! llama.cpp's GGUF adapters (`convert_lora_to_gguf.py`) are read too (`gguf`): their tensor
 //! names are mapped to the same module paths, their layout is the base GGUF file's.
 //!
@@ -61,6 +65,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 mod gguf;
+mod mlx;
 
 pub use crate::sd::lora::LoraSpec;
 
@@ -763,21 +768,22 @@ fn is_stacked(key: &str) -> bool {
     k.ends_with(".experts")
 }
 
-/// A PEFT LoRA adapter, loaded and waiting to be attached to a model ([`LoraAdapter::take`] by
+/// A LoRA adapter, loaded and waiting to be attached to a model ([`LoraAdapter::take`] by
 /// module, then [`LoraAdapter::finish`]).
 #[derive(Clone)]
 pub struct LoraAdapter {
-    /// The adapter folder (PEFT) or file (GGUF).
+    /// The adapter folder (PEFT or MLX) or file (GGUF).
     pub dir: PathBuf,
     /// Rank from the config (zero-padded components are dropped per module on load); a GGUF
     /// adapter's largest rank.
     pub rank: usize,
+    /// For MLX, the equivalent PEFT alpha (`lora_parameters.scale * rank`).
     pub alpha: f32,
     /// `alpha / r` (or `alpha / sqrt(r)` with rsLoRA). A GGUF adapter whose tensors have
     /// different ranks has each one's `alpha / r` folded into its `B` at load and 1 here.
     pub scale: f32,
     pub target_modules: Vec<String>,
-    /// `peft`, `gguf` or `edit` (a directional-edit file, [`LoraAdapter::load_edit`]).
+    /// `peft`, `mlx`, `gguf` or `edit` (a directional-edit file, [`LoraAdapter::load_edit`]).
     pub format: &'static str,
     /// GGUF adapters: the tensors that were skipped (norm vectors, which llama.cpp ignores too).
     pub skipped: Vec<String>,
@@ -835,8 +841,13 @@ fn edit_file(path: &Path) -> Option<PathBuf> {
     names.all(|n| n.ends_with(".B") || n.ends_with(".s")).then_some(file)
 }
 
-/// Whether `dir` holds a PEFT adapter.
+/// Whether `dir` holds a PEFT or MLX adapter.
 pub fn is_adapter_dir(dir: &Path) -> bool {
+    is_peft_dir(dir) || dir.join(mlx::WEIGHTS).is_file() && dir.join("adapter_config.json").is_file()
+}
+
+/// Whether `dir` holds a PEFT adapter.
+pub(crate) fn is_peft_dir(dir: &Path) -> bool {
     dir.join("adapter_config.json").is_file() && dir.join("adapter_model.safetensors").is_file()
 }
 
@@ -901,7 +912,7 @@ fn tensor_f32(st: &SafeTensors, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
 }
 
 impl LoraAdapter {
-    /// Hash the effective update before attachment consumes its factors. PEFT and GGUF
+    /// Hash the effective update before attachment consumes its factors. PEFT, MLX and GGUF
     /// adapters can be replaced in place, and a caller's version can stay the same.
     fn snapshot_id(&self) -> u64 {
         use crate::snapshot::{hash_f32, hash_fast};
@@ -924,11 +935,14 @@ impl LoraAdapter {
         hash_fast(&bytes)
     }
 
-    /// Loads the adapter in `dir` (all tensors as f32).
+    /// Loads the PEFT or MLX adapter in `dir` (all tensors as f32).
     pub fn load(dir: &Path) -> Result<Self> {
         let cfg_path = dir.join("adapter_config.json");
         let cfg: serde_json::Value =
             serde_json::from_slice(&crate::fsx::read(&cfg_path)?).with_context(|| format!("parse {}", cfg_path.display()))?;
+        if cfg.get("lora_parameters").is_some() {
+            return mlx::load(dir, &cfg);
+        }
         let get_str = |k: &str| cfg.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
         let peft_type = get_str("peft_type");
         if !peft_type.is_empty() && peft_type != "LORA" {
@@ -1169,7 +1183,7 @@ impl LoraAdapter {
         gguf::load(path, base)
     }
 
-    /// A PEFT adapter folder (or its `adapter_model.safetensors`), or a llama.cpp GGUF adapter
+    /// A PEFT or MLX adapter folder (or its safetensors file), or a llama.cpp GGUF adapter
     /// file, for the base model at `base` (a directory or a `.gguf` file).
     pub fn open(path: &Path, base: &Path) -> Result<Self> {
         if crate::gguf::is_gguf(path) {
@@ -1184,7 +1198,11 @@ impl LoraAdapter {
             let h = crate::gguf::header(base)?;
             return Self::load_gguf(path, &h);
         }
-        let dir = if path.is_file() && path.file_name().is_some_and(|n| n == "adapter_model.safetensors") {
+        let dir = if path.is_file()
+            && path
+                .file_name()
+                .is_some_and(|n| n == "adapter_model.safetensors" || n == mlx::WEIGHTS)
+        {
             path.parent().unwrap_or(Path::new("."))
         } else {
             path
@@ -1194,7 +1212,7 @@ impl LoraAdapter {
         }
         if !is_adapter_dir(dir) {
             bail!(
-                "{}: not a language-model LoRA adapter (a PEFT folder with adapter_config.json and adapter_model.safetensors, \
+                "{}: not a language-model LoRA adapter (a folder with adapter_config.json and adapter_model.safetensors (PEFT) or adapters.safetensors (MLX), \
                  a llama.cpp GGUF adapter, or a directional-edit file such as an abliterated release's {EDIT_FILE})",
                 path.display()
             );
@@ -1647,9 +1665,9 @@ impl Adaptable for crate::deepseek4::DeepSeek4Model<'_> {
 /// An adapter attached by [`attach_specs`].
 #[derive(Clone, Debug)]
 pub struct Attached {
-    /// The adapter folder (PEFT) or file (GGUF).
+    /// The adapter folder (PEFT or MLX) or file (GGUF).
     pub path: PathBuf,
-    /// `peft`, `gguf` or `edit` (a directional-edit file, [`LoraAdapter::load_edit`]).
+    /// `peft`, `mlx`, `gguf` or `edit` (a directional-edit file, [`LoraAdapter::load_edit`]).
     pub format: &'static str,
     pub rank: usize,
     pub alpha: f32,
@@ -1831,7 +1849,7 @@ pub fn attach_switched<M: Adaptable + ?Sized>(model: &mut M, path: &Path, base: 
 
 /// Resolves the path of a language-model LoRA spec: a local file or folder as it is; with the
 /// `hf` feature, `org/name/path/in/repo` (a file, e.g. a GGUF adapter) or a repo id (`org/name`,
-/// `org/name/subfolder`) holding a PEFT adapter, or an edited release's [`EDIT_FILE`], fetched
+/// `org/name/subfolder`) holding a PEFT or MLX adapter, or an edited release's [`EDIT_FILE`], fetched
 /// into the cache. Other repos fall back to
 /// [`crate::engine::resolve_file`] (a repo holding a single safetensors file).
 pub fn resolve(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
@@ -1842,11 +1860,12 @@ pub fn resolve(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     #[cfg(feature = "hf")]
     {
         let parts: Vec<&str> = spec.split('/').collect();
+        let weights = parts.len() > 2 && matches!(parts.last(), Some(&("adapter_model.safetensors" | mlx::WEIGHTS)));
         let file_like = parts.last().is_some_and(|l| l.contains('.'));
-        if parts.len() >= 2 && !file_like && !spec.starts_with('/') && !spec.contains(':') {
+        if parts.len() >= 2 && (!file_like || weights) && !spec.starts_with('/') && !spec.contains(':') {
             let repo = format!("{}/{}", parts[0], parts[1]);
-            let sub = parts[2..].join("/");
-            let names: Vec<String> = ["adapter_config.json", "adapter_model.safetensors"]
+            let sub = parts[2..parts.len() - usize::from(weights)].join("/");
+            let names: Vec<String> = ["adapter_config.json", "adapter_model.safetensors", mlx::WEIGHTS]
                 .iter()
                 .map(|n| if sub.is_empty() { n.to_string() } else { format!("{sub}/{n}") })
                 .collect();
