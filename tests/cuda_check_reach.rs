@@ -48,6 +48,9 @@ fn an_asked_for_streamed_check_reaches_the_pass_the_device_takes() {
         eprintln!("no CUDA device: skipped");
         return;
     };
+    // Exercise individual products even on integrated GPUs that can run
+    // the entire streamed model on the device from the very first pass.
+    oxinfer::gpu::set_stream_decode(Some(false));
     let base = oxinfer::testdir::path("cuda-check-reach");
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();

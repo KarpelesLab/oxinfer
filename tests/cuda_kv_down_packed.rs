@@ -74,6 +74,10 @@ fn run(m: &QwenModel) -> (Vec<Vec<f32>>, Vec<Vec<u8>>) {
 
 #[test]
 fn packed_rows_down_keep_the_host_rows() {
+    // Keep the recurrent chain in the comparison on unified-memory GPUs.
+    // Their default in-place states decline chains (covered by cuda_chain).
+    // SAFETY: the only test of this binary, before backend initialization.
+    unsafe { std::env::set_var("OXINFER_CUDA_HOST_STATES", "0") };
     let plat = oxinfer::platform::detect();
     let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
     let Ok(Some(_)) = oxinfer::gpu::init(&plat, pref) else {
