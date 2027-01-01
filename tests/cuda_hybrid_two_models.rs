@@ -60,7 +60,11 @@ fn a_split_counts_its_own_kv_copies_not_another_models() {
     // (The split's room without the host layers' card plan, whose buffers and slots take
     // most of a test's card: `tests/cuda_hybrid_card.rs` checks the split with it.)
     // SAFETY: first thing in the process's only test, before any other thread reads it.
-    unsafe { std::env::set_var("OXINFER_GPU_CARD", "0") };
+    unsafe {
+        // Mapped weights bypass the host/device split on unified-memory GPUs.
+        std::env::set_var("OXINFER_CUDA_MAP", "0");
+        std::env::set_var("OXINFER_GPU_CARD", "0");
+    }
     let root = oxinfer::testdir::path("cuda-hybrid-two-models");
     let (big, small) = (root.join("big"), root.join("small"));
     oxinfer::qwen::tiny::write_dense_device_layers(&big, LAYERS).unwrap();

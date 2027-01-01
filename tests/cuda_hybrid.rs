@@ -235,7 +235,11 @@ fn check<M: Hy>(name: &str, m: &M, p: &[u32], host: &Host, tol: f32, k: usize) {
 #[test]
 fn hybrid_layers_on_host_and_device() {
     // SAFETY: first thing in the process's only test, before any other thread reads it.
-    unsafe { std::env::set_var("OXINFER_GPU_SPLIT", "2") };
+    unsafe {
+        // Mapped weights bypass the host/device split on unified-memory GPUs.
+        std::env::set_var("OXINFER_CUDA_MAP", "0");
+        std::env::set_var("OXINFER_GPU_SPLIT", "2");
+    }
     let dir = oxinfer::testdir::path("cuda-hybrid");
     let qv = oxinfer::qwen::tiny::SPECIAL_BASE;
     // Qwen3 MoE, bf16 and GGUF.

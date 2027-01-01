@@ -240,7 +240,11 @@ fn compressed_boundary(dir: &Path) {
 fn whole_or_split_near_the_threshold() {
     // (A plan without room is counted, not waited for: no other process frees the test's card.)
     // SAFETY: first thing in the process's only test, before any other thread reads it.
-    unsafe { std::env::remove_var("OXINFER_REQUIRE_PLAN_ROOM") };
+    unsafe {
+        // Mapped weights bypass the host/device split on unified-memory GPUs.
+        std::env::set_var("OXINFER_CUDA_MAP", "0");
+        std::env::remove_var("OXINFER_REQUIRE_PLAN_ROOM");
+    }
     oxinfer::gpu::decode::set_plan_room_wait(std::time::Duration::ZERO);
     let dir = oxinfer::testdir::path("cuda-hybrid-boundary");
     let qwen = dir.join("qwen3");
