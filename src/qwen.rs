@@ -1259,7 +1259,12 @@ pub(crate) fn metal_mlx8_enabled(name: Option<&str>) -> bool {
     match std::env::var("OXINFER_METAL_MLX8").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
-        _ => early,
+        // Keep packed projections opt-in until the Metal multi-token
+        // path passes the narrow-matrix verification cases as well.
+        _ => {
+            let _ = early;
+            false
+        }
     }
 }
 
