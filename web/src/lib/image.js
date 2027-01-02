@@ -9,6 +9,7 @@
 
 import { appendMedia, linkExpired } from './files.js';
 import { readSse } from './api.js';
+import { canonicalSampler, denoiseSteps, hiresDefaults, sdDetails, sdQuery, sdSamplers } from './stableDiffusion.js';
 
 export const sizeFields = [
   ['original_size', 'Original size', 'height, width'],
@@ -45,9 +46,9 @@ function resolvedSizeHints(hints, image, guidance) {
 // Parse standalone links before downloading the model. Canonicalize the aliases
 // accepted by the SD pipeline so the corresponding picker entry stays selected.
 export function wasmImageOptions(params, ancestral = true, fallback) {
-  const sampler = (params.get('sampler') ?? fallback ?? (ancestral ? 'euler_a' : 'euler')).replace(/^euler_ancestral(?=_trailing$|$)/, 'euler_a');
-  if (!['euler', 'euler_a', 'euler_trailing', 'euler_a_trailing', 'lcm'].includes(sampler)) {
-    throw new Error('Choose a sampler from euler, euler_a, euler_trailing, euler_a_trailing or lcm.');
+  const sampler = canonicalSampler(params.get('sampler') ?? fallback ?? (ancestral ? 'euler_a' : 'euler'));
+  if (!sampler) {
+    throw new Error('Choose a sampler from ' + sdSamplers.join(', ') + '.');
   }
   const syntax = params.get('prompt_syntax')?.trim().toLowerCase().replace('_', '-');
   const promptSyntax = !syntax || syntax === 'none' ? 'plain' : syntax;
@@ -60,7 +61,8 @@ export function wasmImageOptions(params, ancestral = true, fallback) {
     throw new Error('Image guidance must be finite and nonnegative.');
   }
   const hints = sizeHints(Object.fromEntries(params));
-  return { sampler, promptSyntax, imageGuidance, ...(Object.keys(hints).length ? { options: hints } : {}) };
+  const sd = sdQuery(params);
+  return { sampler, promptSyntax, imageGuidance, ...(Object.keys(hints).length ? { options: hints } : {}), ...(Object.keys(sd).length ? { sd } : {}) };
 }
 
 export class WasmImage {
@@ -80,15 +82,24 @@ export class WasmImage {
     // The original input ABI treats zero as "use default". An explicit zero
     // needs the per-request option even if the host lacks the new export.
     const legacy = !this.engine.sdGenerateRequestRaw && p.imageGuidance > 0;
+    const sd = p.sd || p.options || {};
+    const hires = sd.hires_fix ? { ...hiresDefaults, ...sd } : null;
+    if (hires && p.image) throw new Error('Hires fix applies to text-to-image generation only.');
     this.engine.sdSetInput(p.image, p.mask, { strength: p.strength || 0, imageGuidance: legacy ? p.imageGuidance : 0 });
     const image = await this.engine.sdGenerate(
       {
         prompt: p.prompt, negative: p.negative, steps: p.steps, guidance: p.guidance, seed: p.seed, width: p.width, height: p.height, loras,
-        ancestral: p.ancestral, sampler: p.sampler, promptSyntax: p.promptSyntax, imageGuidance: legacy ? undefined : p.imageGuidance, ...pairs,
+        ancestral: p.ancestral, sampler: sd.sampler || p.sampler, promptSyntax: p.promptSyntax, imageGuidance: legacy ? undefined : p.imageGuidance, ...pairs,
+        clipSkip: sd.clip_skip, hiresFix: hires?.hires_fix, hiresScale: hires?.hires_scale,
+        hiresSteps: hires?.hires_steps, hiresStrength: hires?.hires_strength,
       },
       onStep,
     );
     if (this.engine.sdDefaults?.().xl) image.sizes = resolvedSizeHints(hints, image, p.guidance);
+    if (hires || sd.clip_skip != null) Object.assign(image, sdDetails(hires ? {
+      ...hires, base_width: p.width, base_height: p.height,
+      hires_denoise_steps: denoiseSteps(hires.hires_steps, hires.hires_strength),
+    } : sd));
     return loras?.length ? { ...image, loras } : image;
   }
 }
@@ -118,7 +129,7 @@ export function imageFeatures(model) {
   const layered = has('layer-decomposition');
   const upscale = has('upscaling');
   const control = model?.control_type === 'controlnet';
-  const xl = has('size-conditioning') || (!known && !!model?.cluster?.capabilities?.includes('size-conditioning'));
+  const xl = model?.sd?.family === 'sdxl' || has('size-conditioning') || (!known && !!model?.cluster?.capabilities?.includes('size-conditioning'));
   const edit = control ? false : world ? world !== 'text' : !known || layered || upscale || has('image-to-image') || has('image-edit') || has('inpainting');
   const requiresImage = model?.control_type === 'flux' ? false : world ? world !== 'text' : edit && known && !has('text-to-image');
   const mask = world ? world !== 'text' : !known || has('inpainting');
@@ -138,6 +149,7 @@ function details(item, fallbackSeed) {
     caption: item.caption, loras: item.loras, sampler: item.sampler, promptSyntax: item.prompt_syntax,
     guidance: item.guidance, imageGuidance: item.image_guidance, strength: item.strength,
     sizes: item.original_size ? sizeHints(item) : undefined,
+    ...sdDetails(item),
   };
 }
 
@@ -309,8 +321,11 @@ async function imageResult(images, layered, seed, store, signal) {
   });
   // Signed PNGs may be served with no-store. Decoding a second Image
   // just to measure the first file can cost a full extra download.
-  const dimensions = files.length && /^([1-9]\d{0,4})x([1-9]\d{0,4})$/.exec(images.get(slots[0]).size);
-  const size = dimensions ? { width: Number(dimensions[1]), height: Number(dimensions[2]) } : await imageSize(urls[0]);
+  const first = images.get(slots[0]);
+  const dimensions = files.length && /^([1-9]\d{0,4})x([1-9]\d{0,4})$/.exec(first.size);
+  const measured = first.hires_fix && [first.width, first.height].every(v => Number.isInteger(v) && v > 0 && v <= 4096);
+  const size = measured ? { width: first.width, height: first.height } :
+    dimensions ? { width: Number(dimensions[1]), height: Number(dimensions[2]) } : await imageSize(urls[0]);
   signal.throwIfAborted();
   const item = (url, i) => ({ ...size, ...details(images.get(slots[i]), seed), url });
   if (layered) return { ...size, ...details(images.get(slots[0]), seed), layers: urls, ...outputs };

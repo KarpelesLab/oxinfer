@@ -3,9 +3,15 @@
 // conceal the pipeline family, so let the user choose the advanced controls.
 import { ref, watch } from 'vue';
 import SdxlSizeHints from './SdxlSizeHints.vue';
-const props = defineProps({ upscale: Boolean, editing: Boolean, xl: Boolean });
+const props = defineProps({ upscale: Boolean, editing: Boolean, xl: Boolean, sd: Boolean });
 const options = defineModel();
-const family = ref(props.xl ? 'Stable Diffusion' : '');
+const family = ref(props.xl || props.sd ? 'Stable Diffusion' : '');
+watch(() => props.sd, known => {
+  if (known && family.value !== 'Stable Diffusion') {
+    options.value = {};
+    family.value = 'Stable Diffusion';
+  }
+});
 watch(() => props.xl, (xl) => {
   // A previously unknown model can report its pipeline after first load.
   if (xl && !family.value) family.value = 'Stable Diffusion';
@@ -38,13 +44,13 @@ const groups = {
   <details class="more">
     <summary>{{ props.upscale ? 'Tile settings' : 'Pipeline settings' }}</summary>
     <p v-if="props.upscale" class="hint">Choose either creativity or a specific timestep.</p>
-    <label v-else class="block">Options for
+    <label v-else-if="!sd" class="block">Options for
       <select class="field" v-model="family" @change="options = {}">
         <option value="">Use defaults</option>
         <option v-for="(_, name) in groups" :key="name">{{ name }}</option>
       </select>
     </label>
-    <label v-for="[key, label, type] in props.upscale ? sr : groups[family]" :key="key" class="block">{{ label }}
+    <label v-for="[key, label, type] in props.upscale ? sr : sd ? groups['Stable Diffusion'].filter(([key]) => key !== 'sampler') : groups[family]" :key="key" class="block">{{ label }}
       <select v-if="Array.isArray(type)" class="field" v-model="options[key]">
         <option value="">Default</option><option v-for="item in type" :key="item">{{ item }}</option>
       </select>
@@ -53,7 +59,7 @@ const groups = {
     </label>
     <template v-if="family === 'Stable Diffusion'">
       <SdxlSizeHints v-if="props.xl" v-model="options" />
-      <p class="hint">Euler ancestral (euler_a) adds fresh noise each step. Use trailing timesteps for distillations such as SDXL-Lightning. Choose lcm with an LCM-LoRA for four steps at guidance 1. Compel supports weighted prompts such as (red fox)1.3.</p>
+      <p class="hint"><template v-if="!sd">Euler ancestral (euler_a) adds fresh noise each step. Use trailing timesteps for distillations such as SDXL-Lightning. Choose lcm with an LCM-LoRA for four steps at guidance 1. </template>Compel supports weighted prompts such as (red fox)1.3.</p>
       <template v-if="props.editing">
         <label class="block">Image guidance (InstructPix2Pix only)
           <input type="number" min="0" step="any" class="field" placeholder="1.5" v-model="options.image_guidance" />

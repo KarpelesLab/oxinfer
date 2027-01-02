@@ -35,13 +35,20 @@ const ref = await create();
 ref.sdLoad('/model', [...fixed, ...extra.map(({ scale }, i) => ({ path: adapters[i].path, scale }))]);
 await assert.rejects(ref.sdGenerate({ ...params, loras: extra }), /no registered LoRAs/);
 assert.equal(ref.sdDefaults().xl, false);
+assert.equal(ref.sdDefaults().clipSkipMax, 1);
+assert.equal(ref.sdDefaults().hiresSupported, true);
+assert.equal(ref.sdDefaults().sizeMultiple, 16);
+await assert.rejects(ref.sdGenerate({ ...params, clipSkip: 2 }), /clip_skip/);
 await assert.rejects(ref.sdGenerate({ ...params, originalSize: [256, 320] }), /Stable Diffusion XL/);
 {
   const g = await Oxinfer.create(bytes, { log() {} });
   await loadDiffusersFromFolder(g, await modelFiles('xl'), () => {});
   g.sdLoad('/model');
   assert.equal(g.sdDefaults().xl, true);
+  assert.equal(g.sdDefaults().clipSkipMax, 0);
+  assert.equal(g.sdDefaults().hiresSupported, false);
   const run = (options) => g.sdGenerate({ ...params, steps: 2, guidance: 5, ...options });
+  await assert.rejects(run({ hiresFix: true }), /hires_fix/);
   await assert.rejects(run({ targetSize: [0, 2] }), /target_size/);
   await assert.rejects(run({ negativeCropsCoordsTopLeft: [-1, 0] }), /negative_crops_coords_top_left/);
   for (const image of [null, input]) {
@@ -101,6 +108,21 @@ for (const loraCache of [0, 1]) {
   assert.notDeepEqual(weighted, ancestral);
   assert.notDeepEqual(await run({ promptSyntax: 'compel-truncate' }), weighted);
   await assert.rejects(run({ imageGuidance: 0 }), /InstructPix2Pix/);
+  for (const sampler of ['dpmpp_2m', 'dpmpp_2m_karras', 'dpmpp_2m_sde_karras', 'unipc', 'ddim', 'kdpm2']) {
+    const result = await run({ sampler, steps: 3, clipSkip: 1 });
+    assert.equal(result.rgb.length, 64 * 64 * 3);
+  }
+  const hires = { sampler: 'dpmpp_2m_karras', steps: 3, clipSkip: 1, hiresSteps: 4, hiresScale: 1.5, hiresStrength: .5 };
+  const progress = [];
+  const larger = await run(hires, (i, n) => progress.push([i, n]));
+  assert.deepEqual([larger.width, larger.height], [96, 96]);
+  assert.deepEqual(progress, [[1, 5], [2, 5], [3, 5], [4, 5], [5, 5]]);
+  assert.deepEqual(await run({ ...hires, hiresFix: true }), larger);
+  await assert.rejects(run({ ...hires, hiresStrength: .01 }), /hires_strength/);
+  g.sdSetInput(input, null, { strength: 1 });
+  await assert.rejects(run(hires), /hires_fix/);
+  assert.equal((await run({ sampler: 'ddim', clipSkip: 1 })).width, 64);
+  g.sdSetInput(null);
   assert.deepEqual(await run({}), ancestral);
 
   // Reuse the pipeline files with an eight-channel UNet for instruction edits.
@@ -109,7 +131,9 @@ for (const loraCache of [0, 1]) {
   g.putHostFile('/model/unet/' + weights, await readFile(join(root, 'instruct', weights)));
   g.sdLoad('/model');
   assert.equal(g.sdDefaults().edit, 'instruct');
+  assert.equal(g.sdDefaults().hiresSupported, false);
   const edit = (settings) => g.sdGenerate({ ...params, guidance: 2, ...settings });
+  await assert.rejects(edit({ hiresFix: true }), /hires_fix/);
   await assert.rejects(edit({ imageGuidance: 2 }), /InstructPix2Pix/);
   g.sdSetInput(input, input);
   await assert.rejects(edit({ imageGuidance: 2 }), /no mask/);

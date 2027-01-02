@@ -46,8 +46,9 @@ them tensor by tensor, so only the bf16 copy counts against the 4 GiB of wasm me
 
 In **Settings**, choose the sampler and prompt syntax for each image or edit. Standalone links
 accept `?mode=image&sampler=euler_a_trailing&prompt_syntax=compel`. Samplers include
-`euler`, `euler_a` (default for custom models), `euler_trailing`, `euler_a_trailing`
-and `lcm` (default on the two LCM-LoRA presets). Trailing spacing
+`euler`, `euler_a` (default for custom models), `euler_trailing`, `euler_a_trailing`,
+`dpmpp_2m` (also `dpms`), `dpmpp_2m_karras`, `dpmpp_2m_sde_karras`,
+`unipc`, `ddim`, `kdpm2` and `lcm` (default on the two LCM-LoRA presets). Trailing spacing
 starts at the final training timestep. Prompt syntax defaults to `plain`. Use `compel`
 for weights like `fox++` or `(green pines)1.3` and multi-chunk prompts, or
 `compel-truncate` for the same syntax with one chunk. This applies to both prompts.
@@ -59,6 +60,21 @@ In JavaScript, pass `sampler`, `promptSyntax` and, for an instruction edit, `ima
 to `sdGenerate`. The sampler name overrides the older `ancestral` boolean. Passing
 `imageGuidance: 0` to `sdGenerate` disables guidance for one image. The older
 `sdSetInput` call still treats zero as a request for the default.
+
+For SD 1.x images and edits, **CLIP skip** counts text encoder layers
+backwards from 1, the final layer. **Hires fix** refines an enlarged
+image in a second pass for text-to-image pipelines. See
+[Stable Diffusion settings](web.md#stable-diffusion-settings) for controls
+and limits. Larger images need more working memory in the browser.
+
+A standalone link can set both options, for example
+`?mode=image&clip_skip=2&hires_fix=1&hires_scale=1.5&hires_steps=8&hires_strength=0.5`.
+In JavaScript, check `sdDefaults().clipSkipMax`, `hiresSupported` and
+`sizeMultiple` after loading. Pass `clipSkip`, `hiresFix`, `hiresScale`,
+`hiresSteps` and `hiresStrength` to `sdGenerate`. Setting a scale, step count
+or strength enables the second pass. Explicitly disabling it while supplying
+these options is an error. The progress callback counts the steps of both
+passes together.
 
 Small SDXL pipelines with both text encoders expose **SDXL framing**.
 Standalone links accept comma-separated pixel pairs, for example

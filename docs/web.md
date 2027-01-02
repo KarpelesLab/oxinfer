@@ -119,7 +119,7 @@ before that.
 |---|---|
 | **Models** | this computer (memory, the memory budget, one line per accelerator: the CPU with its SIMD features, each GPU with its memory, unified or not, and whether it runs prefill and decode, or that there is none, and the Neural Engine on Apple systems), the cache's disk (free and total), the models in use with their load state, the downloads, the [catalog](cli.md#what-runs-on-this-machine) grouped by kind (chat, vision-language, images, speech to text, text to speech, embeddings, video) with the download size, the memory of the recommended precision, whether it fits this machine, the accelerator it uses here (`GPU (Metal) prefill + decode`, `GPU (CUDA) prefill, CPU decode`, `CPU`, ...) and its estimated speed, whether it is downloaded and the notes; any other model by its spec; the downloaded models with size, kind, last use, `catalog` / `in use` / `downloading` / `incomplete` marks, *Load…* and *Delete* (after a confirmation; refused while the model is loaded or downloading) |
 | **Chat** | Stream replies, attach [text files](#attaching-text-files), images, audio and video, set a system prompt, and enable the browser’s date or sandboxed JavaScript tools. Open *Sampling and output* for top-k, min-p, repetition penalty, seed, stop sequences, reasoning history and structured JSON replies. Select *Inspect token probabilities* for [candidate scores](#token-probabilities). Janus and BAGEL accept text and pictures here and also appear in the Image picker. |
-| **Image** | Generate, edit, inpaint, upscale or make a panorama, depending on the selected model. Follow [progress](server.md#image-progress) through download, load and generation or [run in the background](#background-image-jobs). The result shows dimensions, worker, steps, timing and seed when available. For Stable Diffusion, [mix LoRAs](#stable-diffusion-loras) per request. Choose *Reuse seed* to keep the exact seed for the next run. With [Qwen-Image-Layered](qwen-image.md#serve-qwen-image-layered), separate an input into transparent layers, toggle their visibility, save individual PNGs or use a layer as input. Request up to ten images in a batch. Choose additional references on multi-image editors. Configured Qwen ControlNet and FLUX control pipelines accept control images. *Pipeline settings* includes Stable Diffusion prompt syntax, Qwen transparency, MOSS-Image sampling and Nemotron generation options. |
+| **Image** | Generate, edit, inpaint, upscale or make a panorama, depending on the selected model. Follow [progress](server.md#image-progress) through download, load and generation or [run in the background](#background-image-jobs). The result shows dimensions, worker, steps, timing and seed when available. For Stable Diffusion, [choose a sampler, CLIP skip or Hires fix](#stable-diffusion-settings) and [mix LoRAs](#stable-diffusion-loras) per request. Choose *Reuse seed* to keep the exact seed for the next run. With [Qwen-Image-Layered](qwen-image.md#serve-qwen-image-layered), separate an input into transparent layers, toggle their visibility, save individual PNGs or use a layer as input. Request up to ten images in a batch. Choose additional references on multi-image editors. Configured Qwen ControlNet and FLUX control pipelines accept control images. *Pipeline settings* includes Stable Diffusion prompt syntax, Qwen transparency, MOSS-Image sampling and Nemotron generation options. |
 | **Transcribe** | Choose [one or more audio or video files](#reviewing-a-recording) or record a 16 kHz WAV in the page. Work here or [run in the background](#media-jobs). Transcribe or, when supported, translate into English. View timed segments. Copy or download plain text, SRT or WebVTT. Options include language, word timings, temperature, beam size and an initial prompt. For [GigaAM Emo](gigaam.md), view the predicted label and probabilities for the whole recording, copy the label or download the scores as JSON. |
 | **Speak** | For [ZONOS3-Small](zonos.md#http-mcp-and-the-web-ui), describe a voice, add reference clips or generate a sound. The model also appears in **Chat** for questions and captions and in **Transcribe** with a translation target. Select a [named voice](server.md#spoken-replies-lfm3-omni-haru) or give a voice reference on supported models. Supply the reference transcript when prompted. Drama and compatible Orpheus checkpoints take up to 16 reference clips. Speech models can generate up to 64 clips at once with one line per clip and a shared reference or individual voice IDs. ZONOS3 also exposes speaker conditioning and speaking rate. LFM3-Omni produces one clip per request. |
 | **Voice chat** | Ask for a spoken reply from [LFM3-Omni or Haru](server.md#spoken-replies-lfm3-omni-haru). Start with a recording. LFM3-Omni also accepts typed questions, images and a visual token budget. For Haru, set a character card, optional voice reference, longest answer and silence cutoff. Both offer sampling controls and [live playback](#listening-while-a-model-generates-speech). Copy the transcript, download a WAV or open the recording in another tool. |
@@ -870,6 +870,38 @@ The orange overlay marks the selection. Use **Erase**, **Undo**, **Redo** or
 White means repaint and black means keep. **Save mask PNG** exports the mask.
 **Apply mask** updates the input in the browser. Press **Edit** to run the
 model. **Cancel** or Escape discards changes since opening the editor.
+
+### Stable Diffusion settings
+
+Under **Create → Image**, select a [Stable Diffusion](stable-diffusion.md)
+model. **Sampler** lists the choices it supports for generation and editing.
+For example, try **DPM++ 2M (DPMS)** or **DPM++ 2M Karras**. Karras changes
+the spacing between noise levels. Hold the seed fixed and use
+[Compare with](#comparing-images) to see how a change affects the result.
+
+On SD 1.x, **CLIP skip** selects the text encoder layer for both prompts.
+Use 1 for the final layer or 2 for the previous layer. The upper limit
+depends on the model. The catalog filters **CLIP skip** and **Hires fix**
+help find compatible models.
+
+For larger images, start with a text prompt on SD 1.x. Turn on **Hires fix**
+to enlarge the first result and refine it with the same prompts, seed,
+sampler, guidance, CLIP skip and LoRAs. Adding an input image disables the
+second pass until you remove it.
+
+- **Hires scale** defaults to 1.5. The preview shows the rounded output
+  dimensions. For example, a 512 × 512 image becomes 768 × 768. The scale
+  must be greater than 1 and at most 4. Each side must fit in 4,096 pixels.
+- **Hires steps** sets the length of the second schedule, from 1 to 200.
+  **Hires strength** sets the fraction to run. The defaults run 18 of 36
+  steps. Lower the strength to stay closer to the first image. Leave enough
+  for at least one step.
+
+Larger images require more memory. **Reset hires settings** restores the
+three defaults without changing the first pass. The result shows the
+base and final dimensions, the second pass and the seed. **Run again**
+reuses both passes, including for a [background job](#background-image-jobs)
+whose inputs are still in this tab.
 
 ### Stable Diffusion LoRAs
 

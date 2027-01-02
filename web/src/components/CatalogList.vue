@@ -68,6 +68,8 @@ const KIND_LABEL = {
 const CAP_LABEL = {
   'image-input': 'vision',
   'size-conditioning': 'size conditioning',
+  'hires-fix': 'Hires fix',
+  'clip-skip': 'CLIP skip',
   'computer-use': 'computer use',
   choice: 'choice',
   'video-input': 'video in',

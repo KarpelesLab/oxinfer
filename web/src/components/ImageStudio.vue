@@ -11,11 +11,13 @@ import { Oxinfer, WebGpuHost, hasJspi } from '../lib/oxinfer.js';
 import { cachedBytes, loadDiffusersFromFolder, loadDiffusersFromUrl, loadLoras, sourceBase, splitLoras } from '../lib/loader.js';
 import { validSeed as validImageSeed } from '../lib/seed.js';
 import { HttpImage, WasmImage, imageFeatures, imageSize, sizeFields, wasmImageOptions } from '../lib/image.js';
+import { samplerLabel, sdDefaults, sdPlan, wasmSdInfo } from '../lib/stableDiffusion.js';
 import { store, modelsOf } from '../lib/native.js';
 import { expired, linkExpired, releaseUrl } from '../lib/files.js';
 import { addImageResult, imageReplay, initialLayout, refreshImageLinks, resultFile } from '../lib/imageHistory.js';
 import CopyText from './CopyText.vue';
 import ImageOptions from './ImageOptions.vue';
+import StableDiffusionSettings from './StableDiffusionSettings.vue';
 import SdxlSizeHints from './SdxlSizeHints.vue';
 import FileSource from './FileSource.vue';
 import MediaInput from './MediaInput.vue';
@@ -79,7 +81,8 @@ const prompt = ref(params.get('prompt') || 'a red fox in a snowy forest, golden 
 const negative = ref('');
 const steps = ref(4);
 const guidance = ref(1);
-const sampler = ref('euler_a');
+const sdDraft = ref(sdDefaults());
+const wasmSd = ref(null);
 const promptSyntax = ref('plain');
 const size = ref(512);
 const xl = ref(false);
@@ -235,6 +238,15 @@ const nativeLine = computed(() => {
 const nativeModel = computed({ get: () => store.chosen.image || '', set: (v) => (store.chosen.image = v) });
 const current = computed(() => props.native && modelsOf('image').find((m) => m.id === nativeModel.value));
 const features = computed(() => imageFeatures(props.native ? current.value : { lora_ids: localLoraIds.value }));
+const sd = computed(() => props.native ? current.value?.sd || current.value?.cluster?.sd : wasmSd.value);
+// The selected model may first disclose its family after being loaded.
+// Keep a manually selected SD sampler when its full controls appear.
+watch(() => !!sd.value, known => {
+  if (known && props.native && sd.value.samplers?.includes(options.value.sampler)) {
+    sdDraft.value.sampler = options.value.sampler;
+    delete options.value.sampler;
+  }
+});
 const loras = ref([]);
 const availableLoras = computed(() => features.value.loraIds.filter((id) => !loras.value.some((l) => l.id === id)));
 const validScale = (scale) => Number.isFinite(scale) && Math.abs(scale) <= 4;
@@ -306,9 +318,10 @@ if (props.native) {
       controlStart.value = controlEnd.value = controlScale.value = '';
       extraControls.value = [];
       options.value = {};
+      sdDraft.value = sdDefaults();
       loras.value = [];
       references.value = [];
-      size.value = current.value?.capabilities?.includes('text') || type.value ? 0 : 512;
+      size.value = current.value?.capabilities?.includes('text') || type.value || sd.value?.default_size ? 0 : 512;
       error.value = '';
       session.value = m ? new HttpImage(store.api, m) : null;
       modelName.value = m;
@@ -381,7 +394,10 @@ async function load() {
     const d = settings.sampler === 'lcm' ? { steps: 4, guidance: 1 } : preset || info;
     steps.value = Number(params.get('steps') || d.steps);
     guidance.value = Number(params.get('guidance') ?? d.guidance);
-    sampler.value = settings.sampler;
+    wasmSd.value = wasmSdInfo(info);
+    sdDraft.value = { ...sdDefaults(), ...settings.sd, sampler: settings.sampler };
+    const plan = sdPlan(sdDraft.value, wasmSd.value);
+    if (plan.error) throw new Error(plan.error);
     promptSyntax.value = settings.promptSyntax;
     if (settings.options && !info.xl) throw new Error('Framing hints require Stable Diffusion XL.');
     xl.value = info.xl;
@@ -551,6 +567,13 @@ function reuseSeed() {
 
 const editing = computed(() => features.value.edit && !!inputImg.value);
 const needsImage = computed(() => features.value.requiresImage || !!maskImg.value || (editKind.value !== 'img2img' && editKind.value !== 'any'));
+const sdEditing = computed(() => !!(editing.value || needsImage.value || type.value));
+const baseSize = computed(() => {
+  if (size.value === -1) return { width: customWidth.value, height: customHeight.value };
+  const side = size.value || sd.value?.default_size;
+  return side ? { width: side, height: side } : {};
+});
+const sdRequest = computed(() => sdPlan(sdDraft.value, sd.value, { editing: sdEditing.value, ...baseSize.value }));
 const usesStrength = computed(() => editKind.value !== 'instruct' && features.value.strength);
 const usesMask = computed(() => editKind.value !== 'instruct' && features.value.mask);
 watch([inputImg, usesMask], ([image, allowed]) => {
@@ -558,7 +581,7 @@ watch([inputImg, usesMask], ([image, allowed]) => {
 });
 const usesImageGuidance = computed(() => !props.native && editKind.value === 'instruct' && guidance.value > 1);
 const validImageGuidance = computed(() => !usesImageGuidance.value || (Number.isFinite(imageGuidance.value) && imageGuidance.value >= 0));
-const ready = computed(() => (!background.value || jobs.value?.ready) && session.value && phase.value === 'ready' && !reading.value && validImageGuidance.value && (!needsPrompt.value || promptText.value.trim())
+const ready = computed(() => (!background.value || jobs.value?.ready) && session.value && phase.value === 'ready' && !reading.value && !sdRequest.value.error && validImageGuidance.value && (!needsPrompt.value || promptText.value.trim())
   && (!type.value || control.value) && validLayers.value && validSeed.value && validLoras.value && (!needsImage.value || inputImg.value) && (!inpaint.value || maskImg.value));
 // Image-to-image runs the last steps * strength steps of the schedule: at least one.
 const runSteps = computed(() =>
@@ -609,7 +632,7 @@ async function generate(previous = null) {
   try {
     // Masked edits inherit their input size. A perspective photo needs an explicit
     // panorama size even though the request uses the image edits endpoint.
-    const custom = props.native && !world.value && size.value === -1;
+    const custom = !world.value && !editing.value && size.value === -1;
     const height = world.value && !masked.value ? worldHeight.value : editing.value ? 0 : custom ? customHeight.value : size.value;
     const input = previous?.replay.request ?? {
       prompt: description,
@@ -621,7 +644,7 @@ async function generate(previous = null) {
       guidance: props.native && guidance.value === '' ? null : guidance.value,
       seed: features.value.upscale ? null : requestedSeed,
       n: layered.value || features.value.upscale ? 1 : count.value,
-      options: options.value,
+      options: { ...options.value, ...sdRequest.value.options },
       loras: loras.value,
       control: type.value ? control.value : null,
       extraControls: type.value === 'controlnet' ? extraControls.value : [],
@@ -637,7 +660,7 @@ async function generate(previous = null) {
       mask: usesMask.value ? maskImg.value : null,
       strength: world.value ? 1 : usesStrength.value && !references.value.length ? strength.value : null,
       ...(!props.native && {
-        sampler: sampler.value,
+        sampler: sdDraft.value.sampler,
         promptSyntax: promptSyntax.value,
         imageGuidance: usesImageGuidance.value ? imageGuidance.value : undefined,
       }),
@@ -666,7 +689,8 @@ async function generate(previous = null) {
       showResult(recent.value[0]);
     } else {
       draw(img);
-      result.value = { width: img.width, height: img.height, secs, seed: requestedSeed, description, loras: img.loras, sizes: img.sizes };
+      result.value = { width: img.width, height: img.height, secs, seed: requestedSeed, description, loras: img.loras, sizes: img.sizes,
+        sampler: input.sampler, clipSkip: img.clipSkip, hires: img.hires };
     }
     props.log(`[image ${img.width}x${img.height} in ${secs.toFixed(1)}s]`);
   } catch (e) {
@@ -865,7 +889,7 @@ onMounted(async () => {
             <button v-if="maskImg" type="button" class="link" :disabled="busy || reading" @click="maskImg = null">Remove mask</button>
           </div>
         </template>
-        <template v-if="usesStrength && !world && !references.length">
+        <template v-if="usesStrength && !world && !references.length && (!sd || editing)">
           <label class="inline">Strength <input v-model.number="strength" class="num" type="number" min="0.05" max="1" step="0.05" /></label>
           <p class="hint">How much of the picture is redrawn: low keeps it, 1 starts from noise.</p>
         </template>
@@ -902,16 +926,6 @@ onMounted(async () => {
         <label v-if="world" class="inline">True CFG scale <input v-model.number="trueCfg" class="num" type="number" min="0" step="0.5" placeholder="default" /></label>
         <p v-if="native" class="hint">Leave fields blank for the model’s defaults.</p>
         <template v-if="!native">
-          <label class="inline">Sampler
-            <select v-model="sampler" :disabled="busy">
-              <option value="lcm">LCM (LCM-LoRA)</option>
-              <option value="euler">Euler</option>
-              <option value="euler_a">Euler ancestral</option>
-              <option value="euler_trailing">Euler (trailing)</option>
-              <option value="euler_a_trailing">Euler ancestral (trailing)</option>
-            </select>
-          </label>
-          <p v-if="sampler.endsWith('_trailing')" class="hint">Trailing starts at the final training timestep, as some few-step models expect.</p>
           <label class="inline">Prompt syntax
             <select v-model="promptSyntax" :disabled="busy">
               <option value="plain">Plain</option>
@@ -933,14 +947,16 @@ onMounted(async () => {
         <label v-else-if="!world && !editing && !needsImage" class="inline">Size
           <select v-model.number="size">
             <option v-if="native" :value="0">Model default</option>
-            <option v-if="native" :value="-1">Custom</option>
+            <option :value="-1">Custom</option>
             <option v-for="side in sizes" :key="side" :value="side">{{ side }} × {{ side }}</option>
           </select>
         </label>
-        <template v-if="native && !world && !editing && !needsImage && size === -1">
+        <template v-if="!world && !editing && !needsImage && size === -1">
           <label class="inline">Width <input v-model="customWidth" type="number" min="64" max="4096" class="num" /></label>
           <label class="inline">Height <input v-model="customHeight" type="number" min="64" max="4096" class="num" /></label>
         </template>
+        <StableDiffusionSettings v-if="sd" v-model="sdDraft" :sd="sd" :native="native" :editing="sdEditing"
+          :disabled="busy" :plan="sdRequest" :width="baseSize.width || undefined" :height="baseSize.height || undefined" />
         <label class="inline">Seed
           <input v-if="native" v-model.trim="seed" class="field seed" type="text" inputmode="numeric" :disabled="randomSeed" />
           <input v-else v-model.number="seed" class="num" type="number" min="0" :disabled="randomSeed" />
@@ -951,7 +967,7 @@ onMounted(async () => {
           <input v-model="negative" class="field" type="text" placeholder="blurry, text" aria-label="Negative prompt" />
         </label>
         <p class="hint">Leaving things out needs {{ world ? 'a true CFG scale' : 'guidance' }} above 1.</p>
-        <ImageOptions v-if="native && !world && !layered" :xl="features.xl" :editing="editing" :key="nativeModel" v-model="options" />
+        <ImageOptions v-if="native && !world && !layered" :xl="features.xl" :sd="!!sd" :editing="editing" :key="nativeModel" v-model="options" />
       </section>
     </SettingsPanel>
     <PaintMask v-if="painting && inputImg && usesMask" :image="inputImg" :mask="maskImg"
@@ -1023,7 +1039,12 @@ onMounted(async () => {
           <span>{{ result.width }} × {{ result.height }}</span>
           <span v-if="result.node || result.nodeId" :title="result.nodeId">On {{ result.node || result.nodeId }}</span>
           <span v-if="result.steps != null">{{ stepLabel(result) }}<template v-if="result.requestedSteps != null && result.requestedSteps !== result.steps"> ({{ result.requestedSteps }} requested)</template></span>
-          <span v-if="result.sampler">Sampler {{ result.sampler }}</span>
+          <span v-if="result.sampler" :title="result.sampler">Sampler {{ samplerLabel(result.sampler) }}</span>
+          <span v-if="result.clipSkip != null">CLIP skip {{ result.clipSkip }}</span>
+          <template v-if="result.hires">
+            <span>Hires fix · {{ result.hires.baseWidth }} × {{ result.hires.baseHeight }} at {{ result.hires.scale }}×</span>
+            <span>Second pass · {{ result.hires.denoise }} of {{ result.hires.steps }} steps · strength {{ result.hires.strength }}</span>
+          </template>
           <span v-if="result.promptSyntax && result.promptSyntax !== 'plain'">{{ result.promptSyntax }}</span>
           <span v-if="result.guidance != null">Guidance {{ result.guidance }}</span>
           <span v-if="result.imageGuidance != null">Image guidance {{ result.imageGuidance }}</span>
@@ -1262,7 +1283,7 @@ button:disabled {
   font-family: var(--display);
   font-size: 1.2rem;
 }
-.seed { min-width: 0; max-width: 15rem; }
+.seed { min-width: 0; max-width: min(15rem, calc(100% - 3.5rem)); }
 .checker { background: repeating-conic-gradient(#9995 0 25%, #aaa1 0 50%) 0 / 16px 16px; }
 .meta, .actions { display: flex; align-items: baseline; gap: 0.5rem 1rem; flex-wrap: wrap; }
 .meta {

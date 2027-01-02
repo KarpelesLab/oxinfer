@@ -158,6 +158,7 @@ const TOOLS = {
   image: ['Images', 'image', {
     'text-to-image': 'generate', 'image-to-image': 'transform', 'image-edit': 'edit', inpainting: 'inpaint mask',
     control: 'control', 'layer-decomposition': 'separate layers RGBA', upscaling: 'upscale resolution', 'size-conditioning': 'SDXL framing',
+    'hires-fix': 'Hires fix', 'clip-skip': 'CLIP skip',
   }],
   video: ['Video', 'movie', { 'text-to-video': 'generate', 'image-to-video': 'image frames', 'audio-input': 'audio', 'video-input': 'video references' }],
   transcription: ['Transcribe', 'speech to text', {
@@ -242,7 +243,7 @@ const available = computed(() => {
     // preview. Carry the input requirements of that same advertisement.
     if (m.capabilities_source === 'catalog' && cluster?.loaded?.length &&
         cluster.kind === m.kind && cluster.capabilities_source !== 'catalog' && Array.isArray(cluster.capabilities)) {
-      for (const field of ['capabilities', 'capabilities_source', 'voice_reference_text', 'transcription', 'isolation', 'sources', 'sample_rate', 'segment', 'control_type', 'context_length', 'runtime']) {
+      for (const field of ['capabilities', 'capabilities_source', 'voice_reference_text', 'transcription', 'isolation', 'sd', 'sources', 'sample_rate', 'segment', 'control_type', 'context_length', 'runtime']) {
         model[field] = cluster[field];
       }
     }
@@ -284,6 +285,7 @@ function remoteEntry(c) {
     voice_reference_text: c.voice_reference_text,
     transcription: c.transcription,
     isolation: c.isolation,
+    sd: c.sd,
     sources: c.sources,
     sample_rate: c.sample_rate,
     segment: c.segment,

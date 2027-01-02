@@ -905,6 +905,11 @@ export class Oxinfer {
     return {
       size: v[0], steps: v[1], guidance: v[2], turbo: v[3] !== 0, edit: ['img2img', 'inpaint', 'instruct'][v[4]] || 'img2img',
       xl: this.ex.web_sd_is_xl?.() === 1,
+      ...(this.ex.web_sd_clip_skip_max && {
+        clipSkipMax: this.ex.web_sd_clip_skip_max(),
+        sizeMultiple: this.ex.web_sd_size_multiple?.() || 64,
+        hiresSupported: this.ex.web_sd_hires_supported?.() === 1,
+      }),
     };
   }
 
@@ -930,10 +935,13 @@ export class Oxinfer {
   /// A named sampler overrides `ancestral`. Prompt syntax applies to both prompts.
   /// For InstructPix2Pix, imageGuidance overrides sdSetInput's value for this image.
   /// SDXL originalSize and targetSize are [height,width], cropsCoordsTopLeft is [top,left].
+  /// SD 1.x clipSkip counts back from 1 (the final layer). Enable hiresFix
+  /// for a second text-to-image pass at hiresScale and hiresStrength.
   /// Resolves to { width, height, rgb: Uint8Array }.
   async sdGenerate({
     prompt, negative = '', steps, guidance, seed = 0, width = 512, height = 512, ancestral = true, loras = [],
     sampler, promptSyntax = 'plain', imageGuidance,
+    clipSkip, hiresFix, hiresScale, hiresSteps, hiresStrength,
     originalSize, targetSize, cropsCoordsTopLeft, negativeOriginalSize, negativeTargetSize, negativeCropsCoordsTopLeft,
   }, onProgress) {
     if (!Array.isArray(loras)) throw new Error('loras must be an array');
@@ -957,11 +965,23 @@ export class Oxinfer {
     steps ??= name === 'lcm' ? 4 : 1;
     guidance ??= name === 'lcm' ? 1 : 0;
     if (hasSizes && !this.ex.web_sd_is_xl) throw new Error('This wasm module does not support SDXL framing');
-    const extended = hasSizes || promptSyntax !== 'plain' || imageGuidance != null || !['euler', 'euler_a', 'euler_ancestral'].includes(name);
+    if (hiresFix != null && typeof hiresFix !== 'boolean') throw new Error('hiresFix must be true or false.');
+    if ([hiresScale, hiresSteps, hiresStrength].some(v => v != null)) {
+      if (hiresFix === false) throw new Error('hiresFix cannot be disabled with second-pass options.');
+      hiresFix = true;
+    }
+    if (clipSkip != null && (!Number.isInteger(clipSkip) || clipSkip < 1)) throw new Error('clipSkip must be a positive integer.');
+    if (hiresScale != null && (!Number.isFinite(hiresScale) || hiresScale <= 1 || hiresScale > 4)) throw new Error('hiresScale must be greater than 1 and at most 4.');
+    if (hiresSteps != null && (!Number.isInteger(hiresSteps) || hiresSteps < 1 || hiresSteps > 200)) throw new Error('Choose 1 to 200 hiresSteps.');
+    if (hiresStrength != null && (!Number.isFinite(hiresStrength) || hiresStrength <= 0 || hiresStrength > 1)) throw new Error('hiresStrength must be greater than 0 and at most 1.');
+    if ((clipSkip != null || hiresFix) && !this.ex.web_sd_clip_skip_max) throw new Error('This wasm module does not support CLIP skip or Hires fix.');
+    const extended = hasSizes || clipSkip != null || hiresFix || promptSyntax !== 'plain' || imageGuidance != null || !['euler', 'euler_a', 'euler_ancestral'].includes(name);
     if (extended && !this.sdGenerateRequestRaw) throw new Error('This wasm module does not support extended SD options');
     if (!extended && loras.length && !this.sdGenerateWithLorasRaw) throw new Error('This wasm module does not support selectable LoRAs');
     const request = extended ? JSON.stringify({
       prompt, negative, steps, guidance, seed, width, height, sampler: name, prompt_syntax: promptSyntax, image_guidance: imageGuidance, loras,
+      clip_skip: clipSkip,
+      ...(hiresFix ? { hires_fix: true, hires_scale: hiresScale, hires_steps: hiresSteps, hires_strength: hiresStrength } : {}),
       ...sizes,
     }) : null;
     const selected = !extended && loras.length ? JSON.stringify(loras) : '';
