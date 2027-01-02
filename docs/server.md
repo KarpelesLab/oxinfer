@@ -493,12 +493,19 @@ curl -sS "$OXINFER/v1/images/generations" -H "Authorization: Bearer $OXINFER_KEY
 ```
 
 * `GET /v1/jobs` returns your most recent media jobs on this server, newest
-  first. Filter with `endpoint` (e.g. `/v1/images/world`), `status` or
-  `limit` (1–64, default 64). The response has `data` and `has_more`.
+  first. Filter with `endpoint` (e.g. `/v1/images/world`), `model` (exact
+  submitted ID), `status` or `callback_status`. For example,
+  `/v1/jobs?status=completed&callback_status=failed` finds results ready
+  to collect after a missed notification. Set `limit` to 1–64 (default 64).
+  If `has_more` is true, pass `last_id` as `after` for the next page of
+  `data`. Restart from the newest page if the cursor expires (HTTP 404).
   Entries omit outputs, signed URLs and error details. Use the returned
   job ID to reconnect after a reload.
 * `GET /v1/jobs/{id}` reports `queued`, `in_progress`, `completed`,
   `failed` or `cancelled`, with `stage`, `step` and `steps` when available.
+  `elapsed_ms` includes time in the queue and stops at the terminal state.
+  `completed_at` is its Unix timestamp in seconds, including for failed
+  and cancelled jobs. Callback delivery time is separate.
   Completed jobs return the usual reference response under `result`.
   Each output file has a [temporary file ID](files.md) and a signed
   `download_url`. Poll again for fresh URLs while the

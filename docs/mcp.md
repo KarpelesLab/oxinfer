@@ -511,7 +511,10 @@ Supported tools include `oxinfer_generate_image`, `oxinfer_edit_image`,
 `oxinfer_ocr`.
 Call `oxinfer_media_job` with that `id` on the same server to see progress.
 To find a lost ID, use `oxinfer_media_jobs`. Filter your recent jobs by
-`endpoint` or `status` and set `limit` to keep the list short.
+`endpoint`, exact `model`, `status` or `callback_status`. Set `limit` to
+keep the list short. While `has_more` is true, pass `last_id` as `after`.
+The `media_jobs` field in `oxinfer_system` reports the active job limits,
+history capacity, lifetime and maximum inline result size.
 Transcripts and OCR pages are returned directly in `result` (including
 `result.text` for subtitles and Markdown). Encoded results larger than
 512 KiB use a signed file instead.

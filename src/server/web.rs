@@ -550,6 +550,7 @@ fn management(api: &Arc<Api>, w: &WebState, req: &ApiRequest, rest: &str) -> Api
             v["role"] = json!(api.admin_for(req).then_some("admin"));
             v["auth_required"] = json!(api.key_needed_by(req));
             v["job_callbacks"] = api.callbacks.policy();
+            v["media_jobs"] = super::files::jobs::limits(api, req);
             v["response_storage"] = json!(super::openai::responses::store::available(api, req));
             json_ok(v)
         }
@@ -1218,6 +1219,7 @@ fn status_user(api: &Api, w: &WebState, req: &ApiRequest) -> Value {
         "auth_required": api.key_needed(),
         "response_storage": super::openai::responses::store::available(api, req),
         "job_callbacks":api.callbacks.policy(),
+        "media_jobs":super::files::jobs::limits(api, req),
         "models": models_user(api, req)["data"],
         "downloads": [],
         "cluster": api.cluster.others(),

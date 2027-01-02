@@ -1006,6 +1006,7 @@ fn temporary_files_use_the_callers_api_credentials_and_signed_http_content() {
     let call = |name: &str, args: Value, key: &str| rpc(&api, "tools/call", json!({"name":name,"arguments":args}), key)["result"].clone();
     let info = call("oxinfer_system", json!({}), &user);
     assert_eq!(info["structuredContent"]["job_callbacks"], api.callbacks.policy());
+    assert_eq!(info["structuredContent"]["media_jobs"]["max_active_per_owner"], 4);
     let files = &info["structuredContent"]["temporary_files"];
     assert_eq!(files["enabled"], true);
     assert_eq!(files["upload_method"], "PUT");
@@ -1214,11 +1215,16 @@ fn edit_a_generated_file_and_read_the_result_without_inline_media() {
     }
     let list = call(
         "oxinfer_media_jobs",
-        json!({"endpoint":"/v1/images/edits","status":"completed","limit":2}),
+        json!({"endpoint":"/v1/images/edits","status":"completed","callback_status":"delivered","limit":2}),
         &user,
     );
     let brief = &list["structuredContent"]["data"][0];
     assert_eq!(brief["id"], job["id"], "{list}");
+    assert_eq!(list["structuredContent"]["last_id"], job["id"]);
+    assert_eq!(
+        call("oxinfer_media_jobs", json!({"after":job["id"]}), &user)["structuredContent"]["data"],
+        json!([])
+    );
     assert!(brief.get("result").is_none() && !list.to_string().contains("download_url"));
     let poll = call("oxinfer_image_job", status.clone(), &user);
     let result = &poll["structuredContent"]["result"];

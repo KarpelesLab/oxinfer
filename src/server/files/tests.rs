@@ -779,6 +779,9 @@ fn background_image_jobs_keep_owner_cancel_and_commit_batches() {
     let queued = submit(&body, 202);
     assert_eq!(queued["status"], "queued");
     assert_eq!(queued["callback_status"], "pending");
+    assert_eq!(read("/v1/jobs?callback_status=pending")["last_id"], queued["id"]);
+    assert!(queued.get("completed_at").is_none());
+    let first_id = queued["id"].clone();
     let path = queued["status_url"].as_str().unwrap();
     let cancel = format!("{path}/cancel");
     call(&api, "DELETE", path, &user, &[], 409);
@@ -810,10 +813,24 @@ fn background_image_jobs_keep_owner_cancel_and_commit_batches() {
     let latest = read("/v1/jobs?limit=1");
     assert_eq!(latest["has_more"], true);
     assert_eq!(latest["data"][0]["id"], queued["id"]);
+    assert_eq!(latest["last_id"], queued["id"]);
+    assert!(finished["elapsed_ms"].is_u64() && finished["completed_at"].is_u64());
+    assert_eq!(latest["data"][0]["elapsed_ms"], finished["elapsed_ms"]);
+    let cursor = format!(
+        "/v1/jobs?after={}&model=paint&callback_status=delivered",
+        latest["last_id"].as_str().unwrap()
+    );
+    let older = read(&cursor);
+    assert_eq!(older["has_more"], false);
+    assert_eq!(older["last_id"], first_id);
+    assert_eq!(older["data"][0]["status"], "cancelled");
+    call(&api, "GET", &cursor, "boot", &[], 404);
+    assert_eq!(read("/v1/jobs?model=Paint")["data"], json!([]));
+    assert_eq!(read("/v1/jobs?callback_status=failed")["data"], json!([]));
     assert!(latest["data"][0].get("result").is_none());
     assert_eq!(read("/v1/jobs?status=cancelled")["data"].as_array().unwrap().len(), 1);
     assert_eq!(read("/v1/jobs?endpoint=%2Fv1%2Fimages%2Fedits")["data"], json!([]));
-    for arg in ["limit=0", "limit=100", "status=bogus", "endpoint=bad"] {
+    for arg in ["limit=0", "limit=100", "status=bogus", "endpoint=bad", "callback_status=completed"] {
         call(&api, "GET", &format!("/v1/jobs?{arg}"), &user, &[], 400);
     }
     let items = &finished["result"]["data"];

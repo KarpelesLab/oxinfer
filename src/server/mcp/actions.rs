@@ -319,7 +319,10 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
     if has_files {
         out.push(tool("oxinfer_media_jobs","List your recent background media jobs, newest first. Use oxinfer_media_job for one result. Only jobs submitted here are listed.",json!({
             "endpoint":{"type":"string","description":"Optional API path, e.g. /v1/images/world."},
+            "model":{"type":"string","description":"Exact model ID at submission, case sensitive."},
+            "after":{"type":"string","description":"Pass the previous page's last_id when has_more is true."},
             "status":{"enum":["queued","in_progress","completed","failed","cancelled"]},
+            "callback_status":{"enum":["pending","delivered","failed"],"description":"Filter by notification delivery, independently of job status."},
             "limit":{"type":"integer","minimum":1,"maximum":64}
         }), &[],true));
         for (name, desc, read_only) in [
@@ -646,7 +649,11 @@ fn lookup(name: &str, args: &Value) -> Result<(&'static str, String), String> {
             Some("content") => query(format!("/v1/videos/{}/content", video()?), args, &["variant", "file_mode"])?,
             _ => return Err("video action must be list, get or content".into()),
         },
-        "media_jobs" => query("/v1/jobs".into(), args, &["endpoint", "status", "limit"])?,
+        "media_jobs" => query(
+            "/v1/jobs".into(),
+            args,
+            &["endpoint", "model", "status", "callback_status", "after", "limit"],
+        )?,
         "media_job" => format!("/v1/jobs/{}", job()?),
         "cancel_media_job" => return Ok(("POST", format!("/v1/jobs/{}/cancel", job()?))),
         "delete_media_job" => return Ok(("DELETE", format!("/v1/jobs/{}", job()?))),

@@ -9,6 +9,16 @@ const MAX_ACTIVE: usize = 8;
 const KEEP: usize = 64;
 pub(super) const MAX_RESULT: usize = 512 << 10;
 
+pub(in crate::server) fn limits(api: &Api, req: &ApiRequest) -> Value {
+    if !available(api, req) {
+        return json!({"enabled":false});
+    }
+    json!({
+        "enabled":true, "max_active":MAX_ACTIVE, "max_active_per_owner":MAX_ACTIVE / 2,
+        "max_records":KEEP, "ttl_seconds":TTL, "max_inline_result_bytes":MAX_RESULT
+    })
+}
+
 pub(in crate::server) fn document(path: &str) -> bool {
     matches!(path, "/v1/audio/transcriptions" | "/v1/audio/translations" | "/v1/ocr")
 }
@@ -127,7 +137,7 @@ pub(super) struct Jobs(Mutex<VecDeque<Arc<Job>>>);
 struct State {
     task: Option<Arc<activity::Task>>,
     cancelled: bool,
-    finished: Option<Instant>,
+    finished: Option<(Instant, u64)>,
     result: Option<Value>,
     error: Option<Value>,
 }
@@ -154,13 +164,14 @@ pub(in crate::server) struct Job {
     format: &'static str,
     receipt: Option<callback::Receipt>,
     created: u64,
+    submitted: Instant,
     state: Mutex<State>,
 }
 
 impl Jobs {
     fn current(&self) -> MutexGuard<'_, VecDeque<Arc<Job>>> {
         let mut queue = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        queue.retain(|j| j.state().finished.is_none_or(|t| t.elapsed() < Duration::from_secs(TTL)));
+        queue.retain(|j| j.state().finished.is_none_or(|(t, _)| t.elapsed() < Duration::from_secs(TTL)));
         queue
     }
 
@@ -226,7 +237,7 @@ impl Job {
         if let Some(task) = state.task.take() {
             state.cancelled |= task.cancelled();
         }
-        state.finished = Some(Instant::now());
+        state.finished = Some((Instant::now(), now()));
         match result {
             // Once the files are committed, a late cancel must not orphan them.
             Ok(value) => {
@@ -248,6 +259,15 @@ impl Job {
     fn summary(&self, state: &State) -> Value {
         let mut v = json!({"id":self.id,"object":"job","model":self.model,"endpoint":self.endpoint,"created_at":self.created,
             "status":state.status(),"status_url":format!("/v1/jobs/{}",self.id)});
+        // Count queue time, including time waiting for a remote worker.
+        // Freeze at completion, independently of callback delivery.
+        let elapsed = if let Some((end, timestamp)) = state.finished {
+            v["completed_at"] = timestamp.into();
+            end.duration_since(self.submitted)
+        } else {
+            self.submitted.elapsed()
+        };
+        v["elapsed_ms"] = (elapsed.as_millis() as u64).into();
         if let Some(receipt) = &self.receipt {
             v["callback_status"] = receipt.status().into();
         }
@@ -380,6 +400,7 @@ pub(super) fn start(
         format: options.format,
         receipt: options.callback.as_ref().map(|t| t.receipt.clone()),
         created: now(),
+        submitted: Instant::now(),
         state: Default::default(),
     });
     let created = job.describe(api);
@@ -434,32 +455,51 @@ pub(in crate::server) fn list(api: &Api, req: &ApiRequest) -> ApiResult<Output> 
     {
         return Err(ApiError::bad("unknown media job status").param("status"));
     }
-    let jobs: Vec<_> = api
-        .files
-        .jobs
-        .current()
-        .iter()
-        .rev()
-        .filter(|j| j.owner == who && endpoint.as_deref().is_none_or(|p| p == j.endpoint))
-        .cloned()
-        .collect();
+    let callback = req.query_param("callback_status");
+    if callback
+        .as_deref()
+        .is_some_and(|s| !matches!(s, "pending" | "delivered" | "failed"))
+    {
+        return Err(ApiError::bad("unknown callback status").param("callback_status"));
+    }
+    let model = req.query_param("model");
+    let jobs: Vec<_> = api.files.jobs.current().iter().rev().filter(|j| j.owner == who).cloned().collect();
+    // Find the cursor before applying mutable filters. A queued job can
+    // complete or its callback arrive between requests for adjacent pages.
+    let start = if let Some(id) = req.query_param("after") {
+        jobs.iter().position(|j| j.id == id).ok_or_else(missing_job)? + 1
+    } else {
+        0
+    };
     let mut data = Vec::new();
     let mut more = false;
-    for job in jobs {
+    for job in &jobs[start..] {
+        if endpoint.as_deref().is_some_and(|p| p != job.endpoint) || model.as_ref().is_some_and(|m| job.model.as_ref() != Some(m)) {
+            continue;
+        }
         let state = job.state();
         if status.as_deref().is_some_and(|s| s != state.status()) {
+            continue;
+        }
+        let row = job.summary(&state);
+        if callback.as_deref().is_some_and(|s| row["callback_status"] != s) {
             continue;
         }
         if data.len() == limit {
             more = true;
             break;
         }
-        data.push(job.summary(&state));
+        data.push(row);
     }
+    let last = data.last().map(|v| &v["id"]);
     Ok(Output::Full(ApiResponse::json(
         200,
-        &json!({"object":"list","data":data,"has_more":more}),
+        &json!({"object":"list","data":data,"has_more":more,"last_id":last}),
     )))
+}
+
+fn missing_job() -> ApiError {
+    ApiError::new(404, "unknown or expired job").code("job_not_found")
 }
 
 pub(in crate::server) fn route(api: &Api, req: &ApiRequest, rest: &str) -> ApiResult<Output> {
@@ -473,10 +513,7 @@ pub(in crate::server) fn route(api: &Api, req: &ApiRequest, rest: &str) -> ApiRe
         return Err(ApiError::new(405, "use GET or DELETE on a job, POST on its /cancel endpoint"));
     }
     let mut queue = api.files.jobs.current();
-    let index = queue
-        .iter()
-        .position(|j| j.owner == who && j.id == id)
-        .ok_or_else(|| ApiError::new(404, "unknown or expired job").code("job_not_found"))?;
+    let index = queue.iter().position(|j| j.owner == who && j.id == id).ok_or_else(missing_job)?;
     let job = queue[index].clone();
     if delete {
         if job.state().finished.is_none() {
