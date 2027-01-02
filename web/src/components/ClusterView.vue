@@ -1,4 +1,5 @@
 <script setup>
+import ClusterSessions from './ClusterSessions.vue';
 import { writeClipboard } from '../lib/clipboard.js';
 // The cluster this server is a member of (docs/cluster.md): with one member, the controls to
 // take part, show this machine's secret and join another; with two or more, the totals, the
@@ -16,14 +17,18 @@ const joinAddr = ref('');
 const joinSecret = ref('');
 const connectAddr = ref('');
 let timer = null;
+let pending = false;
 
 async function load() {
-  if (document.hidden) return;
+  if (document.hidden || pending) return;
+  pending = true;
   try {
     node.value = await store.api.cluster();
     if (!busy.value) error.value = error.value.startsWith('The cluster') ? '' : error.value;
   } catch (e) {
     error.value = `The cluster could not be read (${e.message}).`;
+  } finally {
+    pending = false;
   }
 }
 
@@ -262,7 +267,7 @@ onUnmounted(() => {
             <div class="tile">
               <div class="tile-label">Tokens per second</div>
               <div class="tile-value">{{ rate(totals.tokens_per_sec) }} <span class="muted">now</span></div>
-              <div class="hint">Best seen: {{ rate(totals.peak_tokens_per_sec) }} (the sum of each member's observed peak, not a capacity).</div>
+              <div class="hint">Sum of individual peaks {{ rate(totals.peak_tokens_per_sec) }}. These may occur at different times.</div>
             </div>
             <div class="tile">
               <div class="tile-label">Requests</div>
@@ -274,22 +279,7 @@ onUnmounted(() => {
         <section class="block-section" aria-labelledby="cl-models-h">
           <h2 id="cl-models-h">Loaded models <span class="count">{{ totals.models.length }}</span></h2>
           <p v-if="!totals.models.length" class="empty-note">No model is loaded on any member.</p>
-          <div v-else class="table-wrap">
-            <table class="cache">
-              <thead>
-                <tr>
-                  <th scope="col">Model</th>
-                  <th scope="col">On</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="m in totals.models" :key="m.id + m.members.join()">
-                  <td><span class="mono">{{ m.id }}</span><span v-if="m.split" class="badge flat gap">split</span></td>
-                  <td>{{ m.split ? `${m.members[0]} (first layers) and ${m.members.slice(1).join(', ')} (the rest)` : m.members.join(', ') }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+          <ClusterSessions v-else :models="totals.models" :members="members" :read-only="readOnly" @changed="load" />
         </section>
 
         <section class="block-section" aria-labelledby="cl-members-h">

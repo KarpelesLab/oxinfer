@@ -547,6 +547,14 @@ fifteen):
   with its round trip, throughput, MTU, link speed, interface, and which one is in use. A
   member that is down can be forgotten.
 
+Under **Loaded models**, each copy shows how many sessions it can run, how many requests
+are waiting, and its GPU memory use when reported. Compare **tok/s per reply** (the median of
+recent replies after the first token) with the combined speed of all sessions. **Auto copy**
+marks a replica the scheduler started. An admin can choose **Load copy** on another member
+that already has the files. This keeps the same model ID, variant and load options. **Unload
+copy** removes an idle copy from memory after confirmation when another member has a live
+copy. It keeps the files. Split models have no copy controls.
+
 "Best seen" is each member's highest rate over ten seconds since it started, summed for the
 cluster: what was observed, not what the machines could do. Nothing runs a benchmark to fill it.
 The page's controls are disabled when the management API is read-only.
