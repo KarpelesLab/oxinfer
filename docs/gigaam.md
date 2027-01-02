@@ -114,7 +114,7 @@ and server route, with these differences:
 | `stream=true` (server) | `transcript.text.delta` events then `transcript.text.done`: a Zapformer model streams (`future_context_ms` 160, 320 or 640; 160 by default) on 100 ms pieces; the Conformers send a delta per segment |
 | `--translate`, `--initial-prompt`, `--prefix`, `--beam`, `--best-of`, `--temp`, `--condition-on-prev` | refused: CTC and RNN-T decode greedily from the audio alone |
 
-The server also serves the other two kinds (any GigaAM model loads as a transcription model):
+The server also handles two other tasks through the transcription loader.
 
 - **Embeddings** of an SSL encoder at `POST /v1/embeddings`, the audio as the chat messages give
   it: `{"model": "gigaam-ssl", "input": [{"type": "input_audio", "input_audio": {"data": BASE64,
@@ -133,6 +133,57 @@ with `--json`), or one JSON line per file with the embeddings (`frames`, `dim`, 
 `embeddings`). In Rust, `oxinfer::gigaam::GigaAm` (`load`, `transcribe`, `transcribe_longform`,
 `embed`, `emotions`) and `oxinfer::gigaam::vad::Vad`; `Transcriber::gigaam()` gives the loaded
 model behind a `whisper::Transcriber`.
+
+## Speech regions and clips
+
+Use `gigaam:vad` to find speech without loading a recognizer. The detector
+runs on the CPU and the download is about 5.4 MB. The web UI has a
+[review timeline](web.md#finding-speech) under **Audio → Speech regions**.
+In MCP, filter by `voice-activity-detection` and call `oxinfer_detect_speech`.
+
+To cut a recording into short clips on a local server, run
+`oxinfer serve --model gigaam:vad --model openai/whisper-tiny` and send
+
+```sh
+curl -fsS http://127.0.0.1:8080/v1/audio/segments \
+  -F model=gigaam:vad -F file=@meeting.wav -F mode=chunks \
+  -F clips=true -F file_mode=reference > regions.json
+
+clip=$(jq -er '.segments[0].file_id' regions.json) &&
+  curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions \
+    -F model=openai/whisper-tiny -F file_id="$clip"
+```
+
+The detector takes up to one hour of audio at 4–384 kHz, subject to
+server upload limits. For JSON requests set `file` to base64, a data URL
+or a ready temporary file ID. Use the same API key for both calls.
+With [background jobs](server.md) add `async:true` and optionally
+`callback_url`. The completed job contains the same result with file
+references. The caller can also submit a list of clips for transcription.
+
+| Field | Default | Effect |
+|---|---|---|
+| `mode` | `speech` | Speech intervals. Use `chunks` to merge, pad and split them for transcription |
+| `threshold` | 0.5 | Start a region at this probability or higher (0–1) |
+| `neg_threshold` | `threshold` minus 0.15, at least zero | End below this probability (0 through `threshold`) |
+| `min_speech_duration`, `min_silence_duration` | 0.1 each | Minimum speech and gap in seconds (0–60) |
+| `merge_gap`, `pad` | 0.7, 0.2 | Join nearby regions and extend the edges in chunks mode (0–10 seconds) |
+| `max_duration` | 30 | Chunk length limit in seconds (1–300). Allow 0.5 seconds beyond both `merge_gap` and twice `pad` |
+| `probabilities` | false | Include the per-frame probability array |
+| `clips` | false | Include mono 16 kHz PCM16 WAVs as `b64_json`, or `file_id` and `download_url` in reference mode |
+
+`segments` contains each region's `start` and `end` in seconds from the
+start of the submitted audio. An empty list means no regions matched.
+`duration` is the input length, `seconds` is elapsed processing time and
+`step_seconds` is the time between probabilities. In reference mode an
+array over 128 KiB moves to `probabilities_file` as a JSON file.
+
+The first page starts at `offset:0` and includes up to 4,096 of the
+`total` regions. Use `next_offset` for the next page. With `clips:true`,
+`clip_limit` selects 1–32 clips (default 32) from `clip_offset`, an
+absolute zero-based index within that page. It defaults to `offset`.
+Use `next_clip_offset` to continue. At a page boundary advance both
+offsets. A null next offset marks the end. Each call reruns detection.
 
 ## Agreement
 

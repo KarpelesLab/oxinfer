@@ -67,6 +67,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | `POST /v1/images/edits` | image | multipart or [JSON](#inline-image-edits), `image` (or `image[]`, several for Qwen-Image-Edit-2509+, OmniGen2 and FLUX.2), `mask` (Stable Diffusion, Qwen-Image and [HunyuanWorld](hunyuan-world.md#image-api)), `prompt`, the same fields, `strength` (SD 3: image to image). Kandinsky ImageSR answers on this route only: the image comes back at `scale` (1, 2 or 4; default 4) times its size, with `creativity`, `one_step_t` and `overlap` as [its settings](kandinsky-sr.md#library-server); `prompt` must be there and is not read |
 | `POST /v1/audio/transcriptions`, `/v1/audio/translations` | Whisper, [ZONOS3-Small](zonos.md#http-mcp-and-the-web-ui) (automatic language detection, optional translation target, no timestamps), Nemotron 3.5 Transcribe ([its differences](nemotron.md#speech-to-text-nemotron-35-transcribe): `prompt` is the instruction, one segment, no word timestamps or beam search), Cohere Transcribe 2 ([its differences](cohere-transcribe.md#the-commands-and-endpoints): transcription only, a segment per 35 s chunk, no prompt or beam search), GigaAM ([its differences](gigaam.md#the-commands-and-endpoints): greedy CTC / RNN-T, one segment up to 30 s, else one per VAD segment) | multipart: `file` (any format oxideav decodes), `language`, `prompt`, `temperature`, `response_format` json / text / verbose_json / srt / vtt, `timestamp_granularities[]` word / segment, `beam_size`, `patience`, `length_penalty`, `best_of`, `transcript_mode` (Cohere Transcribe: `verbatim` or `clean`; GigaAM v4 / multilingual v2: `e2e` or `raw`); several `file` parts are transcribed as a batch and answered as a JSON array (json / verbose_json) |
 | `POST /v1/audio/speech` | Orpheus, LFM3-Omni (its text to speech, [below](#spoken-replies-lfm3-omni-haru)), [ZONOS3-Small](zonos.md#http-mcp-and-the-web-ui) (voice instructions, reference clips or a sound description), ZONOS3-Mini (44.1 kHz, the audio sent once generated; its fields in [ZONOS3-Mini](zonos.md)), Fish Audio Drama 3 (44.1 kHz, the audio sent per chunk of text; `voice` a speaker tag 0 to 15, its fields in [Drama 3](fish-drama.md)), Audio8 TTS (44.1 kHz, streamed as it is generated; `voice` a clip of its voices folder; its fields in [Audio8 TTS](audio8-tts.md)) | `input`, `voice` (the model's voices; OpenAI's names take the default one), `response_format` wav or pcm (16-bit mono at the model’s output rate, 44.1 kHz for ZONOS3), `stream_format` sse (base64 mono PCM16 little-endian in `speech.audio.delta` events, `sample_rate` in Hz on each delta and `speech.audio.done`), extensions `seed`, `temperature`, `top_p`, `repetition_penalty`; an array as `input` (1 to 64 texts, `voice` one name or an array) is generated as one batch and answered as JSON, `data[i].audio` the base64 WAV (or PCM) of `input[i]` |
+| `POST /v1/audio/segments` | vad (GigaAM) | Find [speech regions](gigaam.md#speech-regions-and-clips) in `file`. Optional frame probabilities, WAV clips and chunking for transcription |
 | `POST /v1/audio/separations` | separation (Demucs) | `file`, optional `stems` or `two_stems`, `pcm16`, `clip_mode`, `split`, `segment`, `overlap` and `shifts`. One WAV per stem. See [Demucs](demucs.md#web-http-and-mcp) |
 | `POST /v1/audio/isolations` | isolation (Inworld Voice Isolator) | `file` (multipart, or base64 in a JSON body), `response_format` wav (float32, the default) / wav16 / pcm / json (base64 voice and background), `output` voice / background, `output_sample_rate` (default 48000, 0 the input's), `lookahead_frames`, `window_frames`, `crossfade_frames`, `block_frames`, `cache_frames`, `chunk_seconds`, `overlap_seconds`, `offline_passes`: see [Voice isolation](voice-isolation.md) |
 | `POST /v1/images/segment` | segmentation | [SAM 3](sam3.md) accepts `image` and a short `prompt`. Returns per-object masks and boxes, a combined PNG or a transparent cutout |
@@ -461,6 +462,7 @@ model options and permissions are the same as for a synchronous request.
 | `images/depth`, `videos/depth` | A file in `result`, or measurements with file references for JSON output |
 | `images/world` | A GLB, PLY, HTML viewer or radial depth file in `result` |
 | `audio/speech` | A file in `result` for one utterance, or `result.data[]` for a batch |
+| `audio/segments` | Speech timestamps in `result.segments`, optional WAVs per region and a file for long probability traces |
 | `audio/separations` | Named WAV files in `result.data[]`, each with `stem`, `file_id` and `download_url` |
 | `audio/isolations` | A file in `result`, or `result.voice` and `result.background` for JSON output |
 | `audio/transcriptions`, `audio/translations`, `ocr` | The transcript, translation or page in `result`, or a file for large documents |
@@ -1108,7 +1110,7 @@ Errors have OpenAI's shape (`{"error": {"message", "type", "param", "code"}}`) a
 (`model_not_available`) or an unknown endpoint, 405, 413 over the body limit, 500 when
 loading or running fails, 507 when a model named on request does not fit on the disk or in memory. The paths also work without `/v1`.
 
-The kind of each model (chat, rerank, embedding, image, transcription, speech, video, isolation, depth, segmentation, ocr) comes from its files
+The kind of each model (chat, rerank, embedding, image, transcription, speech, video, isolation, separation, vad, depth, segmentation, ocr) comes from its files
 (fetching only the small configuration files of a repo id that is not in the cache yet), or the
 `kind` option. Models load on their first request, or all at start with `--preload`. A chat
 model runs up to `--parallel` requests at once (default 4, see [Concurrent
@@ -3085,7 +3087,7 @@ from loopback addresses. Every user of the machine is local too.
   `/v1/responses/input_tokens`, `/v1/messages`,
   `/v1/messages/count_tokens`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/perturbations`, `/v1/systemone`, `/v1/decide`,
   `/v1/images/generations`, `/v1/images/edits`, `/v1/images/depth`, `/v1/images/world`, `/v1/images/segment`, `/v1/audio/transcriptions`,
-  `/v1/audio/translations`, `/v1/audio/speech`, `/v1/audio/isolations`, `/v1/audio/separations`, `/v1/ocr`, `/v1/cua/act`, `/v1/videos`,
+  `/v1/audio/translations`, `/v1/audio/speech`, `/v1/audio/isolations`, `/v1/audio/separations`, `/v1/audio/segments`, `/v1/ocr`, `/v1/cua/act`, `/v1/videos`,
   `/v1/videos/generations`, `/v1/videos/depth`; `GET /v1/audio/voices`; the video jobs (`GET /v1/videos`, and `GET`,
   `POST`, `DELETE` under `/v1/videos/ID`).
 - Creation, retrieval and deletion of the key’s own [temporary files](files.md).
@@ -3707,7 +3709,7 @@ of the loader for the other kinds (Whisper `encoder` / `decoder` precision, Orph
 
 | Key | Meaning |
 |---|---|
-| `kind` | `chat`, `rerank`, `embedding`, `image`, `transcription`, `speech`, `video`, `isolation`, `depth`, `segmentation` or `ocr` (default: detected). An Orpheus checkpoint is detected as `speech` (a GGUF file by the `orpheus` in its name) and answers chat requests with a 400 that says so; `kind=chat` serves its Llama as a text model on the chat endpoints instead (checked with the Q4_K_M GGUF). A GGUF repository is named with its file, `org/name:QUANT`: without it the model's requests fail with the list of the repository's GGUF files |
+| `kind` | `chat`, `rerank`, `embedding`, `image`, `transcription`, `speech`, `video`, `isolation`, `separation`, `vad`, `depth`, `segmentation` or `ocr` (default: detected). An Orpheus checkpoint is detected as `speech` (a GGUF file by the `orpheus` in its name) and answers chat requests with a 400 that says so; `kind=chat` serves its Llama as a text model on the chat endpoints instead (checked with the Q4_K_M GGUF). A GGUF repository is named with its file, `org/name:QUANT`: without it the model's requests fail with the list of the repository's GGUF files |
 | `system` | system prompt when a request has none (default none; `default` for the CLI's prompt with the local date, weekday and time zone, the same all day; a conversation keeps the one of its first turn) |
 | `think` | thinking by default (`1`); requests override it |
 | `reasoning_effort` | the reasoning budget when a request sets none, for the models whose prompt says it: DeepSeek V4.1 a number from 1 to 100, `low`, `high` or `max`; DeepSeek V4 `max` |
