@@ -2807,15 +2807,19 @@ memory first within a type); `OXINFER_VULKAN_DEVICE=N` picks the device listed a
   chunks of up to 32 MiB. The CPU retains its interleaved copy. Other types and
   matrices with external scales use the host path.
 - **Routed GGUF experts.** Discrete GPUs try to keep experts resident for prompts
-  and generation. The GB10 uses those banks for batched prompts and runs the
-  selected experts on the CPU for decode. Both skip the upload on short one-shot
-  jobs as for whole decode steps below. The host picks the experts. One submission per layer computes
+  and generation. They skip the upload on short one-shot jobs as for whole decode
+  steps below. On the GB10, reusable engines, chat and servers use those banks
+  for batched prompts and run the selected experts on the CPU for decode.
+  Single-reply CLI jobs skip the upload on the GB10 at any reply length.
+  The host picks the experts. One submission per layer computes
   the gate and up products, activation, down product and weighted sum. Expert banks
   must fit the device's buffer and memory limits. Unsupported layers, streamed
   weights, expert neuron edits and active expert adapters keep their existing paths.
-  Set `OXINFER_VULKAN_MOE=0` to disable the resident banks or `1` to try them
-  for both prompt and decode, including on the GB10 or a short job. See
-  `--profile` for the number of expert submissions.
+  Set `OXINFER_VULKAN_MOE=0` to disable the resident banks, `prompt` to try them
+  for batched prompts only or `1` to try them for both prompt and decode.
+  These overrides also apply to single replies. See `--profile` for the number
+  of expert submissions and [Vulkan measurements](performance-vulkan.md#routed-gguf-models)
+  for throughput and startup costs.
 - **Generation.** For 1–15 tokens, `gemv.comp` assigns 32 lanes to a dot product and
   reduces their partial sums in f32. Each group computes eight rows for one token.
   The minimum resident matrix size defaults to 524,288 elements on discrete GPUs and

@@ -12,8 +12,8 @@ device. See [Vulkan](platforms.md#vulkan) for eligibility, fallback and memory u
 
 ## Routed GGUF models
 
-With resident GGUF weights, discrete GPUs and the NVIDIA GB10 try to
-upload each layer's expert projections once. The CPU chooses experts.
+With resident GGUF weights, oxinfer can upload each layer's expert
+projections once. The CPU chooses experts.
 One Vulkan submission computes the selected gate and up products, the
 activation, down products and weighted sum. Longer prompts can group
 tokens by expert in tiles of 32 tokens and 64 output rows. Short or
@@ -21,8 +21,16 @@ sparse batches use matrix-vector products instead.
 
 Each projection bank must fit in a single device buffer. A layer that
 doesn't fit keeps the host path. The CPU copy remains mapped. Inspect
-the expert submission count with `--profile`. See
-[platforms](platforms.md#vulkan) for limits and overrides.
+the expert submission count with `--profile`. Set `OXINFER_VULKAN_MOE`
+to `0` for CPU experts, `prompt` for batched prompts on the GPU or `1`
+for both prompts and decode on the GPU. These settings leave individual
+dense projections unchanged. See [platforms](platforms.md#vulkan) for
+limits and automatic selection.
+
+### Discrete GPUs
+
+Discrete GPUs try to keep experts resident for both prompts and decode
+unless a one-shot CLI job dumps logits or requests at most eight tokens.
 
 On a shared RTX 5080 with ten host threads, MiniCPM5-15B-A2.5B Q4_K_M
 gave the following median tokens/s with and without resident experts.
@@ -60,6 +68,40 @@ for banks in 0 1 1 0; do
 done
 OXINFER_ACT_PLANES=1 cargo run --profile ci --features gpu --example decode_kl -- \
   "$MODEL" tools/bench/corpus.txt 1536 --step 16 --device vulkan --gpu-prompt
+```
+
+### DGX Spark
+
+The GB10 shares memory with the CPU. A reusable engine, chat or server
+automatically uses the GPU for batched prompts and the CPU for expert
+decode. In a separate Qwen4 Q4_K_M run after a 256-token prompt, moving
+expert decode to the GPU reduced throughput from 24.45 to 21.48 tokens/s.
+
+On Qwen4-35B-A3B, the table compares CPU experts with GPU prompt experts.
+Both paths used the same Vulkan backend for dense projections and 20 host
+threads. Rates are medians in tokens/s across two runs per mode, each
+with two repetitions per length and 40 decode steps.
+
+| Weights | Prompt tokens | Prompt CPU | Prompt GPU | Decode after CPU prompt | Decode after GPU prompt |
+|---|---:|---:|---:|---:|---:|
+| UD-Q4_K_M | 32 | 117.31 | 114.89 | 24.34 | 23.91 |
+| UD-Q4_K_M | 256 | 228.53 | 287.37 | 24.32 | 23.39 |
+| GSQ-RCO IQ2_S | 32 | 106.38 | 113.17 | 24.74 | 24.62 |
+| GSQ-RCO IQ2_S | 256 | 205.44 | 296.89 | 24.20 | 24.06 |
+
+Including startup and weight uploads, the entire benchmark took longer
+with GPU prompt experts, from 15.93 to 18.62 seconds for Q4_K_M and
+16.19 to 16.68 seconds for IQ2_S. Single-reply CLI jobs therefore skip
+the upload on the GB10 by default. For a long prompt, use `prompt` to
+try the GPU explicitly.
+
+```sh
+for mode in 0 prompt prompt 0; do
+  OXINFER_VULKAN_MOE=$mode OXINFER_VULKAN_GEMV_MIN=33554432 \
+    PASS_PROMPT=1 PASS_DEVICE=vulkan PASS_DECODE=40 PASS_CHUNK=256 PASS_PROFILE=1 \
+    cargo run --profile ci --no-default-features --features gpu \
+    --example pass_bench -- "$MODEL" 20 32,256 2
+done
 ```
 
 ## GGUF shader specialization

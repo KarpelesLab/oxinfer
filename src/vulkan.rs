@@ -837,12 +837,17 @@ fn choose_steps(kind: u32, name: &str, mode: Option<&str>, limit: Option<usize>)
 }
 
 fn expert_policy(kind: u32, name: &str, mode: Option<&str>, limit: Option<usize>) -> (bool, bool) {
-    let enabled = choose_steps(kind, name, mode, limit);
+    if mode == Some("prompt") {
+        return (true, false);
+    }
     // GB10 uses one memory pool. Its CPU can read a few selected experts
-    // faster than submitting a whole layer, especially with Q4_K. Keep the
-    // batched prompt on the GPU, and allow an explicit override for both.
-    let prompt_only = kind == DEVICE_TYPE_INTEGRATED && name == "NVIDIA GB10" && mode != Some("1");
-    (enabled, enabled && !prompt_only)
+    // faster than submitting a whole layer, especially with Q4_K. The
+    // upload pays off over several prompts on a reusable backend.
+    if kind == DEVICE_TYPE_INTEGRATED && name == "NVIDIA GB10" && mode != Some("1") {
+        return (limit.is_none() && mode != Some("0"), false);
+    }
+    let enabled = choose_steps(kind, name, mode, limit);
+    (enabled, enabled)
 }
 
 /// A driver that declines a decode shader can still run the matrix kernels.
@@ -1981,10 +1986,13 @@ mod tests {
         let gb10 = |mode, limit| expert_policy(DEVICE_TYPE_INTEGRATED, "NVIDIA GB10", mode, limit);
         assert_eq!(gb10(None, None), (true, false));
         assert_eq!(gb10(None, Some(8)), (false, false));
+        assert_eq!(gb10(None, Some(128)), (false, false));
+        assert_eq!(gb10(Some("prompt"), Some(128)), (true, false));
         assert_eq!(gb10(Some("1"), Some(2)), (true, true));
         assert_eq!(gb10(Some("0"), None), (false, false));
         assert_eq!(expert_policy(DEVICE_TYPE_INTEGRATED, "other", None, None), (false, false));
         assert_eq!(expert_policy(DEVICE_TYPE_DISCRETE, "other", None, None), (true, true));
+        assert_eq!(expert_policy(DEVICE_TYPE_DISCRETE, "other", Some("prompt"), None), (true, false));
     }
 
     #[test]
