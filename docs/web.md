@@ -608,6 +608,33 @@ batch on a device with enough memory for the individual contexts. Check
 [session management](sessions.md) for the tradeoffs. If you already set
 a field here, leave that key out of the comma-separated options.
 
+**Drafts and verification** controls [speculative decoding](speculative-decoding.md).
+The engine default leaves model and device choices intact. To benchmark a
+workload, give the model two names under **Name and options**. Load one with
+**Plain decoding**, the other with **Prompt lookup only**, **Multi-token
+prediction (MTP)** or a compatible draft. Use **Compare replies** to check
+speed and text for the same prompt. Separate loads can require two copies of
+the weights. Compare sequentially in Chat if memory is limited.
+
+Use **Require a matching DSpark draft** only when a draft exists or the server
+may download one. **Choose a draft checkpoint** accepts a repository or a path
+on the selected member. Choose **Exact** verification to avoid changes from
+rounding in batched kernels. Prompt lookup can run by itself or alongside
+supported drafts. It proposes continuations from earlier in the conversation.
+
+**Prompt reuse** controls in-memory checkpoints and disk snapshots. The
+longest matching prefix can save work on later turns with some variation in
+output. A private disk directory can hold sensitive prompt data. On Unix the
+server can change its permissions to 0700. Its size limit applies to the whole
+directory. Use **Off** to disable disk snapshots for this model.
+
+For a streamed model, adjust the resident weights, read-ahead and expert
+cache, or try predicting experts. Compare the effect on throughput, storage
+reads and hits under **Server → Status**. The planning budget guides streaming
+decisions and leaves other allocations such as per-session context outside
+that budget. **Weight mapping and vision** can read mapped pages during load
+and select or disable the vision projector on compatible GGUF models.
+
 A loaded model joins the API's model list (`GET /v1/models`) under its name: what the GUI loads,
 other clients can use, and the memory budget unloads the least recently used idle models as
 `serve` does. A model loaded again with other options replaces the earlier one of that name.

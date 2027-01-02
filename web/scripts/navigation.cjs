@@ -428,6 +428,31 @@ async function smoke(page, url) {
   await setup.getByText(/must be between 0 and 95/).waitFor();
   assert.equal(await loadButton.isDisabled(), true);
   await setup.getByLabel('Decode time share').fill('85');
+  await setup.getByText('Drafts and verification', { exact: true }).click();
+  await setup.getByLabel('Speculative decoding').selectOption('file');
+  await setup.getByText(/Enter a draft checkpoint/).waitFor();
+  assert.ok(await loadButton.isDisabled());
+  await setup.getByLabel('Draft checkpoint', { exact: true }).fill('org/DSpark');
+  await setup.getByLabel('DSpark device').selectOption('cpu');
+  await setup.getByLabel('Draft length').fill('4');
+  await setup.getByRole('combobox', { name: 'Verification', exact: true }).selectOption('off');
+  await setup.getByRole('combobox', { name: 'Prompt lookup', exact: true }).selectOption('on');
+  await setup.getByLabel('Lookup length').fill('15');
+  await setup.getByText(/Lookup length must be between/).waitFor();
+  await setup.getByLabel('Lookup length').fill('8');
+  await setup.getByText('Prompt reuse', { exact: true }).click();
+  await setup.getByLabel('Reuse policy').selectOption('any');
+  await setup.getByLabel('Prompt checkpoints').fill('0');
+  await setup.getByLabel('Disk prompt cache').selectOption('dir');
+  assert.ok(await loadButton.isDisabled());
+  await setup.getByLabel('Private cache directory').fill('/opt/cache');
+  await setup.getByLabel('Disk cache limit').fill('2');
+  await setup.getByText('Weight mapping and vision', { exact: true }).click();
+  await setup.getByLabel('Vision projector').selectOption('none');
+  await setup.getByLabel('Predict next experts').selectOption('on');
+  await setup.getByLabel('Read-ahead').fill('256');
+  await setup.getByLabel('Weight mapping').selectOption('on');
+  await setup.getByLabel('Weight pages').selectOption('on');
   await setup.getByText('Name and options').click();
   await setup.getByLabel('Name clients use').fill('wide');
   await setup.getByLabel('Model options').fill('parallel=2');
@@ -438,6 +463,8 @@ async function smoke(page, url) {
   await Promise.all([page.waitForResponse('**/api/web/models/load'), loadButton.click()]);
   assert.deepEqual(load, { model: 'org/large', id: 'wide', options: {
     parallel: '16', max_batch: '16', kv_cache: 'f16', stream: 'on', expert_cache_mb: '512', prompt_share: '0.5', decode_share: '85', think: '1',
+    draft: 'org/DSpark', draft_device: 'cpu', draft_tokens: '4', fast_verify: 'off', lookup: 'on', lookup_tokens: '8',
+    prompt_reuse: 'any', prompt_checkpoints: '0', prompt_cache: '/opt/cache', prompt_cache_gb: '2', mmproj: 'none', expert_predict: 'on', prefetch_mb: '256', mmap: 'on', preload: 'on',
   } });
   await setup.getByRole('button', { name: 'Close' }).click();
   await page.setViewportSize({ width: 1280, height: 800 });
