@@ -8,7 +8,8 @@ import { computed, onUnmounted, ref } from 'vue';
 import { store, modelsOf } from '../lib/native.js';
 import FileSource from './FileSource.vue';
 import { mediaUrl, releaseUrl } from '../lib/files.js';
-import { startRecording, toWav, wavResult } from '../lib/audio.js';
+import { useRecorder } from '../lib/recorder.js';
+import { toWav, wavResult } from '../lib/audio.js';
 import ModelPicker from './ModelPicker.vue';
 
 const emit = defineEmits(['manage']);
@@ -20,38 +21,16 @@ const system = ref('');
 const reference = ref(null); // { blob, name }
 const maxReply = ref('');
 const seed = ref('');
-const recording = ref(null);
-const recSecs = ref(0);
-let recTimer = null;
 const pending = ref(null); // { blob, url, name }: the recording to send
 const working = ref(false);
 const error = ref('');
 const turns = ref([]); // { user: {text, url}, reply: {text, url, secs, duration} }
 
-async function record() {
-  error.value = '';
-  try {
-    recording.value = await startRecording();
-    const t0 = performance.now();
-    recSecs.value = 0;
-    recTimer = setInterval(() => (recSecs.value = (performance.now() - t0) / 1e3), 200);
-  } catch (e) {
-    error.value = e.message || String(e);
-  }
-}
-
-async function stopRecording() {
-  clearInterval(recTimer);
-  const r = recording.value;
-  recording.value = null;
-  try {
-    setPending(await r.stop(), 'recording.wav');
-  } catch (e) {
-    error.value = `The recording could not be read (${e.message || e}).`;
-  }
-}
+const { recording, preparing, recSecs, record, stopRecording, cancel } = useRecorder(error, (blob) =>
+  setPending(blob, 'recording.wav'));
 
 function setPending(blob, name) {
+  cancel();
   releaseUrl(pending.value?.url);
   pending.value = blob ? { blob, name, url: mediaUrl(blob) } : null;
 }
@@ -80,7 +59,7 @@ async function onReference(e) {
 
 let controller;
 
-const canSend = computed(() => model.value && !working.value && !recording.value && (pending.value || (family.value === 'lfm3_omni' && text.value.trim())));
+const canSend = computed(() => model.value && !working.value && !recording.value && !preparing.value && (pending.value || (family.value === 'lfm3_omni' && text.value.trim())));
 
 async function send() {
   if (!canSend.value) return;
@@ -126,8 +105,6 @@ async function send() {
 onUnmounted(() => {
   controller?.abort();
   releaseUrl(pending.value?.url);
-  clearInterval(recTimer);
-  recording.value?.cancel();
   for (const t of turns.value) {
     releaseUrl(t.user.url);
     releaseUrl(t.reply.url);
@@ -161,7 +138,11 @@ onUnmounted(() => {
       <div class="stack">
         <h2>Say something</h2>
         <div class="row">
-          <button v-if="!recording" type="button" class="quiet" :disabled="working" @click="record">Record</button>
+          <template v-if="preparing">
+            <span role="status" class="hint">{{ preparing }}</span>
+            <button type="button" class="link" @click="cancel">Cancel recording</button>
+          </template>
+          <button v-else-if="!recording" type="button" class="quiet" :disabled="working" @click="record">Record</button>
           <button v-else type="button" class="primary rec" @click="stopRecording">Stop recording ({{ recSecs.toFixed(0) }} s)</button>
           <label class="quiet file">Choose a file <input type="file" accept="audio/*,video/*" :disabled="working" data-testid="voice-file" @change="onFile" /></label>
         </div>

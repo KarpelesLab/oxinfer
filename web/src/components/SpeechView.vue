@@ -16,28 +16,30 @@ const model = computed({ get: () => store.chosen.speech || '', set: (v) => (stor
 const voices = ref(null); // { data: [{id, name, label, language}], default, accepts_any, note }
 const voicesError = ref('');
 const voicesLoading = ref(false);
-let voicesFor = '';
+let voiceRequest;
 
 async function loadVoices() {
+  voiceRequest?.abort();
   const m = model.value;
-  if (!m || voicesFor === m) return;
-  voicesFor = m;
   voices.value = null;
   voicesError.value = '';
-  voicesLoading.value = true;
+  voicesLoading.value = !!m;
+  if (!m) return;
+  voiceRequest = new AbortController();
+  const { signal } = voiceRequest;
   try {
-    const v = await store.api.get(`v1/audio/voices?model=${encodeURIComponent(m)}`);
-    if (voicesFor !== m) return;
+    const v = await store.api.get(`v1/audio/voices?model=${encodeURIComponent(m)}`, { signal });
+    if (signal.aborted) return;
     voices.value = v;
     if (voice.value && !v.data.some((x) => x.id === voice.value) && !v.accepts_any) voice.value = '';
   } catch (e) {
-    if (voicesFor !== m) return;
-    voicesError.value = e.message;
-    voicesFor = '';
+    if (!signal.aborted) voicesError.value = e.message;
+  } finally {
+    if (!signal.aborted) voicesLoading.value = false;
   }
-  voicesLoading.value = false;
 }
 watch(model, loadVoices, { immediate: true });
+
 function voiceLabel(v) {
   const extra = [v.language, v.label && v.label !== v.name ? v.label : '', v.description].filter(Boolean).join(', ');
   return extra ? `${v.name} (${extra})` : v.name;
@@ -97,6 +99,7 @@ function clearClips() {
 
 watch(model, () => {
   controller?.abort();
+  voice.value = error.value = '';
   samples.value = [];
   sound.value = false;
   pauses.value = true;
@@ -189,6 +192,7 @@ function onKey(e) {
 }
 
 onUnmounted(() => {
+  voiceRequest?.abort();
   controller?.abort();
   clearClips();
 });
@@ -239,7 +243,7 @@ onUnmounted(() => {
         </template>
         <p v-if="voicesLoading && !small" class="hint" role="status">Loading the model to list its voices…</p>
         <p v-else-if="voices && !small" class="hint">{{ voices.data.length }} voice{{ voices.data.length === 1 ? '' : 's' }}<template v-if="voices.note">: {{ voices.note }}</template>.</p>
-        <p v-if="voicesError" class="error" role="alert">Voices: {{ voicesError }}</p>
+        <p v-if="voicesError" class="error" role="alert">{{ voicesError }} <button type="button" class="link" @click="loadVoices">Retry voices</button></p>
         <label class="inline">Temperature <input v-model="sampling.temperature" class="num" type="number" min="0" max="2" step="0.1" placeholder="default" /></label>
         <label class="inline">Top-p <input v-model="sampling.top_p" class="num" type="number" min="0.05" max="1" step="0.05" placeholder="default" /></label>
         <label v-if="small || ['zonos', 'drama', 'arktts'].includes(voices?.family)" class="inline">Top-k <input v-model="sampling.top_k" class="num" type="number" min="1" placeholder="default" /></label>

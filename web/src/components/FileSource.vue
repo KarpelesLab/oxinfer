@@ -1,6 +1,6 @@
 <script setup>
 // A file from this tab, chosen without reading the bytes back into the browser.
-import { computed, inject, ref, onActivated, onMounted, onBeforeUnmount } from 'vue';
+import { computed, inject, ref, onActivated, onMounted, onBeforeUnmount, onDeactivated, watch } from 'vue';
 import { store, fmtBytes } from '../lib/native.js';
 import { expired, linkExpired } from '../lib/files.js';
 const props = defineProps({ target: String, accept: String, label: { type: String, default: 'Use temporary file' } });
@@ -22,18 +22,33 @@ onMounted(receive);
 onActivated(receive);
 
 const error = ref('');
-const controller = new AbortController();
-onBeforeUnmount(() => controller.abort());
+let controller;
+const pending = ref(false);
+function cancel() {
+  controller?.abort();
+  pending.value = false;
+  error.value = '';
+}
+onBeforeUnmount(cancel);
+onDeactivated(cancel);
+watch(() => [props.target, props.accept], cancel);
+defineExpose({ cancel });
+
 async function pick(event) {
   const file = files.value.find((f) => f.file_id === event.target.value);
   event.target.value = '';
-  error.value = '';
-  if (!file) return;
+  cancel();
+  if (!file || expired(file)) return;
+  controller = new AbortController();
+  const { signal } = controller;
+  pending.value = linkExpired(file);
   try {
-    const item = linkExpired(file) ? await store.api.files.lookup(file.file_id, controller.signal) : file;
-    if (!controller.signal.aborted) emit('pick', item);
+    const item = pending.value ? await store.api.files.lookup(file.file_id, signal) : file;
+    if (!signal.aborted) emit('pick', item);
   } catch (e) {
-    if (!controller.signal.aborted) error.value = e.message;
+    if (!signal.aborted) error.value = e.message;
+  } finally {
+    if (!signal.aborted) pending.value = false;
   }
 }
 </script>
@@ -43,6 +58,7 @@ async function pick(event) {
     <option value="">{{ label }}…</option>
     <option v-for="f in files" :key="f.file_id" :value="f.file_id">{{ f.name }} · {{ fmtBytes(f.size) }} · {{ f.file_id.slice(-8) }}</option>
   </select>
+  <span v-if="pending" class="hint" role="status">Refreshing file link…</span>
   <span v-if="error" role="alert" class="error">{{ error }}</span>
 </template>
 

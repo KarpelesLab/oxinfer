@@ -6,7 +6,7 @@ import { appendMedia, mediaUrl, releaseUrl } from '../lib/files.js';
 // Transcription, translation and GigaAM emotion classification share the audio upload.
 import { computed, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { modelsOf, store } from '../lib/native.js';
-import { startRecording } from '../lib/audio.js';
+import { useRecorder } from '../lib/recorder.js';
 import ModelPicker from './ModelPicker.vue';
 
 const emit = defineEmits(['manage']);
@@ -30,13 +30,10 @@ const prompt = ref('');
 const temperature = ref(0);
 const beam = ref('');
 const audio = ref(null); // { blob, url, name }
-const recording = ref(null);
-const recSecs = ref(0);
 const request = shallowRef(null);
 const error = ref('');
 const result = shallowRef(null);
 const scores = computed(() => Object.entries(result.value?.emotions || {}).sort((a, b) => b[1] - a[1]));
-let recTimer = null;
 
 function clear() {
   request.value?.abort();
@@ -56,35 +53,16 @@ function pickFile(e) {
 }
 
 function setAudio(blob, name) {
+  cancel();
   if (audio.value) releaseUrl(audio.value.url);
   audio.value = { blob, name, url: mediaUrl(blob) };
 }
 
-async function record() {
-  error.value = '';
-  try {
-    recording.value = await startRecording();
-    recSecs.value = 0;
-    const t0 = Date.now();
-    recTimer = setInterval(() => (recSecs.value = (Date.now() - t0) / 1e3), 200);
-  } catch (e) {
-    error.value = e.message || String(e);
-  }
-}
-
-async function stopRecording() {
-  clearInterval(recTimer);
-  const r = recording.value;
-  recording.value = null;
-  try {
-    setAudio(await r.stop(), `recording-${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.wav`);
-  } catch (e) {
-    error.value = `The recording could not be read (${e.message || e}).`;
-  }
-}
+const { recording, preparing, recSecs, record, stopRecording, cancel } = useRecorder(error, (blob) =>
+  setAudio(blob, `recording-${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.wav`));
 
 async function run() {
-  if (!audio.value || !model.value || recording.value || request.value) return;
+  if (!audio.value || !model.value || recording.value || preparing.value || request.value) return;
   clear();
   request.value = new AbortController();
   const { signal } = request.value;
@@ -152,8 +130,6 @@ function download() {
 onUnmounted(() => {
   clear();
   if (audio.value) releaseUrl(audio.value.url);
-  clearInterval(recTimer);
-  recording.value?.cancel();
 });
 </script>
 
@@ -204,7 +180,11 @@ onUnmounted(() => {
         <div class="row-actions wrap">
           <label class="quiet as-button">Choose a file…<input class="sr-only" type="file" accept="audio/*,video/*" @change="pickFile" /></label>
           <FileSource target="transcription" accept="audio,video" @pick="setAudio($event, $event.name)" />
-          <button v-if="!recording" type="button" class="quiet" @click="record">Record</button>
+          <template v-if="preparing">
+            <span role="status" class="hint">{{ preparing }}</span>
+            <button type="button" class="link" @click="cancel">Cancel recording</button>
+          </template>
+          <button v-else-if="!recording" type="button" class="quiet" @click="record">Record</button>
           <button v-else type="button" class="primary rec" @click="stopRecording">Stop recording ({{ recSecs.toFixed(0) }} s)</button>
         </div>
         <p v-if="!audio && !recording" class="empty">Choose an audio or video file, or record from the microphone.</p>
@@ -214,7 +194,7 @@ onUnmounted(() => {
         </template>
         <div>
           <button v-if="request" type="button" class="quiet" @click="clear">Cancel</button>
-          <button v-else type="button" class="primary" :disabled="!audio || !model || !!recording" @click="run">{{ classify ? 'Classify emotion' : task === 'translate' ? 'Translate' : 'Transcribe' }}</button>
+          <button v-else type="button" class="primary" :disabled="!audio || !model || !!recording || !!preparing" @click="run">{{ classify ? 'Classify emotion' : task === 'translate' ? 'Translate' : 'Transcribe' }}</button>
         </div>
         <p v-if="!model" class="hint">Choose a speech model such as openai/whisper-small or an emotion model such as gigaam:emo.</p>
         <p v-if="error" class="error" role="alert">{{ error }}</p>

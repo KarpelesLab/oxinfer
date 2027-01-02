@@ -5,33 +5,41 @@ import { appendMedia } from './files.js';
 import { decodeBase64 } from './binary.js';
 
 /// Starts recording; resolves to { stop(): Promise<Blob WAV>, cancel() }.
-export async function startRecording() {
+export async function startRecording(signal) {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error(window.isSecureContext ? 'This browser cannot record audio.' : 'Recording needs a secure page: open the GUI at http://localhost or over HTTPS.');
   }
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
-  const rec = new MediaRecorder(stream);
-  const chunks = [];
-  rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
-  rec.start(250);
   const end = () => stream.getTracks().forEach((t) => t.stop());
+  let rec;
+  const chunks = [];
+  try {
+    signal?.throwIfAborted();
+    rec = new MediaRecorder(stream);
+    rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+    rec.start(250);
+  } catch (e) {
+    end();
+    throw e;
+  }
+  function finish() {
+    try {
+      if (rec.state !== 'inactive') rec.stop();
+    } finally {
+      end();
+    }
+  }
   return {
     stop: () =>
       new Promise((resolve, reject) => {
-        rec.onstop = async () => {
+        rec.onstop = () => resolve(toWav(new Blob(chunks, { type: rec.mimeType })));
+        rec.onerror = (e) => reject(e.error || new Error('Recording failed.'));
+        if (rec.state === 'inactive') {
           end();
-          try {
-            resolve(await toWav(new Blob(chunks, { type: rec.mimeType })));
-          } catch (e) {
-            reject(e);
-          }
-        };
-        rec.stop();
+          reject(new Error('The microphone stopped recording.'));
+        } else finish();
       }),
-    cancel() {
-      rec.onstop = end;
-      rec.stop();
-    },
+    cancel: finish,
   };
 }
 

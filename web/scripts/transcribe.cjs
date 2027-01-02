@@ -90,6 +90,31 @@ async function smoke(page, url) {
   release();
   await button('Translate').waitFor();
   assert.equal(await page.locator('#stt-out-h').count(), 0);
+  // A permission prompt can outlive the request. Its late stream
+  // must be stopped without ever starting the recorder.
+  await page.evaluate(() => {
+    window.mic = { stops: 0, starts: 0 };
+    Object.defineProperty(navigator, 'mediaDevices', { value: {
+      getUserMedia: () => new Promise(resolve => {
+        mic.allow = () => resolve({ getTracks: () => [{ stop: () => mic.stops++ }] });
+      }),
+    } });
+    window.MediaRecorder = class {
+      start() { mic.starts++; this.state = 'recording'; }
+      stop() { this.state = 'inactive'; }
+    };
+  });
+  await button('Record').click();
+  await button('Cancel recording').click();
+  await page.evaluate(() => mic.allow());
+  await page.waitForFunction(() => mic.stops === 1);
+  assert.equal(await page.evaluate(() => mic.starts), 0);
+  await button('Record').click();
+  await page.evaluate(() => mic.allow());
+  await page.getByRole('button', { name: /^Stop recording/ }).waitFor();
+  await page.getByRole('link', { name: 'Chat', exact: true }).click();
+  await page.waitForFunction(() => mic.stops === 2);
+  assert.equal(await page.evaluate(() => mic.starts), 1);
   assert.deepEqual(errors, []);
 }
 
