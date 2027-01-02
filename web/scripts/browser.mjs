@@ -274,6 +274,49 @@ for (const stop of [true, false]) {
   restore();
   assert.deepEqual(http.messages, history);
 }
+// Coalesce display updates only. Keep all content and timing, including
+// the tail after the last frame on a cancelled request.
+for (const stopped of [false, true]) {
+  const frames = new Map();
+  const updates = [];
+  let index = 0;
+  globalThis.requestAnimationFrame = callback => {
+    const id = index++;
+    frames.set(id, callback);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = id => frames.delete(id);
+  try {
+    const chat = new HttpChat({
+      async chatStream(_, hooks, signal) {
+        const emit = (content, reasoning = '') => hooks.delta({ content, reasoning });
+        emit('', 'Thinking');
+        for (let i = 0; i < 2000; i++) emit('x');
+        assert.deepEqual(updates, [['', 'Thinking']]);
+        assert.equal(frames.size, 1);
+        frames.get(0)();
+        frames.delete(0);
+        emit(' end');
+        if (stopped) {
+          chat.stop();
+          signal.throwIfAborted();
+        }
+        return { toolCalls: [], finish: 'stop' };
+      },
+    }, 'model');
+    const result = await chat.send('hello', {}, { onText: (...args) => updates.push(args) });
+    assert.equal(result.stopped, stopped);
+    assert.equal(result.tokens, 2002);
+    assert.equal(frames.size, 0);
+    assert.equal(updates.length, 3);
+    assert.deepEqual(updates[1], ['x'.repeat(2000), 'Thinking']);
+    assert.deepEqual(updates[2], ['x'.repeat(2000) + ' end', 'Thinking']);
+    assert.equal(chat.messages.at(-1).content, updates[2][0]);
+  } finally {
+    delete globalThis.requestAnimationFrame;
+    delete globalThis.cancelAnimationFrame;
+  }
+}
 // A non-streaming request has no partial message to retain on cancel.
 {
   const chat = new HttpChat({

@@ -88,6 +88,33 @@ function fmtStage(p) {
   }
 }
 
+// Keep the first token immediate. For a burst of small network chunks,
+// show only the latest accumulated text per display frame. Flush before
+// tool calls, completion or cancellation, even in a background tab.
+function repaint(render) {
+  let first = true;
+  let frame;
+  return {
+    request() {
+      if (first || typeof requestAnimationFrame !== 'function') {
+        first = false;
+        render();
+      } else {
+        frame ??= requestAnimationFrame(() => {
+          frame = undefined;
+          render();
+        });
+      }
+    },
+    flush() {
+      if (frame == null) return;
+      cancelAnimationFrame(frame);
+      frame = undefined;
+      render();
+    },
+  };
+}
+
 // Token IDs are available on complete replies. Normalize the message
 // into the same shape as a streamed reply, keeping IDs out of history.
 async function chatWithIds(api, body, hooks, signal) {
@@ -225,16 +252,21 @@ export class HttpChat {
           hooks.onText(content, reasoning);
         } else {
           pending = true;
-          r = await this.api.chatStream(body, {
-            progress: (p) => hooks.onStage?.(fmtStage(p)),
-            delta: (d) => {
-              if (!firstAt) firstAt = performance.now();
-              content += d.content;
-              reasoning += d.reasoning;
-              tokens++;
-              hooks.onText(content, reasoning);
-            },
-          }, this.ctl.signal);
+          const paint = repaint(() => hooks.onText(content, reasoning));
+          try {
+            r = await this.api.chatStream(body, {
+              progress: (p) => hooks.onStage?.(fmtStage(p)),
+              delta: (d) => {
+                if (!firstAt) firstAt = performance.now();
+                content += d.content;
+                reasoning += d.reasoning;
+                tokens++;
+                paint.request();
+              },
+            }, this.ctl.signal);
+          } finally {
+            paint.flush();
+          }
         }
         pending = false;
         finish = r.finish;
