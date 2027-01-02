@@ -4364,9 +4364,9 @@ struct MmaQuant {
 // copied while the warps use the other. Each warp handles one block
 // from each of four superblocks. Its four partial sums stay separate
 // across the width of the matrix, preserving the original reduction.
-template <int K, int GROUPS>
+template <int K, int GROUPS, bool PLANES = false>
 __device__ __forceinline__ void mvqm(const W& w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys,
-                                       u32 mode, u32 bx, u32 nt) {
+                                       u32 mode, u32 bx, u32 nt, u64 qs = 0, u64 ds = 0) {
     constexpr u32 SB = mv_sb<K>(), RB = 4 * SB;
     __shared__ __align__(16) u8 sm[2][16][RB];
     u32 tid = threadIdx.x, warp = tid >> 5, g = (tid >> 2) & 7, q = tid & 3;
@@ -4397,21 +4397,46 @@ __device__ __forceinline__ void mvqm(const W& w, const u8* xq, const float2* xd,
             h1.load(sm[c & 1][g + 8] + j * SB, warp, q);
 #pragma unroll
             for (u32 group = 0; group < GROUPS; group++) {
-                const u32* v = (const u32*)(xq + (u64)min(group * 8 + g, nt - 1) * n_in + b * 32) + q;
-                int z[4];
-                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
-                             : "=r"(z[0]), "=r"(z[1]), "=r"(z[2]), "=r"(z[3])
-                             : "r"(h0.lo), "r"(h1.lo), "r"(h0.hi), "r"(h1.hi), "r"(v[0]), "r"(v[4]), "r"(0));
+                // mvqt_body adds the planes of each 32-value block before
+                // adding that result to the lane's running sum.
+                float sum[4] = {};
 #pragma unroll
-                for (int k = 0; k < 4; k++) {
-                    u32 t = min(group * 8 + 2 * q + (k & 1), nt - 1);
-                    a[group][j][k] += (k < 2 ? h0 : h1).dot(xd[(u64)t * nb + b], z[k]);
+                for (int pl = 0; pl < (PLANES ? MQ_PLANES : 1); pl++) {
+                    const u32* v = (const u32*)(xq + (u64)pl * qs + (u64)min(group * 8 + g, nt - 1) * n_in + b * 32) + q;
+                    int z[4];
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+                                 : "=r"(z[0]), "=r"(z[1]), "=r"(z[2]), "=r"(z[3])
+                                 : "r"(h0.lo), "r"(h1.lo), "r"(h0.hi), "r"(h1.hi), "r"(v[0]), "r"(v[4]), "r"(0));
+#pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        u32 t = min(group * 8 + 2 * q + (k & 1), nt - 1);
+                        float dot = (k < 2 ? h0 : h1).dot(xd[(u64)pl * ds + (u64)t * nb + b], z[k]);
+                        if constexpr (PLANES) sum[k] = pl == 0 ? dot : __fadd_rn(sum[k], dot);
+                        else a[group][j][k] += dot;
+                    }
+                }
+                if constexpr (PLANES) {
+#pragma unroll
+                    for (int k = 0; k < 4; k++) a[group][j][k] = __fadd_rn(a[group][j][k], sum[k]);
                 }
             }
         }
         __syncthreads();
     }
-    mma_rows_finish<true>(w, y, n_out, ys, mode, row, nt, a, (float*)sm);
+    mma_rows_finish<!PLANES>(w, y, n_out, ys, mode, row, nt, a, (float*)sm);
+}
+
+template <int K, int GROUPS, bool PLANES = false>
+__device__ __forceinline__ void mvqm3(const W& w0, const W& w1, const W& w2, const u8* xq, const float2* xd, float* y0, float* y1,
+                                       float* y2, u32 n_in, u32 n0, u32 n1, u32 n2, u32 ys0, u32 ys1, u32 ys2, u32 nt,
+                                       u64 qs = 0, u64 ds = 0) {
+    u32 b0 = (n0 + 15) / 16, b1 = (n1 + 15) / 16, b = blockIdx.x;
+    if (b < b0)
+        mvqm<K, GROUPS, PLANES>(w0, xq, xd, y0, n_in, n0, ys0, 0, b, nt, qs, ds);
+    else if (b < b0 + b1)
+        mvqm<K, GROUPS, PLANES>(w1, xq, xd, y1, n_in, n1, ys1, 0, b - b0, nt, qs, ds);
+    else
+        mvqm<K, GROUPS, PLANES>(w2, xq, xd, y2, n_in, n2, ys2, 0, b - b0 - b1, nt, qs, ds);
 }
 
 #define WIDE_MMA_ROWS(K, T) \
@@ -4422,12 +4447,21 @@ extern "C" __global__ void __launch_bounds__(256) \
 extern "C" __global__ void __launch_bounds__(256) \
     mvq3m##T##_##K(W w0, W w1, W w2, const u8* xq, const float2* xd, float* y0, float* y1, float* y2, \
                u32 n_in, u32 n0, u32 n1, u32 n2, u32 ys0, u32 ys1, u32 ys2, u32 nt) { \
-    u32 b0 = (n0 + 15) / 16, b1 = (n1 + 15) / 16, b = blockIdx.x; \
-    if (b < b0) mvqm<K, T / 8>(w0, xq, xd, y0, n_in, n0, ys0, 0, b, nt); \
-    else if (b < b0 + b1) mvqm<K, T / 8>(w1, xq, xd, y1, n_in, n1, ys1, 0, b - b0, nt); \
-    else mvqm<K, T / 8>(w2, xq, xd, y2, n_in, n2, ys2, 0, b - b0 - b1, nt); \
+    mvqm3<K, T / 8>(w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, ys0, ys1, ys2, nt); \
 }
-#define WIDE_MMA(K) WIDE_MMA_ROWS(K, 16) WIDE_MMA_ROWS(K, 32)
+#define WIDE_MMA_PLANES(K, T, G) \
+extern "C" __global__ void __launch_bounds__(256) \
+    mvqsm##T##_##K(W w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 mode, \
+                   u32 np, u64 qs, u64 ds, u32 nt) { \
+    mvqm<K, G, true>(w, xq, xd, y, n_in, n_out, ys, mode, blockIdx.x, nt, qs, ds); \
+} \
+extern "C" __global__ void __launch_bounds__(256) \
+    mvq3sm##T##_##K(W w0, W w1, W w2, const u8* xq, const float2* xd, float* y0, float* y1, float* y2, \
+               u32 n_in, u32 n0, u32 n1, u32 n2, u32 ys0, u32 ys1, u32 ys2, u32 np, u64 qs, u64 ds, u32 nt) { \
+    mvqm3<K, G, true>(w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, ys0, ys1, ys2, nt, qs, ds); \
+}
+#define WIDE_MMA(K) WIDE_MMA_ROWS(K, 16) WIDE_MMA_ROWS(K, 32) \
+    WIDE_MMA_PLANES(K, , 1) WIDE_MMA_PLANES(K, 16, 2) WIDE_MMA_PLANES(K, 32, 4)
 #else
 #define WIDE_MMA(K)
 #endif

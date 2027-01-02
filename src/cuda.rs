@@ -1498,10 +1498,9 @@ pub(crate) fn f4t_rows() -> (u32, u32) {
     })
 }
 
-/// From how many tokens the sweeps of NVFP4 and GB10's Q8_0 in planes (other than
-/// pairs) take their integer sums from the tensor cores (`mvqs_mma` and `q8_mma` in
-/// `inkling_cuda.cu`, 0: never): each block's value
-/// and each row's sums the one-row kernel's operations in its order, so the same bits.
+/// Minimum tokens for tensor-core sweeps of NVFP4 and GB10's Q8_0, Q4_K, Q5_K and
+/// IQ4_XS in planes, excluding pairs. Each block's dot product and each row's sum
+/// match the operations and order of the one-row kernel.
 /// `OXINFER_CUDA_PLANES_MMA=N` sets it (`0` keeps the dp4a sweeps).
 pub(crate) fn mvqs_mma_min() -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -1659,11 +1658,11 @@ struct GgKernels {
     /// ([`mvqs_mma_min`], 0: none): `mvqsm_K`, `mvq3sm_K` in place of
     /// `mvqst_K`, `mvq3st_K` ([`Self::mvqst_pick`]).
     pub(crate) mvqst_mma: u32,
-    /// The Q8_0 tensor-core kernels require three planes and aligned weights.
-    pub(crate) mvqsm_q8: bool,
+    /// The GB10 tensor-core kernels for residuals require three planes and aligned weights.
+    pub(crate) mvqsm_gb10: bool,
     pub(crate) mvqsm: *mut c_void,
     pub(crate) mvq3sm: *mut c_void,
-    /// Q8_0 tensor-core sweeps over two or four groups of eight tokens.
+    /// GB10 tensor-core sweeps over two or four groups of eight tokens.
     mvqsm16: *mut c_void,
     mvq3sm16: *mut c_void,
     mvqsm32: *mut c_void,
@@ -1782,12 +1781,12 @@ impl GgKernels {
         .then_some(f)
     }
 
-    /// A GB10 Q8_0 tile copies 32 blocks of each row in aligned pieces of 16 bytes.
-    fn q8_mma(&self, np: u32, n_in: u32, w: &[Wg]) -> bool {
-        self.mvqsm_q8 && np == 3 && (1024..=8192).contains(&n_in) && n_in.is_multiple_of(1024) && w.iter().all(|v| (v.q | v.rb) & 15 == 0)
+    /// A GB10 tile copies 32 blocks of each row in aligned pieces of 16 bytes.
+    fn plane_mma(&self, np: u32, n_in: u32, w: &[Wg]) -> bool {
+        self.mvqsm_gb10 && np == 3 && (1024..=8192).contains(&n_in) && n_in.is_multiple_of(1024) && w.iter().all(|v| (v.q | v.rb) & 15 == 0)
     }
 
-    /// Only the wider Q8_0 kernels can take more than MVQT rows.
+    /// Only the wider GB10 kernels can take more than MVQT rows.
     /// All other sweeps, including gate/up pairs, keep the original bound.
     fn mvqst_step(&self, t: u32, np: u32, n_in: u32, w: &[Wg]) -> u32 {
         let (wide, widest) = if w.len() == 3 {
@@ -1795,7 +1794,7 @@ impl GgKernels {
         } else {
             (self.mvqsm16, self.mvqsm32)
         };
-        if t <= MVQT || wide.is_null() || !(1..=MVQT).contains(&self.mvqst_mma) || !self.q8_mma(np, n_in, w) {
+        if t <= MVQT || wide.is_null() || !(1..=MVQT).contains(&self.mvqst_mma) || !self.plane_mma(np, n_in, w) {
             MVQT
         } else if t > 2 * MVQT && !widest.is_null() {
             4 * MVQT
@@ -1817,11 +1816,11 @@ impl GgKernels {
         }
         let m = if three { self.mvq3sm } else { self.mvqsm };
         if self.mvqst_mma > 0 && nt >= self.mvqst_mma && !m.is_null() {
-            if !self.mvqsm_q8 {
+            if !self.mvqsm_gb10 {
                 // NVFP4. The kernel itself checks its operands' alignment.
                 return (m, mvqs_mma_rows(), 256);
             }
-            if self.q8_mma(np, n_in, w) {
+            if self.plane_mma(np, n_in, w) {
                 return (m, 16, 256);
             }
         }
@@ -3181,21 +3180,29 @@ impl CudaBackend {
                     }
                 };
                 let wide_mma = |kernel: &str| if mvqm16_min == 0 { std::ptr::null_mut() } else { wide(kernel) };
-                let gb10 = id == crate::ggml::GgmlType::Q8_0 as u32 && self.sm == (12, 1) && self.integrated;
-                let mma = if gb10 && mvqt_rows(id) == 1 {
+                let gb10 = self.sm == (12, 1) && self.integrated;
+                let q8_0 = id == crate::ggml::GgmlType::Q8_0 as u32;
+                let gb10_planes = gb10 && (q8_0 || mvqm16_min > 0);
+                let mma = if gb10_planes && mvqt_rows(id) == 1 {
                     mvqs_mma_min().min(MVQT + 1)
                 } else {
                     mvqst_mma(id)
                 };
+                let plane_sweep = |kernel: &str| {
+                    (gb10_planes && mma > 0)
+                        .then(|| get(format!("{kernel}_{id}")))
+                        .flatten()
+                        .unwrap_or(std::ptr::null_mut())
+                };
                 let gb10_q8 = |kernel: &str| {
-                    if gb10 {
+                    if gb10 && q8_0 {
                         self.module_kernel(module, kernel).unwrap_or(std::ptr::null_mut())
                     } else {
                         std::ptr::null_mut()
                     }
                 };
                 let gb10_expert = |supported, kernel: &str| {
-                    if self.sm == (12, 1) && self.integrated && supported {
+                    if gb10 && supported {
                         self.module_kernel(module, kernel).unwrap_or(std::ptr::null_mut())
                     } else {
                         std::ptr::null_mut()
@@ -3243,11 +3250,11 @@ impl CudaBackend {
                     mvft_on: false,
                     mvqt_rows: mvqt_rows(id),
                     mvqst_mma: mma,
-                    mvqsm_q8: gb10,
-                    mvqsm16: gb10_q8("mvqsm16_8"),
-                    mvq3sm16: gb10_q8("mvq3sm16_8"),
-                    mvqsm32: gb10_q8("mvqsm32_8"),
-                    mvq3sm32: gb10_q8("mvq3sm32_8"),
+                    mvqsm_gb10: gb10_planes,
+                    mvqsm16: plane_sweep("mvqsm16"),
+                    mvq3sm16: plane_sweep("mvq3sm16"),
+                    mvqsm32: plane_sweep("mvqsm32"),
+                    mvq3sm32: plane_sweep("mvq3sm32"),
                     mvqsm: (q8 && mma > 0)
                         .then(|| get(format!("mvqsm_{id}")))
                         .flatten()
@@ -14312,6 +14319,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn gb10_k_plane_sweeps_match_rows() {
+        use crate::ggml::GgmlType::*;
+        let Some(be) = backend() else { return };
+        if be.sm != (12, 1) || !be.integrated {
+            return;
+        }
+        assert!(be.bind());
+        for kind in [Q4_K, Q5_K, IQ4_XS] {
+            for (n_in, t) in [(1536, 11), (2048, 8), (2048, 9), (2048, 16), (4096, 17), (2048, 32), (3072, 39)] {
+                plane_sweeps(&be, kind, n_in, t);
+            }
+        }
+    }
+
     fn plane_sweeps(be: &CudaBackend, kind: crate::ggml::GgmlType, n_in: usize, t: usize) {
         use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
         let ns = [100usize, 24, 40];
@@ -14385,7 +14407,7 @@ mod tests {
                 &ds as *const _ as *mut c_void,
             ];
             assert!(be.launch(k.dq8_p, ((ni / 32).div_ceil(8), tt), 256, &mut a));
-            // A grid row per token (sweep false) or sweeps of up to 8 or 16 tokens; `three`: the
+            // A grid row per token (sweep false) or sweeps of up to 8, 16 or 32 tokens; `three`: the
             // three matrices in one launch (`mvq3s` / `mvq3st`), else the first alone.
             let run = |sweep: bool, three: bool, mode: u32| -> Vec<f32> {
                 assert!(be.htod(dy, &y0));
