@@ -1,6 +1,7 @@
 <script setup>
 import SettingsPanel from './SettingsPanel.vue';
 import { computed, inject, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
+import { readCompletion } from '../lib/completion.js';
 import { store } from '../lib/native.js';
 import ModelPicker from './ModelPicker.vue';
 import TokenList from './TokenList.vue';
@@ -34,6 +35,11 @@ const fields = [
   ['seed', 'Seed'], ['logprobs', 'Top log probabilities', 0, 20],
 ];
 const stop = ref('');
+const live = ref(false);
+const canStream = computed(() => !batch.value && (settings.value.n === 1 || settings.value.n === ''));
+const streaming = ref(false);
+const preview = ref('');
+const stage = ref('');
 const working = ref(false);
 const error = ref('');
 const result = shallowRef(null);
@@ -42,6 +48,8 @@ let controller;
 
 function reset() {
   controller?.abort();
+  preview.value = stage.value = '';
+  streaming.value = false;
   error.value = '';
   result.value = null;
 }
@@ -93,6 +101,10 @@ function request() {
     body.add_special_tokens = parse.value && !suffix.value && add.value;
     body.parse_special = !!suffix.value || parse.value;
   } else {
+    if (live.value && canStream.value) {
+      body.stream = true;
+      body.stream_options = { include_usage: true, progress: true };
+    }
     body.echo = echo.value;
     const sequences = stop.value.split('\n').filter(Boolean);
     if (sequences.length) body.stop = sequences;
@@ -116,12 +128,29 @@ async function run() {
   controller = new AbortController();
   const { signal } = controller;
   try {
-    const data = await store.api.post('v1/' + action.value, request(), { signal });
+    const body = request();
+    const path = 'v1/' + action.value;
+    let data;
+    if (body.stream) {
+      streaming.value = true;
+      const response = await store.api.raw(path, { method: 'POST', json: body, signal });
+      data = await readCompletion(response, signal, text => {
+        if (streaming.value) {
+          preview.value = text;
+          stage.value = '';
+        }
+      }, message => { if (!signal.aborted) stage.value = message; });
+    } else data = await store.api.post(path, body, { signal });
     if (signal.aborted) return;
     result.value = data;
   } catch (e) {
     if (!signal.aborted) error.value = e.message;
+    if (streaming.value && preview.value) {
+      result.value = { choices: [{ index: 0, text: preview.value, finish_reason: signal.aborted ? 'stopped' : 'interrupted' }] };
+    }
   } finally {
+    preview.value = stage.value = '';
+    streaming.value = false;
     working.value = false;
     controller = null;
   }
@@ -154,6 +183,8 @@ async function run() {
         <template v-else>
           <label class="inline"><input type="checkbox" v-model="idPrompt" /> Use token IDs</label>
           <label class="inline"><input type="checkbox" v-model="batch" /> One prompt per line (up to 32)</label>
+          <label class="inline"><input type="checkbox" v-model="live" :disabled="!canStream || working" /> Show text while generating</label>
+          <p v-if="!canStream" class="hint">Streaming needs one prompt and one choice.</p>
           <label class="inline"><input type="checkbox" v-model="echo" /> Include prompt in output</label>
           <label v-for="[key, label, min, max, step] in fields" :key="key" class="inline">{{ label }}
             <input class="num" type="number" :min="min" :max="max" :step="step" v-model="settings[key]" placeholder="default" />
@@ -176,10 +207,11 @@ async function run() {
           <textarea v-else class="field" rows="2" v-model="suffix" placeholder="Text after the gap, for models with fill-in-the-middle support"></textarea>
         </label>
         <div>
-          <button v-if="working" class="quiet" @click="reset">Cancel</button>
+          <button v-if="working" class="quiet" @click="controller?.abort()">{{ preview ? 'Stop' : 'Cancel' }}</button>
           <button v-else class="primary" :disabled="!model" @click="run">{{ labels[action] }}</button>
         </div>
-        <p v-if="working" role="status" class="working">Running…</p>
+        <p v-if="working" role="status" class="working">{{ stage || (streaming ? 'Completing…' : 'Running…') }}</p>
+        <pre v-if="preview" dir="auto">{{ preview }}</pre>
         <p v-if="error" role="alert" class="error">{{ error }}</p>
         <template v-if="result">
           <template v-if="action === 'tokenize'">
@@ -195,12 +227,12 @@ async function run() {
             </div>
           </template>
           <template v-else>
-            <p role="status">{{ result.usage.prompt_tokens }} prompt tokens · {{ result.usage.completion_tokens }} generated
+            <p v-if="result.usage" role="status">{{ result.usage.prompt_tokens }} prompt tokens · {{ result.usage.completion_tokens }} generated
               <template v-if="result.usage.prompt_tokens_details?.cached_tokens"> · {{ result.usage.prompt_tokens_details.cached_tokens }} cached</template>
             </p>
             <section v-for="c in result.choices" :key="c.index">
               <h3>Completion {{ c.index + 1 }} · {{ c.finish_reason }}</h3>
-              <pre>{{ c.text }}</pre>
+              <pre dir="auto">{{ c.text }}</pre>
               <div class="row-actions wrap">
                 <CopyText :text="c.text" />
                 <TextActions :text="c.text" />

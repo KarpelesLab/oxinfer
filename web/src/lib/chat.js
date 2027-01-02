@@ -72,7 +72,7 @@ export class WasmChat {
   }
 }
 
-function fmtStage(p) {
+export function fmtStage(p) {
   const mb = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : `${(n / 1e6).toFixed(0)} MB`);
   switch (p.stage) {
     case 'waiting':
@@ -91,7 +91,7 @@ function fmtStage(p) {
 // Keep the first token immediate. For a burst of small network chunks,
 // show only the latest accumulated text per display frame. Flush before
 // tool calls, completion or cancellation, even in a background tab.
-function repaint(render) {
+export function repaint(render) {
   let first = true;
   let frame;
   return {

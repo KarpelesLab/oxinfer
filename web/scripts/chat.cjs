@@ -221,6 +221,28 @@ async function smoke(page, url) {
   await select('Chat model').selectOption('chat');
   const other = await submit('Fresh conversation');
   assert(!other.messages.some(m => m.task || m.role === 'latest_reminder'));
+  await page.goto(url + '?mode=text');
+  await select('Action').selectOption('completions');
+  await label('Show text while generating').check();
+  await label('Prompt').fill('Continue');
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = async (url, init) => {
+      if (!String(url).endsWith('/v1/completions')) return original(url, init);
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"choices":[{"index":0,"text":"Partial"}]}\n\n'));
+          init.signal.addEventListener('abort', () => controller.error(init.signal.reason));
+        },
+      });
+      return new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } });
+    };
+  });
+  await button('Complete').click();
+  await page.getByText('Partial', { exact: true }).waitFor();
+  await button('Stop').click();
+  await page.getByText('Completion 1 · stopped').waitFor();
+  await page.getByText('Partial', { exact: true }).waitFor();
   assert.deepEqual(errors, []);
 }
 

@@ -312,6 +312,11 @@ You can also enter IDs directly under **Complete raw prompts → Use token IDs**
 Separate them with commas or spaces. For several prompts, choose **One prompt
 per line** and enter up to 32 groups of IDs or 32 lines of text.
 
+For one prompt and one choice, turn on **Show text while generating**.
+This also works with token IDs, a suffix and token probabilities. **Stop**
+keeps the partial text. The server sends usage and final scores when
+generation finishes. Batches and multiple choices return all at once.
+
 ### Prompt and reply token IDs
 
 In native **Chat**, open **Sampling and output** and select **Show prompt

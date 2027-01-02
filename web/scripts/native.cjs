@@ -173,7 +173,13 @@ async function smoke(page, url) {
         });
         return send({ tokens: [1, 12], token_strs: ['Test', '.'], count: 2, max_model_len: 4096 });
       case '/v1/detokenize': return send({ content: 'Test.' });
-      case '/v1/completions': return send({ choices: [{ index: 0, text: 'Filled', finish_reason: 'stop', logprobs: {
+      case '/v1/completions':
+        if (body.stream) return route.fulfill(sse([
+          { choices: [{ index: 0, text: 'Filled' }] },
+          { choices: [{ index: 0, text: '', finish_reason: 'length' }] },
+          { choices: [], usage: { prompt_tokens: 3, completion_tokens: 2, prompt_tokens_details: { cached_tokens: 1 } } },
+        ]));
+        return send({ choices: [{ index: 0, text: 'Filled', finish_reason: 'stop', logprobs: {
         tokens: ['Fill', 'ed'], token_logprobs: [0, -9999], text_offset: [0, 4], top_logprobs: [{ Fall: -10, Fill: 0 }, {}],
       } }], usage: { prompt_tokens: 4, completion_tokens: 2 } });
       default: errors.push('unexpected ' + pathname); return send({});
@@ -922,7 +928,18 @@ async function smoke(page, url) {
   await page.getByText('Filled', { exact: true }).waitFor();
   assert.deepEqual(requests['/v1/completions'].prompt, [4320, 4321]);
   assert.equal(requests['/v1/completions'].suffix, undefined, 'do not reapply the tokenized suffix');
+  const streaming = label('Show text while generating');
+  await streaming.check();
+  await button('Complete').click();
+  await page.getByText('Completion 1 · length').waitFor();
+  await page.getByText(/3 prompt tokens.*2 generated.*1 cached/s).waitFor();
+  assert.equal(requests['/v1/completions'].stream, true);
+  assert.deepEqual(requests['/v1/completions'].stream_options, { include_usage: true, progress: true });
+  await label('Choices per prompt').fill('2');
+  assert(await streaming.isDisabled());
+  await label('Choices per prompt').fill('1');
   await label('One prompt per line (up to 32)').check();
+  assert(await streaming.isDisabled());
   await label('Token IDs').fill('1 2\n[3, 4294967296]');
   await button('Complete').click();
   await page.getByText(/Enter nonnegative integer IDs/).waitFor();
@@ -932,6 +949,7 @@ async function smoke(page, url) {
   await page.getByText('Filled', { exact: true }).waitFor();
   assert.deepEqual(requests['/v1/completions'].prompt, [[1, 2], [3, 4294967295]]);
   assert.equal(requests['/v1/completions'].suffix, 'after ids');
+  assert.equal(requests['/v1/completions'].stream, undefined);
   assert.deepEqual(errors, []);
   const storage = await page.evaluate(() => JSON.stringify({ localStorage, sessionStorage }));
   assert.doesNotMatch(storage, /signature=|file-clip/);

@@ -1,3 +1,4 @@
+import { readCompletion } from '../src/lib/completion.js';
 import { readSpeech, readVoice } from '../src/lib/speechStream.js';
 // Headless model loader and tool cancellation checks. Only browser I/O and the engines are fakes.
 import assert from 'node:assert/strict';
@@ -653,6 +654,27 @@ assert.equal(catalogFamilies([{ kind: 'audio', model: 'inworld/voice-isolator' }
   assert.deepEqual(currentJob(notified, done), notified);
   assert.equal(callbackLabel(notified), 'Notification delivered');
   assert.equal(callbackLabel({ callback_status: url }), '');
+}
+
+// Raw text, delayed scores, cached tokens and failure handling in SSE.
+{
+  const { signal } = new AbortController();
+  const frame = value => 'data: ' + JSON.stringify(value) + '\n\n';
+  const choice = data => frame({ choices: [{ index: 0, ...data }] });
+  const piece = (token, offset) => ({ tokens: [token], token_logprobs: [-1], text_offset: [offset], top_logprobs: [{ [token]: -1 }] });
+  const start = 'event: progress\n' + frame({ stage: 'loading' }) + choice({ text: '朝' });
+  const end = choice({ text: '日', logprobs: piece('朝', 0) }) + choice({ text: '', logprobs: piece('日', 1) }) +
+    choice({ finish_reason: 'stop' }) + frame({ usage: { prompt_tokens: 4, completion_tokens: 2 } }) + 'data: [DONE]\n\n';
+  const stages = [], texts = [];
+  const load = body => readCompletion(new Response(body), signal, t => texts.push(t), t => stages.push(t));
+  const result = await load(start + end);
+  assert.deepEqual(stages, ['Loading the model…']);
+  assert.deepEqual(texts, ['朝', '朝日']);
+  assert.equal(result.usage.prompt_tokens, 4);
+  assert.deepEqual(result.choices[0].logprobs.tokens, ['朝', '日']);
+  assert.deepEqual(result.choices[0].logprobs.text_offset, [0, 1]);
+  await assert.rejects(load(start), /stream ended/);
+  await assert.rejects(load(start + frame({ error: { message: 'Model error' } })), /Model error/);
 }
 
 // Preserve sample values across SSE boundaries without decoding to float
