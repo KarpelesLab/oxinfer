@@ -2,6 +2,7 @@
 // A model may be loaded on several members. The per-session rate is what
 // the scheduler sees. The cluster's headline rate combines every session.
 import { computed, ref } from 'vue';
+import ClusterRoute from './ClusterRoute.vue';
 import { store, refresh, fmtBytes } from '../lib/native.js';
 
 const props = defineProps({ models: Array, members: Array, readOnly: Boolean });
@@ -12,6 +13,7 @@ const notice = ref('');
 
 const groups = computed(() => {
   const byId = new Map((store.cluster?.models || []).map(m => [m.id, m]));
+  const seen = new Set();
   return props.models.map(model => {
     const spec = byId.get(model.id);
     const copies = [];
@@ -34,7 +36,11 @@ const groups = computed(() => {
       copy.canUnload = !props.readOnly && !model.split && !spec?.split && copy.node.state === 'up' && copy.live.requests === 0
         && copies.some(other => other.node.id !== copy.node.id && other.node.state === 'up');
     }
-    return { model, spec, copies, standby };
+    // The request routes by ID, even if a split and a full copy coexist.
+    const chat = spec?.kind === 'chat' || copies.some(({ live }) => live.kind === 'chat');
+    const preview = chat && !seen.has(model.id) && store.status?.admin === true && !props.readOnly;
+    seen.add(model.id);
+    return { model, spec, copies, standby, preview };
   });
 });
 
@@ -103,6 +109,7 @@ async function change(group, node, action) {
         </div>
         <button v-if="!loading && !readOnly" type="button" class="quiet" :disabled="!!pending" :aria-label="`Load ${group.model.id} on ${node.name}`" @click="change(group, node, 'load')">{{ pending?.id === group.model.id && pending.node === node.id ? 'Requesting…' : 'Load copy' }}</button>
       </div>
+      <ClusterRoute v-if="group.preview" :model="group.model.id" />
     </article>
     <p class="hint">Each loaded copy can serve requests. A model on disk must load first. Rates per reply measure decoding after the first token.</p>
   </div>

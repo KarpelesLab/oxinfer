@@ -619,6 +619,16 @@ that already has the files. This keeps the same model ID, variant and load optio
 copy** removes an idle copy from memory after confirmation when another member has a live
 copy. It keeps the files. Split models have no copy controls.
 
+For a loaded chat model, choose **Preview routing** to see which host would
+take a new conversation now. The server ranks the candidates for that model
+ID. The preview assumes no conversation history, prompt reuse or adapter.
+It sends no prompt and reserves no session. A member with a free session can
+win when estimated finish times are close. The times account for loading,
+waiting and generating the indicated number of tokens. A member may have no
+reliable estimate, especially for a split model. The preview stays at its
+displayed time until you choose **Refresh** or close it. This action requires
+admin access.
+
 "Best seen" is each member's highest rate over ten seconds since it started, summed for the
 cluster: what was observed, not what the machines could do. Nothing runs a benchmark to fill it.
 The page's controls are disabled when the management API is read-only.
