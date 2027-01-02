@@ -20,6 +20,7 @@ const busy = ref(false);
 const error = ref('');
 const blocked = computed(() => busy.value || props.disabled);
 const images = new Map();
+const number = id => props.entry.slots?.[id] ?? id;
 let active = true;
 onBeforeUnmount(() => { active = false; });
 
@@ -73,7 +74,7 @@ async function combine(save) {
     <div class="layers checker" :style="{ aspectRatio: entry.width + ' / ' + entry.height }">
       <img v-for="layer in layout" v-show="layer.show" :key="layer.id"
         :ref="el => el ? images.set(layer.id, el) : images.delete(layer.id)"
-        :src="entry.layers[layer.id]" @error="emit('unavailable')" :alt="'Layer ' + layer.id" :style="{ opacity: layer.opacity / 100 }" />
+        :src="entry.layers[layer.id]" @error="emit('unavailable')" :alt="'Layer ' + number(layer.id)" :style="{ opacity: layer.opacity / 100 }" />
     </div>
     <p v-if="entry.caption" class="hint">Generated caption · {{ entry.caption }}</p>
     <p class="hint">Adjust the layers and save the visible ones together as a transparent PNG. Each original stays available below.</p>
@@ -87,20 +88,20 @@ async function combine(save) {
       <li v-for="(layer, i) in layout" :key="layer.id">
         <label class="inline">
           <input v-model="layer.show" type="checkbox" :disabled="blocked" />
-          <img class="thumb checker" :src="entry.layers[layer.id]" alt="" /> Layer {{ layer.id }}
+          <img class="thumb checker" :src="entry.layers[layer.id]" alt="" /> Layer {{ number(layer.id) }}
         </label>
         <label class="slider">Opacity
-          <input v-model.number="layer.opacity" :aria-label="'Layer ' + layer.id + ' opacity'" type="range" min="0" max="100" :disabled="blocked || !layer.show" />
+          <input v-model.number="layer.opacity" :aria-label="'Layer ' + number(layer.id) + ' opacity'" type="range" min="0" max="100" :disabled="blocked || !layer.show" />
           <span>{{ layer.opacity }}%</span>
         </label>
         <div class="row-actions">
-          <button type="button" class="link" :disabled="blocked || !i" :aria-label="'Move layer ' + layer.id + ' back'" @click="move(i, -1)">Back</button>
-          <button type="button" class="link" :disabled="blocked || i === layout.length - 1" :aria-label="'Move layer ' + layer.id + ' forward'" @click="move(i, 1)">Forward</button>
+          <button type="button" class="link" :disabled="blocked || !i" :aria-label="'Move layer ' + number(layer.id) + ' back'" @click="move(i, -1)">Back</button>
+          <button type="button" class="link" :disabled="blocked || i === layout.length - 1" :aria-label="'Move layer ' + number(layer.id) + ' forward'" @click="move(i, 1)">Forward</button>
         </div>
         <div class="row-actions wrap">
           <a class="link" :href="entry.layers[layer.id]" @click="checkDownload($event, entry.layers[layer.id])"
-            :download="`oxinfer-${entry.seed ?? 'image'}-layer-${layer.id}.png`">Save layer {{ layer.id }} as PNG</a>
-          <OpenWith :file="resultFile(entry, entry.layers[layer.id])" :png="entry.layers[layer.id]" :name="'layer-' + layer.id + '.png'" from="image" :disabled="blocked" />
+            :download="`oxinfer-${entry.seed ?? 'image'}-layer-${number(layer.id)}.png`">Save layer {{ number(layer.id) }} as PNG</a>
+          <OpenWith :file="resultFile(entry, entry.layers[layer.id])" :png="entry.layers[layer.id]" :name="'layer-' + number(layer.id) + '.png'" from="image" :disabled="blocked" />
           <button v-if="editable" type="button" class="link" :disabled="blocked" @click="emit('use', entry.layers[layer.id])">Use as input</button>
         </div>
       </li>

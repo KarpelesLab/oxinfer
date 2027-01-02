@@ -54,7 +54,12 @@ export function useBackgroundJobs(api, type) {
         return;
       }
       const result = operation === 'cancel' ? await api.post(url + '/cancel', {}, { signal }) : await api.get(url, { signal });
-      if (revision === row.revision) row.data = markRaw(currentJob(row.data, checked(result, row.id)));
+      if (revision === row.revision) {
+        row.data = markRaw(currentJob(row.data, checked(result, row.id)));
+        // Some pipelines can stop only between steps. An accepted
+        // cancellation can still report in_progress for several polls.
+        if (operation === 'cancel') row.cancelling = running(row.data);
+      }
     } catch (e) {
       if (revision === row.revision && !signal.aborted) row.error = reason(e);
     } finally {

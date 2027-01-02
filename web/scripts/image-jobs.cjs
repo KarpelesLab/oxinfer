@@ -54,7 +54,7 @@ async function smoke(page, base) {
       if (!row) return send({ error: { message: 'Job missing.' } }, 404);
       if (action === 'cancel') {
         assert.equal(req.method(), 'POST');
-        row.status = 'cancelled';
+        row.status = 'in_progress';
       }
       if (req.method() === 'DELETE') {
         records.delete(id);
@@ -116,6 +116,10 @@ async function smoke(page, base) {
   assert.deepEqual(requests[1], replay);
   assert.equal(await label('Image description').inputValue(), 'New draft');
   await button('Cancel job').click();
+  await text('Cancelling · sd').waitFor();
+  assert(await button('Cancelling…').isDisabled());
+  records.get(jobId(2)).status = 'cancelled';
+  await refresh.click();
   await text('Cancelled · sd').waitFor();
   page.once('dialog', d => d.accept());
   await button('Delete job record').click();
@@ -161,6 +165,16 @@ async function smoke(page, base) {
   await button('Image 2').click();
   await result(1).waitFor();
   assert.equal(await button('Run batch again').count(), 0);
+  const missing = { file_id: 'file-0', status: 'unavailable', image_index: 0, n: 2 };
+  finish(1, missing, { ...image(1), image_index: 1, n: 2 });
+  await refresh.click();
+  await page.getByText(/1 temporary file is no longer available/).waitFor();
+  assert.equal(await button('Image 1').count(), 0);
+  await button('Image 2').click();
+  await result(1).waitFor();
+  finish(1, missing, { ...missing, file_id: 'file-1', image_index: 1 });
+  await refresh.click();
+  await page.getByText(/These image files have expired/).waitFor();
   await lookup.fill(jobId(2));
   await open.click();
   await page.getByText(/Job not found/).waitFor();

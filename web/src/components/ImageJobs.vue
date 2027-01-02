@@ -17,6 +17,7 @@ const lookup = ref('');
 const opening = ref(false);
 const error = ref('');
 const data = computed(() => job.value?.data);
+const cancelling = computed(() => running(data.value) && (job.value.cancelling || job.value.operation === 'cancel'));
 const ready = computed(() => !opening.value && !full.value && !callbackIssue(callback.value));
 const statuses = { queued: 'Queued', in_progress: 'Running', completed: 'Complete', failed: 'Failed', cancelled: 'Cancelled' };
 watch(active, busy => emit('busy', busy));
@@ -79,6 +80,7 @@ async function display(row) {
     });
     row.replay = null;
     row.shown = true;
+    row.missing = image.missing || 0;
   } catch (e) {
     if (!signal.aborted) row.displayError = e.message;
   } finally {
@@ -90,7 +92,9 @@ async function display(row) {
 watch([data, () => props.enabled, () => props.busy], ([v, enabled, busy]) => {
   if (v?.status !== 'completed' || !enabled || busy) return;
   const row = job.value;
-  if (!row.shown && !row.displayError && (!row.started || v.model === props.model)) display(row);
+  const missing = v.result?.data?.filter(file => file.status === 'unavailable').length;
+  if (row.shown && props.shown === selected.value && row.missing !== missing) display(row);
+  else if (!row.shown && !row.displayError && (!row.started || v.model === props.model)) display(row);
 });
 </script>
 
@@ -114,12 +118,12 @@ watch([data, () => props.enabled, () => props.busy], ([v, enabled, busy]) => {
     </select>
     <div v-if="job" :key="selected" class="record">
       <div class="row-actions wrap">
-        <strong role="status">{{ statuses[data.status] }} · {{ data.model }}</strong>
+        <strong role="status">{{ cancelling ? 'Cancelling' : statuses[data.status] }} · {{ data.model }}</strong>
         <template v-if="running(data)">
           <span v-if="data.steps">Step {{ data.step || 0 }} of {{ data.steps }}</span>
           <span v-else-if="data.stage">{{ data.stage }}</span>
-          <button type="button" class="quiet" :disabled="job.operation === 'cancel'" @click="update(job, 'cancel')">
-            {{ job.operation === 'cancel' ? 'Cancelling…' : 'Cancel job' }}
+          <button type="button" class="quiet" :disabled="cancelling" @click="update(job, 'cancel')">
+            {{ cancelling ? 'Cancelling…' : 'Cancel job' }}
           </button>
         </template>
         <button v-if="data.status === 'completed' && shown !== selected" type="button" class="quiet"

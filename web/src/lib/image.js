@@ -267,7 +267,6 @@ export class HttpImage {
   }
 }
 
-
 // Unstreamed jobs carry the same per-image metadata as individual
 // completion events. Validate a whole batch before using any file link.
 export async function imageFromJob(result, files, signal) {
@@ -285,7 +284,7 @@ export async function imageFromJob(result, files, signal) {
     images.set(index, v);
   }
   for (const [i, v] of images) {
-    if (!linkExpired(v)) continue;
+    if (v.status === 'unavailable' || !linkExpired(v)) continue;
     const next = await files.lookup(v.file_id, signal);
     if (next.file_id !== v.file_id) throw new Error('The file ID changed while refreshing the image.');
     images.set(i, { ...v, ...next, size: v.size });
@@ -295,7 +294,13 @@ export async function imageFromJob(result, files, signal) {
 
 async function imageResult(images, layered, seed, store, signal) {
   const files = [];
-  const urls = Array.from({ length: images.size }, (_, i) => {
+  // A job can outlive one or more of its temporary files. Preserve the
+  // server's positions even if only a subset is available on retrieval.
+  const slots = Array.from({ length: images.size }, (_, i) => i).filter(i => images.get(i).status !== 'unavailable');
+  if (!slots.length) throw new Error('These image files have expired or been removed.');
+  const missing = images.size - slots.length;
+  const outputs = missing ? { files, missing, slots } : { files };
+  const urls = slots.map(i => {
     const v = images.get(i);
     if (!v.file_id) return 'data:image/png;base64,' + v.b64_json;
     const file = store.remember(v, { name: `image-${i + 1}.png`, type: 'image/png' });
@@ -304,10 +309,10 @@ async function imageResult(images, layered, seed, store, signal) {
   });
   // Signed PNGs may be served with no-store. Decoding a second Image
   // just to measure the first file can cost a full extra download.
-  const dimensions = files.length && /^([1-9]\d{0,4})x([1-9]\d{0,4})$/.exec(images.get(0).size);
+  const dimensions = files.length && /^([1-9]\d{0,4})x([1-9]\d{0,4})$/.exec(images.get(slots[0]).size);
   const size = dimensions ? { width: Number(dimensions[1]), height: Number(dimensions[2]) } : await imageSize(urls[0]);
   signal.throwIfAborted();
-  const item = (url, i) => ({ ...size, ...details(images.get(i), seed), url });
-  if (layered) return { ...size, ...details(images.get(0), seed), layers: urls, files };
-  return { ...item(urls[0], 0), files, ...(urls.length > 1 ? { batch: urls.map(item) } : {}) };
+  const item = (url, i) => ({ ...size, ...details(images.get(slots[i]), seed), url });
+  if (layered) return { ...size, ...details(images.get(slots[0]), seed), layers: urls, ...outputs };
+  return { ...item(urls[0], 0), ...outputs, ...(images.size > 1 ? { batch: urls.map(item) } : {}) };
 }

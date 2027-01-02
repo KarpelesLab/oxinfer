@@ -101,13 +101,14 @@ watch(background, enabled => {
 const recent = ref([]);
 const comparisonId = ref('');
 const split = ref(50);
+const numberInBatch = (entry, i) => (entry.slots?.[i] ?? i) + 1;
 const compareOptions = computed(() => {
   const selected = result.value;
   if (!selected?.url) return [];
   const sameSize = recent.value.filter(item => item !== selected && item.url
     && item.width === selected.width && item.height === selected.height);
   for (const [i, image] of selected.batch?.entries() || []) {
-    if (i !== (selected.batchIndex ?? 0)) sameSize.push({ ...image, id: selected.id + '.' + (i + 1), model: selected.model, parent: selected });
+    if (i !== (selected.batchIndex ?? 0)) sameSize.push({ ...image, id: selected.id + '.' + numberInBatch(selected, i), model: selected.model, parent: selected });
   }
   return sameSize;
 });
@@ -115,11 +116,11 @@ const comparing = computed(() => compareOptions.value.find(item => String(item.i
 const selectedLabel = computed(() => {
   const item = result.value;
   if (!item?.batch) return item?.id;
-  return item.id + '.' + (1 + (item.batchIndex ?? 0));
+  return item.id + '.' + numberInBatch(item, item.batchIndex ?? 0);
 });
 function selectBatch(i) {
   const entry = result.value;
-  if (comparisonId.value === entry.id + '.' + (i + 1)) comparisonId.value = '';
+  if (comparisonId.value === entry.id + '.' + numberInBatch(entry, i)) comparisonId.value = '';
   Object.assign(entry, entry.batch[i], { batchIndex: i });
 }
 const resultError = ref('');
@@ -153,6 +154,12 @@ function imageUnavailable() {
 }
 function showJob(entry) {
   const existing = recent.value.find(item => item.jobId === entry.jobId);
+  if (existing && existing.missing !== entry.missing) {
+    const next = { ...entry, id: existing.id, description: existing.description, replay: existing.replay };
+    recent.value = addImageResult(recent.value.filter(item => item !== existing), next);
+    showResult(recent.value[0]);
+    return;
+  }
   if (!existing) recent.value = addImageResult(recent.value, { ...entry, id: ++serial });
   showResult(existing || recent.value[0]);
 }
@@ -973,6 +980,7 @@ onMounted(async () => {
           </label>
           <button v-if="recent.length > 1" type="button" class="link" :disabled="busy" @click="comparisonId = ''; recent = [result]">Keep only this result</button>
         </div>
+        <p v-if="result?.missing" role="status" class="hint warn-text">{{ result.missing }} temporary {{ result.missing === 1 ? 'file is' : 'files are' }} no longer available. Remaining files keep their original numbers.</p>
         <p v-if="resultError" role="alert" class="error">{{ resultError }}</p>
         <canvas v-if="!native" v-show="result" ref="canvas" class="picture" :aria-label="result ? `Generated image: ${result.description}` : ''"></canvas>
         <template v-else-if="result?.url">
@@ -1008,7 +1016,7 @@ onMounted(async () => {
           <button v-for="(item, i) in result.batch" :key="i" type="button" class="quiet" :disabled="busy || reading"
             :aria-pressed="i === (result.batchIndex ?? 0)" :title="item.seed == null ? '' : 'Seed ' + item.seed" @click="selectBatch(i)">
             <img :src="item.url" class="checker" loading="lazy" @error="imageUnavailable" alt="" />
-            Image {{ i + 1 }}
+            Image {{ numberInBatch(result, i) }}
           </button>
         </div>
         <div v-if="result && phase !== 'generating'" class="meta">
