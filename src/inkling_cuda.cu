@@ -4317,7 +4317,7 @@ __device__ __forceinline__ void mma_rows_finish(const W& w, float* y, u32 n_out,
 }
 #endif
 
-#if __CUDA_ARCH__ == 1210 && defined(GGML_ONLY) && !defined(ROWS_ONLY) && (defined(HAS_12) || defined(HAS_13) || defined(HAS_23))
+#if __CUDA_ARCH__ == 1210 && defined(GGML_ONLY) && !defined(ROWS_ONLY) && (defined(HAS_8) || defined(HAS_12) || defined(HAS_13) || defined(HAS_23))
 // A lane supplies eight integer weights to an m16n8k32 instruction,
 // four from each half of the 32-value block. The block's scales and
 // the integer dots combine exactly as in MQ<K>::dot.
@@ -4328,7 +4328,12 @@ struct MmaQuant {
     int scale;
 
     __device__ __forceinline__ void load(const u8* p, u32 sub, u32 q) {
-        if constexpr (K == K_IQ4_XS) {
+        if constexpr (K == K_Q8_0) {
+            p += 34 * sub;
+            d = h2f(*(const u16*)p);
+            lo = rd32h(p + 2 + 4 * q);
+            hi = rd32h(p + 18 + 4 * q);
+        } else if constexpr (K == K_IQ4_XS) {
             uint2 h = *(const uint2*)p;
             scale = (int)(((h.y >> (4 * sub)) & 15) | (((h.x >> (16 + 2 * sub)) & 3) << 4)) - 32;
             d = h2f((u16)h.x);
@@ -4355,7 +4360,8 @@ struct MmaQuant {
     }
 
     __device__ __forceinline__ float dot(float2 xd, int z) const {
-        if constexpr (K == K_IQ4_XS) return xd.x * d * (float)(scale * z);
+        if constexpr (K == K_Q8_0) return xd.x * d * (float)z;
+        else if constexpr (K == K_IQ4_XS) return xd.x * d * (float)(scale * z);
         else return xd.x * d * sc * (float)z - m * mn * xd.y;
     }
 };
@@ -4371,12 +4377,20 @@ __device__ __forceinline__ void mvqm(const W& w, const u8* xq, const float2* xd,
     __shared__ __align__(16) u8 sm[2][16][RB];
     u32 tid = threadIdx.x, warp = tid >> 5, g = (tid >> 2) & 7, q = tid & 3;
     u32 row = 16 * bx, nb = n_in / 32;
+    // Glimmer's 6,656 and 19,968 columns end in a half tile. Skip the
+    // other two superblocks in both the copy and the multiply. Those
+    // lanes keep their earlier sums, matching the shorter lane loops.
+    constexpr bool TAIL = !PLANES && GROUPS == 4;
+    u32 tiles = TAIL ? (nb + 31) / 32 : nb / 32;
     float a[GROUPS][4][4] = {};
     static_assert(GROUPS * 1024 * sizeof(float) <= sizeof(sm));
     auto stage = [&](u32 c) {
 #pragma unroll
         for (u32 i = tid; i < RB; i += 256) {
             u32 r = i / (RB / 16), offset = 16 * (i % (RB / 16));
+            if constexpr (TAIL) {
+                if ((c + 1) * 32 > nb && offset >= RB / 2) continue;
+            }
             const u8* src = w.q + (u64)min(row + r, n_out - 1) * w.rb + c * RB + offset;
             u32 dst = (u32)__cvta_generic_to_shared(sm[c & 1][r] + offset);
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
@@ -4384,14 +4398,17 @@ __device__ __forceinline__ void mvqm(const W& w, const u8* xq, const float2* xd,
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
     stage(0);
-    for (u32 c = 0; c < nb / 32; c++) {
-        if (c + 1 < nb / 32) stage(c + 1);
+    for (u32 c = 0; c < tiles; c++) {
+        if (c + 1 < tiles) stage(c + 1);
         else asm volatile("cp.async.commit_group;" ::: "memory");
         asm volatile("cp.async.wait_group 1;" ::: "memory");
         __syncthreads();
 #pragma unroll
         for (int j = 0; j < 4; j++) {
             u32 b = c * 32 + warp + j * 8;
+            if constexpr (TAIL) {
+                if (j >= 2 && b >= nb) break;
+            }
             MmaQuant<K> h0, h1;
             h0.load(sm[c & 1][g] + j * SB, warp, q);
             h1.load(sm[c & 1][g + 8] + j * SB, warp, q);
@@ -4462,6 +4479,9 @@ extern "C" __global__ void __launch_bounds__(256) \
 }
 #define WIDE_MMA(K) WIDE_MMA_ROWS(K, 16) WIDE_MMA_ROWS(K, 32) \
     WIDE_MMA_PLANES(K, , 1) WIDE_MMA_PLANES(K, 16, 2) WIDE_MMA_PLANES(K, 32, 4)
+#ifdef HAS_8
+WIDE_MMA_ROWS(8, 32)
+#endif
 #else
 #define WIDE_MMA(K)
 #endif

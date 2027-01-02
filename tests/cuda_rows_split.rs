@@ -37,7 +37,7 @@ fn batches_split_at_the_models_plan_limit() {
     oxinfer::qwen::tiny::write_dense_device(&dense, false).unwrap();
     check(&dense, if metal { limit } else { 8 });
     if !metal {
-        use oxinfer::ggml::GgmlType::{IQ4_XS, Q4_K, Q5_K, Q6_K};
+        use oxinfer::ggml::GgmlType::{IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0};
         let mixed = |source: &std::path::Path, gate, width| {
             let gguf = source.with_extension("gguf");
             oxinfer::qwen::tiny::write_qwen3_gguf(source, &gguf, &|name, _| {
@@ -59,6 +59,9 @@ fn batches_split_at_the_models_plan_limit() {
             let wide = dir.join("qwen3-wide");
             oxinfer::qwen::tiny::write_dense_device_wide(&wide).unwrap();
             mixed(&wide, Q4_K, 32);
+            if be.wide_ggml_rows(Q8_0) {
+                mixed(&wide, Q8_0, 32);
+            }
         }
     }
     let mini = dir.join("minicpm5");

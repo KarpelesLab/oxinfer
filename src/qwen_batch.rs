@@ -277,7 +277,6 @@ impl QwenModel<'_> {
     /// with sigmoid routing. GB10 also has 32-session kernels for Qwen4
     /// and for dense GGUFs whose gates mostly use tensor-core sweeps.
     fn gpu_rows_limit(&self, be: &dyn crate::gpu::Backend) -> usize {
-        use crate::ggml::GgmlType::{IQ4_XS, Q4_K, Q5_K};
         if self.stream.is_some() {
             return 8;
         }
@@ -305,12 +304,12 @@ impl QwenModel<'_> {
                 && be.wide_ggml_rows(w.kind)
             {
                 wide += 1;
-                if matches!(w.kind, Q4_K | Q5_K | IQ4_XS) {
+                if crate::gpu::ggml_mma32(w.kind, self.cfg.hidden_size) {
                     mma += 1;
                 }
             }
         }
-        if mma > self.layers.len() / 2 && self.cfg.hidden_size.is_multiple_of(1024) {
+        if mma > self.layers.len() / 2 {
             QWEN4_ROWS
         } else if wide > self.layers.len() / 2 {
             MULTI_TOKENS

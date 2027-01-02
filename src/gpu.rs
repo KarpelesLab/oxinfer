@@ -1465,6 +1465,13 @@ pub(crate) fn asked_rows(t: usize) -> usize {
     }
 }
 
+/// GB10 can share a tile of these weights across 32 sessions. Callers
+/// also check [`Backend::wide_ggml_rows`] for the backend and its settings.
+pub(crate) fn ggml_mma32(kind: crate::ggml::GgmlType, columns: usize) -> bool {
+    use crate::ggml::GgmlType::{IQ4_XS, Q4_K, Q5_K, Q8_0};
+    matches!(kind, Q4_K | Q5_K | Q8_0 | IQ4_XS) && columns >= 1024 && columns.is_multiple_of(512)
+}
+
 /// Whether a backend choice (possibly "none") was installed already.
 pub fn initialized() -> bool {
     ACTIVE.get().is_some()

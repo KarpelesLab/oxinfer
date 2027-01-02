@@ -458,7 +458,7 @@ fn gb10_router_tiles_match_single_steps() {
     }
 }
 
-/// The 9–16 row sweeps must give each session its own
+/// The 9–32 row sweeps must give each session its own
 /// single-row result. Check output padding, tails and fused gates too.
 #[test]
 fn gb10_wide_sweeps_match_rows() {
@@ -479,8 +479,8 @@ fn check_wide_sweeps(be: &CudaBackend, kind: crate::ggml::GgmlType, short: u32) 
     }
     assert!(be.bind());
     let mut seed = 17;
-    let mma_kind = matches!(kind, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::IQ4_XS);
-    let mma_widths = mma_kind.then_some([1024, 5120, 17408]);
+    let mma_kind = matches!(kind, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::IQ4_XS | GgmlType::Q8_0);
+    let mma_widths = mma_kind.then_some([1024, 1536, 5120, 17408]);
     for n in [short, 6656, 19968].into_iter().chain(mma_widths.into_iter().flatten()) {
         let (out, tail, ys) = (77u32, 23u32, 89u32);
         let ws = [out, out, tail].map(|height| {
@@ -502,7 +502,7 @@ fn check_wide_sweeps(be: &CudaBackend, kind: crate::ggml::GgmlType, short: u32) 
         let y = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
         let stride = (32 * ys * 4) as u64;
         let (y1, y2) = (y + stride, y + stride * 2);
-        let large = mma_kind && n.is_multiple_of(1024);
+        let large = mma_kind && n.is_multiple_of(512);
         if large {
             let unaligned = Wg { q: w0.q + 8, ..w0 };
             assert!(k.single_plane_mma(32, n, &[w0, unaligned]).is_none());
@@ -518,7 +518,9 @@ fn check_wide_sweeps(be: &CudaBackend, kind: crate::ggml::GgmlType, short: u32) 
                         } else {
                             None
                         };
-                        let threshold = if which == 1 {
+                        let threshold = if kind == GgmlType::Q8_0 || !n.is_multiple_of(1024) {
+                            17
+                        } else if which == 1 {
                             16
                         } else if kind == GgmlType::Q4_K {
                             9

@@ -1676,12 +1676,12 @@ struct GgKernels {
     pub(crate) mvqt16: *mut c_void,
     pub(crate) mvqpt16: *mut c_void,
     pub(crate) mvq3t16: *mut c_void,
-    /// Single-plane tensor-core sweeps for Q4_K, Q5_K and IQ4_XS.
+    /// Single-plane tensor-core sweeps for Q4_K, Q5_K, IQ4_XS and Q8_0 (32 rows only).
     mvqm16: *mut c_void,
     mvq3m16: *mut c_void,
     mvqm32: *mut c_void,
     mvq3m32: *mut c_void,
-    mvqm16_min: u32,
+    mvqm_min: u32,
     pub(crate) dq8_x: *mut c_void,
     /// `dq8_t`: `dq8_x` that also sets a flag when a value is not finite (the int8 GEMM's
     /// input; null with `gemmq`).
@@ -1763,8 +1763,8 @@ struct GgKernels {
 }
 
 impl GgKernels {
-    /// Four whole superblocks per tile. Use the dp4a sweep for short
-    /// rows, unaligned weights or too few tokens to amortize the MMA.
+    /// Four superblocks per tile. The 32-row kernels can also finish
+    /// with two. Short rows and unaligned weights keep the dp4a sweep.
     fn single_plane_mma(&self, nt: u32, n_in: u32, weights: &[Wg]) -> Option<*mut c_void> {
         let f = match (weights.len(), nt) {
             (3, 17..=32) => self.mvq3m32,
@@ -1774,9 +1774,9 @@ impl GgKernels {
             _ => self.mvqm16,
         };
         (!f.is_null()
-            && (self.mvqm16_min..=32).contains(&nt)
+            && (self.mvqm_min..=32).contains(&nt)
             && n_in >= 1024
-            && n_in.is_multiple_of(1024)
+            && n_in.is_multiple_of(if nt > 16 { 512 } else { 1024 })
             && weights.iter().all(|w| (w.q | w.rb) & 15 == 0))
         .then_some(f)
     }
@@ -3171,18 +3171,25 @@ impl CudaBackend {
                         std::ptr::null_mut()
                     }
                 };
-                let mvqm16_min = {
+                let mvqm_min = {
                     use crate::ggml::GgmlType::*;
                     match crate::ggml::GgmlType::from_id(id) {
                         Some(Q4_K) => 9,
                         Some(Q5_K | IQ4_XS) => 12,
+                        Some(Q8_0) => 17,
                         _ => 0,
                     }
                 };
-                let wide_mma = |kernel: &str| if mvqm16_min == 0 { std::ptr::null_mut() } else { wide(kernel) };
+                let wide_mma = |kernel: &str, t| {
+                    if (1..=t).contains(&mvqm_min) {
+                        wide(kernel)
+                    } else {
+                        std::ptr::null_mut()
+                    }
+                };
                 let gb10 = self.sm == (12, 1) && self.integrated;
                 let q8_0 = id == crate::ggml::GgmlType::Q8_0 as u32;
-                let gb10_planes = gb10 && (q8_0 || mvqm16_min > 0);
+                let gb10_planes = gb10 && mvqm_min > 0;
                 let mma = if gb10_planes && mvqt_rows(id) == 1 {
                     mvqs_mma_min().min(MVQT + 1)
                 } else {
@@ -3270,11 +3277,11 @@ impl CudaBackend {
                     mvqt16: wide("mvqt16"),
                     mvqpt16: wide("mvqpt16"),
                     mvq3t16: wide("mvq3t16"),
-                    mvqm16: wide_mma("mvqm16"),
-                    mvq3m16: wide_mma("mvq3m16"),
-                    mvqm32: wide_mma("mvqm32"),
-                    mvq3m32: wide_mma("mvq3m32"),
-                    mvqm16_min,
+                    mvqm16: wide_mma("mvqm16", 16),
+                    mvq3m16: wide_mma("mvq3m16", 16),
+                    mvqm32: wide_mma("mvqm32", 32),
+                    mvq3m32: wide_mma("mvq3m32", 32),
+                    mvqm_min,
                     dq8_x: get("dq8_x".to_string())?,
                     dq8_t: get("dq8_t".to_string()).unwrap_or(std::ptr::null_mut()),
                     dq8_p: get("dq8_p".to_string()).unwrap_or(std::ptr::null_mut()),
