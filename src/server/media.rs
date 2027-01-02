@@ -2229,7 +2229,11 @@ pub(super) fn speech(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
                         .flat_map(|&x| ((x.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes())
                         .collect();
                     let ok = if sse {
-                        let ev = json!({ "type": "speech.audio.delta", "audio": crate::b64::encode(&pcm) });
+                        let ev = json!({
+                            "type": "speech.audio.delta",
+                            "sample_rate": c.sample_rate,
+                            "audio": crate::b64::encode(&pcm),
+                        });
                         sink(format!("data: {ev}\n\n").as_bytes())
                     } else {
                         sink(&pcm)
@@ -2240,6 +2244,8 @@ pub(super) fn speech(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
                     Ok(speech) if sse => {
                         let ev = json!({
                             "type": "speech.audio.done",
+                            // A file-mode stream combines the PCM in this event.
+                            "sample_rate": speech.audio.sample_rate,
                             "usage": { "input_tokens": speech.stats.prompt_tokens, "output_tokens": speech.stats.tokens,
                                        "total_tokens": speech.stats.prompt_tokens + speech.stats.tokens },
                         });

@@ -1416,10 +1416,23 @@ fn zonos_small_shares_one_local_speech_model_across_mcp_and_http() {
             json!({"model":"voice","input":"footsteps","generate":true,"max_tokens":2,"stream_format":"sse"}),
         );
         let events = String::from_utf8(sound.body).unwrap();
-        assert!(
-            events.contains("speech.audio.delta") && events.contains("speech.audio.done"),
-            "{events}"
-        );
+        let mut frames = 0;
+        let mut done = false;
+        for data in events.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            let event: Value = serde_json::from_str(data).unwrap();
+            assert!(!done);
+            assert_eq!(event["sample_rate"], audio.sample_rate);
+            match event["type"].as_str() {
+                Some("speech.audio.delta") => {
+                    let pcm = crate::b64::decode(event["audio"].as_str().unwrap()).unwrap();
+                    assert_eq!(pcm.len() % 2, 0);
+                    frames += pcm.len() / 2;
+                }
+                Some("speech.audio.done") => done = true,
+                _ => panic!("unexpected speech event: {event}"),
+            }
+        }
+        assert!(frames > 0 && done, "{events}");
         let body = json!({"model":"voice","input":["first","second"],"max_frames":2});
         let batch = call("oxinfer_speech", body);
         let data = batch["structuredContent"]["data"].as_array().unwrap();
