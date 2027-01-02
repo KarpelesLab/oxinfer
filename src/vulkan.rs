@@ -780,6 +780,7 @@ pub struct VulkanBackend {
     specialize: bool,
     routed: moe::Pipelines,
     experts: bool,
+    decode_experts: bool,
     cmd_pool: H,
     /// Weights in device-local memory behind a staging buffer, activations copied up and down
     /// per batch; otherwise everything in host-visible memory the shaders use directly.
@@ -833,6 +834,15 @@ impl Drop for VulkanBackend {
 
 fn choose_steps(kind: u32, name: &str, mode: Option<&str>, limit: Option<usize>) -> bool {
     crate::gpu::vulkan_plan(kind == DEVICE_TYPE_DISCRETE, kind == DEVICE_TYPE_INTEGRATED, name, mode, limit)
+}
+
+fn expert_policy(kind: u32, name: &str, mode: Option<&str>, limit: Option<usize>) -> (bool, bool) {
+    let enabled = choose_steps(kind, name, mode, limit);
+    // GB10 uses one memory pool. Its CPU can read a few selected experts
+    // faster than submitting a whole layer, especially with Q4_K. Keep the
+    // batched prompt on the GPU, and allow an explicit override for both.
+    let prompt_only = kind == DEVICE_TYPE_INTEGRATED && name == "NVIDIA GB10" && mode != Some("1");
+    (enabled, enabled && !prompt_only)
 }
 
 /// A driver that declines a decode shader can still run the matrix kernels.
@@ -1072,6 +1082,7 @@ impl VulkanBackend {
             binding_count: bindings.len() as u32,
             bindings: bindings.as_ptr(),
         };
+        let (experts, decode_experts) = expert_policy(dev_type, &dev_name, std::env::var("OXINFER_VULKAN_MOE").ok().as_deref(), limit);
         // Built up field by field so that a failure half-way frees what exists (Drop).
         let mut be = VulkanBackend {
             core: core.clone(),
@@ -1100,7 +1111,8 @@ impl VulkanBackend {
                 limit,
             ),
             routed: Default::default(),
-            experts: choose_steps(dev_type, &dev_name, std::env::var("OXINFER_VULKAN_MOE").ok().as_deref(), limit),
+            experts,
+            decode_experts,
             cmd_pool: 0,
             staged: staged.unwrap_or(dev_type != DEVICE_TYPE_INTEGRATED && dev_type != DEVICE_TYPE_CPU),
             whole_steps: (limit.is_none() || crate::gpu::decode_enabled())
@@ -1891,7 +1903,7 @@ impl Backend for VulkanBackend {
     }
 
     fn moe_decode(&self) -> bool {
-        self.experts && crate::gpu::decode_enabled() && crate::gpu::moe_offload()
+        self.decode_experts && crate::gpu::decode_enabled() && crate::gpu::moe_offload()
     }
 
     fn upload_moe(
@@ -1963,6 +1975,17 @@ mod tests {
     use super::*;
     use crate::kernels;
     use crate::quant::{Q4Matrix, QMatrix, dequantize_rows_q4, from_mlx_q4, mlx_dequant_row, quantize_bf16, quantize_q4};
+
+    #[test]
+    fn expert_policy_accounts_for_device_and_short_replies() {
+        let gb10 = |mode, limit| expert_policy(DEVICE_TYPE_INTEGRATED, "NVIDIA GB10", mode, limit);
+        assert_eq!(gb10(None, None), (true, false));
+        assert_eq!(gb10(None, Some(8)), (false, false));
+        assert_eq!(gb10(Some("1"), Some(2)), (true, true));
+        assert_eq!(gb10(Some("0"), None), (false, false));
+        assert_eq!(expert_policy(DEVICE_TYPE_INTEGRATED, "other", None, None), (false, false));
+        assert_eq!(expert_policy(DEVICE_TYPE_DISCRETE, "other", None, None), (true, true));
+    }
 
     #[test]
     fn automatic_steps_and_overrides() {
