@@ -90,6 +90,7 @@ const CAP_LABEL = {
   'text-to-video': 'text to video',
   'image-to-video': 'image to video',
   'voice-isolation': 'voice isolation',
+  'source-separation': 'source separation',
   'text-to-music': 'text to music',
   'depth-estimation': 'depth',
   segmentation: 'segmentation',
@@ -256,7 +257,7 @@ function toggle(f) {
 }
 
 // The abilities a row lists: not the one its kind is named for.
-const KIND_CAP = { embedding: 'embeddings', image: 'text-to-image', 'speech-to-text': 'speech-to-text', 'text-to-speech': 'text-to-speech', video: 'text-to-video', depth: 'depth-estimation', segmentation: 'segmentation', ocr: 'ocr', audio: 'voice-isolation', music: 'text-to-music' };
+const KIND_CAP = { embedding: 'embeddings', image: 'text-to-image', 'speech-to-text': 'speech-to-text', 'text-to-speech': 'text-to-speech', video: 'text-to-video', depth: 'depth-estimation', segmentation: 'segmentation', ocr: 'ocr', music: 'text-to-music' };
 function rowCaps(f) {
   const m = f.m;
   const kind = catalogGroup(m);

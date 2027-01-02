@@ -134,7 +134,7 @@ export function voiceFamily(m) {
 
 const PAGES = {
   chat: 'chat', decision: 'decide', voice: 'voice', image: 'image', video: 'video',
-  transcription: 'transcribe', speech: 'speak', isolation: 'isolate', embedding: 'embed',
+  transcription: 'transcribe', speech: 'speak', isolation: 'isolate', separation: 'separate', embedding: 'embed',
   'computer-use': 'computer-use', language: 'text', responses: 'responses',
   audio_embedding: 'embed', rerank: 'rerank', segmentation: 'segment', depth: 'depth', ocr: 'ocr',
 };
@@ -162,6 +162,7 @@ const TOOLS = {
   video: ['Video', 'movie', { 'text-to-video': 'generate', 'image-to-video': 'image frames', 'audio-input': 'audio', 'video-input': 'video references' }],
   transcription: ['Transcribe', 'speech to text', { translation: 'translate', 'emotion-recognition': 'emotion classification' }],
   speech: ['Speak', 'text to speech TTS', { 'voice-cloning': 'clone a voice', 'text-to-audio': 'generate sounds' }],
+  separation: ['Separate', 'source separation audio music stems vocals drums bass instruments demucs'],
   isolation: ['Isolate', 'voice isolation remove noise background'],
   embedding: ['Embed', 'embeddings text vectors similarity'],
   audio_embedding: ['Audio embeddings', 'audio vectors'],
@@ -237,7 +238,7 @@ const available = computed(() => {
     // preview. Carry the input requirements of that same advertisement.
     if (m.capabilities_source === 'catalog' && cluster?.loaded?.length &&
         cluster.kind === m.kind && cluster.capabilities_source !== 'catalog' && Array.isArray(cluster.capabilities)) {
-      for (const field of ['capabilities', 'capabilities_source', 'voice_reference_text', 'transcription', 'control_type', 'context_length', 'runtime']) {
+      for (const field of ['capabilities', 'capabilities_source', 'voice_reference_text', 'transcription', 'sources', 'sample_rate', 'segment', 'control_type', 'context_length', 'runtime']) {
         model[field] = cluster[field];
       }
     }
@@ -278,6 +279,9 @@ function remoteEntry(c) {
     control_type: c.control_type,
     voice_reference_text: c.voice_reference_text,
     transcription: c.transcription,
+    sources: c.sources,
+    sample_rate: c.sample_rate,
+    segment: c.segment,
     loaded: c.loaded.length > 0,
     busy: false,
     memory: at?.memory || 0,
@@ -481,6 +485,8 @@ export function catalogGroup(m) {
       return 'stt';
     case 'text-to-speech':
       return 'tts';
+    case 'separation':
+      return 'audio';
     case 'audio':
     case 'music':
     case 'depth':
@@ -503,7 +509,7 @@ export function catalogGroups(m) {
   const tasks = {
     decisions: 'decision', 'speech-to-text': 'stt', 'text-to-speech': 'tts',
     'text-to-audio': 'audio', 'speech-to-speech': 'audio', 'text-to-image': 'image',
-    'emotion-recognition': 'audio', 'voice-isolation': 'audio', embeddings: 'embedding',
+    'emotion-recognition': 'audio', 'voice-isolation': 'audio', 'source-separation': 'audio', embeddings: 'embedding',
   };
   for (const c of m.capabilities || []) {
     if (tasks[c]) groups.add(tasks[c]);

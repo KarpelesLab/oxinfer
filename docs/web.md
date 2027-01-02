@@ -87,8 +87,8 @@ normal setup dialog with that precision selected. Comparing models does
 not download or load them.
 
 The pages are in two levels (`web/src/components/NavBar.vue`). The top row has six entries:
-**Models**, **Chat**, **Create** (Image, Video), **Audio** (Transcribe, Speak, Voice chat, Isolate),
-**Tools** (Files, Media jobs, Embed, Rerank, Segment, Depth, OCR, Computer use, Text tools, Compare replies, Background replies, Decisions, Reports, Connect apps) and **Server** (Status, Cluster, API keys). Models and Chat are
+**Models**, **Chat**, **Create** (Image, Video), **Audio** (Transcribe, Speak, Voice chat, Isolate, Separate),
+**Tools** (Files, Media jobs, Embed, Rerank, Segment, Depth, OCR, Computer use, Text tools, Compare replies, Background replies, Decisions, Reports, Connect apps) and **Server** (Status, Cluster, Learning, API keys). Models and Chat are
 pages; the four others are groups, and the pages of the group shown are a second row under the
 first, with the group and the page both marked. A group opens on the page last used in it (kept
 in the browser's session storage, so it holds across a reload of the tab), on its first page
@@ -102,8 +102,8 @@ before that.
 - A group with a single page for this backend and this key shows as that page: the wasm site has
   Chat and Image and no second row, and a user key has Chat, Create, Audio and Tools.
 - Every page has its address, `?mode=NAME`, with the names the flat row of tabs had (`models`,
-  `chat`, `image`, `video`, `transcribe`, `speak`, `voice`, `isolate`, `files`, `jobs`, `compare`, `responses`, `embed`, `rerank`, `segment`, `depth`, `ocr`, `computer-use`, `text`, `decide`, `perturb`, `connect`, `status`,
-  `cluster`, `keys`): the entries are links to them, and the address follows the page shown.
+  `chat`, `image`, `video`, `transcribe`, `speak`, `voice`, `isolate`, `separate`, `files`, `jobs`, `compare`, `responses`, `embed`, `rerank`, `segment`, `depth`, `ocr`, `computer-use`, `text`, `decide`, `perturb`, `connect`, `status`,
+  `cluster`, `learning`, `keys`): the entries are links to them, and the address follows the page shown.
   Without `mode`, an admin lands on Chat when a chat model is loaded and on Models otherwise; a
   name that is not a page of this backend and key gives the same page.
 - Cluster is listed whether or not the server is in a cluster: it is also the page where it
@@ -124,6 +124,7 @@ before that.
 | **Speak** | For [ZONOS3-Small](zonos.md#http-mcp-and-the-web-ui), describe a voice, add reference clips or generate a sound. The model also appears in **Chat** for questions and captions and in **Transcribe** with a translation target. Select a [named voice](server.md#spoken-replies-lfm3-omni-haru) or give a voice reference on supported models. Supply the reference transcript when prompted. Drama and compatible Orpheus checkpoints take up to 16 reference clips. Speech models can generate up to 64 clips at once with one line per clip and a shared reference or individual voice IDs. ZONOS3 also exposes speaker conditioning and speaking rate. LFM3-Omni produces one clip per request. |
 | **Voice chat** | Ask for a spoken reply from [LFM3-Omni or Haru](server.md#spoken-replies-lfm3-omni-haru). Start with a recording. LFM3-Omni also accepts typed questions, images and a visual token budget. For Haru, set a character card, optional voice reference, longest answer and silence cutoff. Both offer sampling controls and [live playback](#listening-while-a-model-generates-speech). Copy the transcript, download a WAV or open the recording in another tool. |
 | **Isolate** | [Separate voice and background](voice-isolation.md) from a recording, listen to each track, and download the two float32 WAVs. Choose an output sample rate or keep the original. Load the model with `mode=streaming` for the realtime checkpoint. |
+| **Separate** | Split a recording into [music stems](#separating-music), switch between tracks at the same playback position and download each WAV. |
 | **Video** | Start, follow, cancel or delete jobs and download the available video and audio tracks. The draft and active uploads stay in the tab while you use other tools. Check which worker ran a job, reuse its seed or choose *Run again* to submit the same inputs and settings without overwriting your draft. Replay keeps up to eight seeded requests within a 32 MiB budget. It needs the original model and unexpired inputs. The selected pipeline determines the settings. MiniMax-H3 offers motion guidance and Ref2VA inputs. LTX offers audio, retakes, guidance, conditioning videos and adapter options. MAGI-2 preview accepts an optional refinement size and, with an image encoder, a first frame or reference images. LongCat and Joi offer portrait and speech inputs. |
 | **Files** | Upload, retrieve, download, reuse and delete [temporary files](#temporary-files). Available when the server advertises file support for the current key. |
 | **Media jobs** | [Find recent jobs](#media-jobs), follow progress, cancel work or open a result by ID. Requires temporary files. |
@@ -501,6 +502,26 @@ destination before sending it. If there is already a draft, choose to append
 the incoming text, replace the draft, or keep it. These actions pass text
 in memory and never put it in a link.
 
+### Separating music
+
+Open **Audio → Separate** and choose a [Demucs](demucs.md) model. The standard
+model separates drums, bass, vocals and everything else. The six-stem model
+adds guitar and piano. Choose all tracks, individual stems, or one stem
+plus the rest of the mix. For example, select **One stem and the rest of the
+mix** and **Vocals** for a vocal track and an instrumental.
+
+Use a local recording or a temporary file. The server accepts WAV and,
+with media support, other audio formats such as FLAC. A minute of four
+stereo float32 tracks at 44.1 kHz takes about 85 MB. Choose 16-bit PCM to halve
+that size. With temporary files in automatic mode the browser uploads large
+inputs once and requests file IDs for outputs. Only the stem you play or
+download needs to travel back.
+
+Select **Separate stems**. You can also [run in the background](#media-jobs).
+Switch between **Original** and the individual tracks to hear the same passage.
+Use **Download WAV** or **Open with…** beside any stem to save it or send it
+to another tool, such as Transcribe.
+
 ### Reviewing a recording
 
 Select several recordings together in the file picker to process them
@@ -617,7 +638,7 @@ copies a single block without its fences.
 ### Media jobs
 
 In **Depth** (including video and 3D panoramas), **Segment**, **OCR**,
-**Transcribe**, **Speak** or **Isolate**, choose **Run in background** to
+**Transcribe**, **Speak**, **Isolate** or **Separate**, choose **Run in background** to
 keep processing after leaving the tool. Speak and Transcribe support
 individual clips and batches. Turn off live playback or streaming text
 first. Finished clips wait for you to press Play. You can also request a one-time [HTTPS callback](server.md#https-job-callbacks).
@@ -762,7 +783,7 @@ Choose or drop one or more files and press **Upload files**. The page reserves e
 `PUT`. On an uploaded file or a saved result, choose **Open with…**, pick a
 tool and model, then press **Open**. Only compatible inputs are offered.
 You can also choose **Open with…** directly on a generated image, video,
-speech clip or isolated track. For example, open a generated image as a first
+speech clip, isolated track or stem. For example, open a generated image as a first
 video frame or send a finished clip to Transcribe. Review the settings before
 running the model. An inline result stays in this tab until submission.
 A temporary file travels by ID through the current server even when another

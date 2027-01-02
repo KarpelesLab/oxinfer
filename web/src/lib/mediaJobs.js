@@ -1,3 +1,5 @@
+import { stemName } from './separation.js';
+
 export const textJobs = {
   '/v1/ocr': 'Text recognition',
   '/v1/audio/transcriptions': 'Transcription or emotion',
@@ -9,6 +11,7 @@ export const labels = {
   '/v1/images/depth': 'Image depth', '/v1/videos/depth': 'Video depth',
   '/v1/images/edits': 'Image edit', '/v1/images/generations': 'Image generation',
   '/v1/audio/speech': 'Speech', '/v1/audio/isolations': 'Voice isolation',
+  '/v1/audio/separations': 'Source separation',
 };
 export function jobLabel(job) {
   return [labels[job.endpoint] || 'Media', job.model].filter(Boolean).join(' · ');
@@ -55,6 +58,7 @@ export function mediaOutputs(job, files) {
   const items = job.endpoint === '/v1/audio/speech' ? [...data.data].sort((a, b) => a.index - b.index) : data.data;
   items.forEach((item, i) => {
     if (job.endpoint === '/v1/audio/speech') add(item, `speech-${(item.index ?? i) + 1}.${item.content_type === 'audio/pcm' ? 'pcm' : 'wav'}`);
+    else if (job.endpoint === '/v1/audio/separations') add(item, stemName(item, i) + '.wav');
     else {
       const name = item.layer_index == null ? `image-${(item.image_index ?? i) + 1}.png` : `layer-${item.layer_index}.png`;
       add(item, name, item.seed_str ? 'Seed ' + item.seed_str : '');

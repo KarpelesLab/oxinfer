@@ -13,7 +13,7 @@ const props = defineProps({
 });
 const emit = defineEmits(['update:modelValue', 'manage']);
 
-const KIND_WORD = { decision: 'decision', chat: 'chat', image: 'image', depth: 'depth estimation', ocr: 'OCR', transcription: 'speech-to-text', speech: 'text-to-speech', embedding: 'embedding', rerank: 'reranking', voice: 'voice-chat', isolation: 'voice isolation', audio_embedding: 'audio embedding', video: 'video' };
+const KIND_WORD = { decision: 'decision', chat: 'chat', image: 'image', depth: 'depth estimation', ocr: 'OCR', transcription: 'speech-to-text', speech: 'text-to-speech', embedding: 'embedding', rerank: 'reranking', voice: 'voice-chat', isolation: 'voice isolation', separation: 'source separation', audio_embedding: 'audio embedding', video: 'video' };
 const word = computed(() => KIND_WORD[props.kind] || props.kind);
 const models = computed(() => modelsOf(props.kind));
 const selectPage = inject('selectPage', null);

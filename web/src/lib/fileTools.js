@@ -51,6 +51,7 @@ export function fileTools(models, type, features = {}) {
           if (audio) add();
           if (image && voiceFamily(model) === 'lfm3_omni' && (!caps.length || has('image-input'))) add('voice-image', 'Voice chat with an image');
           break;
+        case 'separation':
         case 'isolation':
         case 'audio_embedding':
           if (audio) add();

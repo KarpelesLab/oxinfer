@@ -18,7 +18,7 @@ import { serves, selectModelView, store, cachedCheckpoints, catalogFamilies, cat
 for (const [kind, page] of Object.entries({
   chat: 'chat', image: 'image', transcription: 'transcribe', speech: 'speak',
   video: 'video', embedding: 'embed', rerank: 'rerank', segmentation: 'segment',
-  isolation: 'isolate', depth: 'depth', ocr: 'ocr', 'computer-use': 'computer-use',
+  isolation: 'isolate', separation: 'separate', depth: 'depth', ocr: 'ocr', 'computer-use': 'computer-use',
 })) {
   assert.equal(selectModelView({ id: 'alias', kind }), page);
   assert.equal(store.chosen[kind], 'alias');
