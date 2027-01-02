@@ -80,12 +80,11 @@ impl ImageInputs {
                 media_slot(value, |id| self.files.get(id).map(Content::encoded).ok_or_else(invalid))?;
             }
         }
-        let mut wire = req.clone();
-        wire.body = body.to_string().into_bytes();
-        if wire.body.len() > limit {
+        let bytes = body.to_string().into_bytes();
+        if bytes.len() > limit {
             return Err(too_large());
         }
-        Ok(Some(wire))
+        Ok(Some(req.copy_with_body(bytes)))
     }
 }
 
@@ -321,13 +320,18 @@ impl Resolver<'_> {
     // one could turn bytes in a stored file into extra model parameters.
     fn form(&mut self, parts: Vec<media::Part<'_>>, fields: &[&str]) -> ApiResult<(String, Vec<u8>)> {
         let boundary = format!("oxinfer-{}", random_id());
-        let mut out = Vec::new();
+        // Keep borrowed uploads and shared files in place until we have the
+        // exact wire length. Growing a large Vec for its final CRLF or a
+        // second attachment otherwise relocates the entire first upload.
+        let mut chunks = Vec::with_capacity(parts.len());
+        let end = format!("--{boundary}--\r\n");
+        let mut total = end.len();
         for mut p in parts {
             if p.name == "file_mode" {
                 continue;
             }
             if fields.contains(&"file") && p.name == "file_id" {
-                if node_of(&p.text()).is_none() {
+                if p.filename.is_some() || p.data.len() > 128 || node_of(&p.text()).is_none() {
                     return Err(invalid());
                 }
                 p.name = "file".into();
@@ -351,21 +355,31 @@ impl Resolver<'_> {
             {
                 return Err(ApiError::bad("invalid multipart headers"));
             }
-            write!(out, "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"", p.name).unwrap();
+            let mut header = Vec::new();
+            write!(header, "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"", p.name).unwrap();
             if let Some(name) = p.filename {
-                write!(out, "; filename=\"{name}\"").unwrap();
+                write!(header, "; filename=\"{name}\"").unwrap();
             }
             if let Some(mime) = p.content_type {
-                write!(out, "\r\nContent-Type: {mime}").unwrap();
+                write!(header, "\r\nContent-Type: {mime}").unwrap();
             }
-            out.extend_from_slice(b"\r\n\r\n");
-            out.extend_from_slice(shared.as_deref().map_or(p.data.as_ref(), Vec::as_slice));
-            out.extend_from_slice(b"\r\n");
-            if out.len() > self.api.opts.max_body {
-                return Err(too_large());
-            }
+            header.extend_from_slice(b"\r\n\r\n");
+            let len = shared.as_deref().map_or(p.data.len(), Vec::len);
+            total = total
+                .checked_add(header.len() + 2)
+                .and_then(|n| n.checked_add(len))
+                .filter(|&n| n <= self.api.opts.max_body)
+                .ok_or_else(too_large)?;
+            chunks.push((header, p.data, shared));
         }
-        write!(out, "--{boundary}--\r\n").unwrap();
+        let mut out = Vec::with_capacity(total);
+        for (header, data, shared) in chunks {
+            out.extend_from_slice(&header);
+            out.extend_from_slice(shared.as_deref().map_or(data.as_ref(), Vec::as_slice));
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(end.as_bytes());
+        debug_assert_eq!(out.len(), total);
         Ok((format!("multipart/form-data; boundary={boundary}"), out))
     }
 }
@@ -474,11 +488,12 @@ pub(super) fn prepare(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult
     let mut replacement = None;
     // Don't parse or copy ordinary inference traffic just to look for IDs.
     let may_contain = |needle: &[u8]| memchr::memmem::find(&req.body, needle).is_some();
+    let multipart = req.content_type.as_deref().is_some_and(|ct| ct.starts_with("multipart/"));
     let job_fields = jobs::supported(path)
         && req.method.eq_ignore_ascii_case("POST")
-        && (may_contain(b"async") || may_contain(b"callback_") || may_contain(b"\\u"));
+        && (multipart || may_contain(b"async") || may_contain(b"callback_") || may_contain(b"\\u"));
     if !req.body.is_empty()
-        && (job_fields || may_contain(b"file-") || may_contain(b"file_mode") || may_contain(b"file_id") || may_contain(b"\\u"))
+        && (multipart || job_fields || may_contain(b"file-") || may_contain(b"file_mode") || may_contain(b"file_id") || may_contain(b"\\u"))
     {
         let mut resolver = Resolver {
             api,
@@ -487,7 +502,7 @@ pub(super) fn prepare(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult
             count: 0,
             images: image.then_some(&mut images),
         };
-        if req.content_type.as_deref().is_some_and(|ct| ct.starts_with("multipart/")) {
+        if multipart {
             let mut parts = media::multipart(req.content_type.as_deref(), &req.body)?;
             if job_fields {
                 job = jobs::Options::form(api, &mut parts)?;
@@ -498,9 +513,18 @@ pub(super) fn prepare(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult
             for p in parts.iter().filter(|p| p.name == "file_mode") {
                 mode(&mut setting, &p.text())?;
             }
-            let form = resolver.form(parts, fields)?;
-            if setting.is_some() || resolver.count != 0 {
-                replacement = Some(form);
+            // Inspect only field names and short text parts. Arbitrary binary
+            // data often contains sequences such as a JSON Unicode escape.
+            if setting.is_some()
+                || parts.iter().any(|p| {
+                    (p.name == "file_id" && fields.contains(&"file"))
+                        || (p.filename.is_none()
+                            && p.data.len() <= 128
+                            && fields.contains(&p.name.trim_end_matches("[]"))
+                            && node_of(&p.text()).is_some())
+                })
+            {
+                replacement = Some(resolver.form(parts, fields)?);
             }
         } else {
             let mut body = json_body(req)?;
@@ -539,8 +563,7 @@ pub(super) fn prepare(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult
             job,
         });
     }
-    let mut sub = req.clone();
-    if let Some((ct, bytes)) = replacement {
+    let mut sub = if let Some((ct, bytes)) = replacement {
         if bytes
             .len()
             .checked_sub(images.id_bytes)
@@ -549,9 +572,12 @@ pub(super) fn prepare(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult
         {
             return Err(too_large());
         }
-        sub.body = bytes;
+        let mut sub = req.copy_with_body(bytes);
         sub.content_type = Some(ct);
-    }
+        sub
+    } else {
+        req.clone()
+    };
     sub.query = query.join("&");
     Ok(Prepared {
         request: Some(sub),

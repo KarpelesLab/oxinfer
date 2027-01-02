@@ -986,6 +986,32 @@ pub struct ApiRequest {
 }
 
 impl ApiRequest {
+    /// Preserve the complete request context when rewriting a body. Cloning
+    /// the original first would also copy every uploaded image or recording.
+    fn copy_with_body(&self, body: Vec<u8>) -> Self {
+        Self {
+            method: self.method.clone(),
+            path: self.path.clone(),
+            query: self.query.clone(),
+            content_type: self.content_type.clone(),
+            authorization: self.authorization.clone(),
+            origin: self.origin.clone(),
+            host: self.host.clone(),
+            peer: self.peer.clone(),
+            user_agent: self.user_agent.clone(),
+            session: self.session.clone(),
+            forwarded: self.forwarded.clone(),
+            cluster: self.cluster.clone(),
+            hops: self.hops,
+            conversation_time: self.conversation_time,
+            proxied: self.proxied,
+            mcp_version: self.mcp_version.clone(),
+            mcp_method: self.mcp_method.clone(),
+            mcp_name: self.mcp_name.clone(),
+            body,
+        }
+    }
+
     fn bearer(&self) -> &str {
         self.authorization
             .as_deref()

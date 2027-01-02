@@ -180,6 +180,42 @@ fn image_inputs_borrow_authorized_bytes_and_only_expand_for_workers() {
 }
 
 #[test]
+fn multipart_job_uses_fields_only_and_preserves_request_context() {
+    let dir = TestDir::new("file-job-rewrite");
+    let api = server(&dir);
+    let path = "/v1/audio/transcriptions";
+    let ty = "multipart/form-data; boundary=b";
+    let payload = "file_id file- async callback_url file_mode \\u";
+    let form = |controls: &str| {
+        let data =
+            format!("--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n{payload}\r\n{controls}--b--\r\n");
+        ApiRequest::new("POST", path, Some(ty), data.into_bytes()).with_authorization("Bearer boot")
+    };
+    let untouched = input::prepare(&api, &form(""), path).unwrap();
+    assert!(untouched.request.is_none() && untouched.job.is_none() && untouched.save.is_none());
+
+    let mut req = form("--b\r\nContent-Disposition: form-data; name=\"async\"\r\n\r\ntrue\r\n");
+    req.query = "lang=fr".into();
+    req.session = Some("archive".into());
+    req.peer = Some("127.0.0.1:6000".into());
+    req.mcp_method = Some("tools/call".into());
+    req.proxied = true;
+    let prepared = input::prepare(&api, &req, path).unwrap();
+    assert!(prepared.job.is_some());
+    let sub = prepared.request.unwrap();
+    assert_eq!(sub.session, req.session);
+    assert_eq!(sub.peer, req.peer);
+    assert_eq!(sub.mcp_method, req.mcp_method);
+    assert_eq!(sub.query, req.query);
+    assert_eq!(sub.authorization, req.authorization);
+    assert!(sub.proxied);
+    assert_eq!(sub.body.capacity(), sub.body.len());
+    let parts = media::multipart(sub.content_type.as_deref(), &sub.body).unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].data.as_ref(), payload.as_bytes());
+}
+
+#[test]
 fn typed_inputs_only_and_multipart_reassembly() {
     let dir = TestDir::new("file-requests");
     let api = server(&dir);
