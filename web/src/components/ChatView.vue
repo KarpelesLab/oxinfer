@@ -41,6 +41,7 @@ const props = defineProps({
 const emit = defineEmits(['busy', 'error', 'reset-system', 'tools']);
 const openText = inject('openText');
 const ChatTokenIds = defineAsyncComponent(() => import('./ChatTokenIds.vue'));
+const background = computed(() => props.native && store.status?.response_storage && modelsOf('responses').some(m => m.id === props.modelName));
 const compare = computed(() => props.native && modelsOf('chat').length > 1);
 
 const messages = ref([]); // { role: 'user' | 'model' | 'tool', text, thinking, media, name, args, result, running }
@@ -770,6 +771,8 @@ defineExpose({ newConversation, send, draft, messages, useTools });
           <button v-if="countAvailable && draft.trim()" type="button" class="link"
             title="Send the draft and history to the tokenizer. This may load the model."
             @click="counting ? resetCount() : checkContext()">{{ counting ? 'Cancel count' : 'Count tokens' }}</button>
+          <button v-if="background && draft.trim() && !attachments.length && !edit" type="button" class="link"
+            title="Review just this draft without the chat history or settings" @click="openText('responses', draft)">Draft background reply</button>
           <template v-if="canAttach">
             <input ref="fileInput" class="sr-only" type="file" :accept="accepts" :multiple="!audioChat" tabindex="-1" aria-hidden="true" @change="attach($event.target.files); $event.target.value = ''" />
             <button type="button" class="quiet" :disabled="!session" :title="'Attach ' + mediaKinds.join(', ')" @click="fileInput.click()">Attach…</button>

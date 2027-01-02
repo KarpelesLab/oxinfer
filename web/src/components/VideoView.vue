@@ -5,7 +5,9 @@ import SettingsPanel from './SettingsPanel.vue';
 // selected ID so aliases and remote models get the same controls.
 import { computed, inject, onActivated, onDeactivated, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { store, fmtBytes, fmtSecs, modelsOf } from '../lib/native.js';
-import { callbackIssue, currentJob, running, saveReplay, videoSeed } from '../lib/videoJobs.js';
+import JobCallback from './JobCallback.vue';
+import { callbackIssue, currentJob, running, submissionError } from '../lib/jobs.js';
+import { saveReplay, videoSeed } from '../lib/videoJobs.js';
 import { validSeed } from '../lib/seed.js';
 import CopyText from './CopyText.vue';
 import { readSse } from '../lib/api.js';
@@ -18,13 +20,7 @@ const emit = defineEmits(['manage', 'busy']);
 
 const model = computed({ get: () => store.chosen.video || '', set: (v) => (store.chosen.video = v) });
 const prompt = ref('');
-const notify = ref(false);
-const callback = ref('');
-const callbackError = computed(() => callbackIssue(callback.value));
-function clearCallback() {
-  notify.value = false;
-  callback.value = '';
-}
+const callback = ref(null);
 const seconds = ref('5');
 const size = ref('');
 const steps = ref('');
@@ -73,13 +69,13 @@ const validClips = computed(() =>
 );
 const badSeed = computed(() => !joi.value && seed.value !== '' && !validSeed(seed.value));
 const ready = computed(() => {
-  if (!model.value || working.value || badSeed.value || callbackError.value) return false;
+  if (!model.value || working.value || badSeed.value || callbackIssue(callback.value)) return false;
   if (joi.value) return !!first.value;
   if (refsOnly.value && !refs.value.length) return false;
   return !!prompt.value.trim() && (!longcat.value || (audio.value && validClips.value));
 });
 watch([model, pipeline], () => {
-  clearCallback();
+  callback.value = null;
   first.value = last.value = audio.value = null;
   refs.value = [];
   seconds.value = magi.value ? '10' : '5';
@@ -169,7 +165,7 @@ watch(() => visible.value && running(job.value) ? job.value.id : '', async (id, 
 function form() {
   const f = new FormData();
   f.append('model', model.value);
-  if (notify.value && callback.value.trim()) f.append('callback_url', callback.value.trim());
+  if (callback.value?.trim()) f.append('callback_url', callback.value.trim());
   if (prompt.value.trim()) f.append('prompt', prompt.value.trim());
   if (first.value && !refsOnly.value && (avatar.value || images.value)) appendMedia(f, 'first_frame', first.value);
   if (pipeline.value !== 'h3' && audio.value) appendMedia(f, 'audio_input', audio.value);
@@ -195,10 +191,10 @@ async function generate(saved) {
   error.value = '';
   working.value = true;
   submission = new AbortController();
-  const notifying = !saved && notify.value && !!callback.value.trim();
+  const notifying = !saved && !!callback.value?.trim();
   try {
     const body = saved || form();
-    if (!saved) clearCallback();
+    if (!saved) callback.value = null;
     const { signal } = submission;
     const r = await (await store.api.raw('v1/videos', { method: 'POST', body, signal })).json();
     if (signal.aborted) return;
@@ -208,10 +204,7 @@ async function generate(saved) {
     selected.value = r.id;
   } catch (e) {
     if (e.name !== 'AbortError') {
-      // Keep a reflected callback address out of the error retained by this view.
-      error.value = notifying && /https:/i.test(e.message)
-        ? 'The server rejected this submission. Check the callback URL or try without a notification.'
-        : e.message;
+      error.value = submissionError(e, notifying);
     }
   }
   working.value = false;
@@ -313,21 +306,17 @@ watch([() => job.value?.status === 'completed' ? job.value.id : '', visible], ([
 });
 
 onActivated(() => {
-  window.addEventListener('pagehide', clearCallback);
   visible.value = true;
   refreshJobs();
   timer ??= setInterval(refreshJobs, 5000);
 });
 onDeactivated(() => {
-  window.removeEventListener('pagehide', clearCallback);
-  clearCallback();
   mediaElement.value?.pause();
   visible.value = false;
   deleting.value = '';
   if (!active.value) stopPoll();
 });
 onUnmounted(() => {
-  window.removeEventListener('pagehide', clearCallback);
   submission?.abort();
   clearInterval(timer);
   stopPoll();
@@ -384,20 +373,7 @@ onUnmounted(() => {
       <div class="stack">
         <h2>{{ joi ? 'Motion prompt (optional)' : 'Prompt' }}</h2>
         <textarea v-model="prompt" class="field big" rows="4" aria-label="Prompt" :placeholder="avatar ? 'The speaker smiles and nods gently…' : 'A red fox trots across a snowy clearing at dawn, its breath steaming…'"></textarea>
-        <div class="callback">
-          <label class="inline">
-            <input type="checkbox" v-model="notify" :disabled="working" @change="callback = ''" />
-            Notify a service when this job ends
-          </label>
-          <template v-if="notify">
-            <label class="block">Callback URL (optional)
-              <input v-model="callback" class="field" type="url" autocomplete="off" autocapitalize="none" spellcheck="false"
-                placeholder="https://example.org/video" aria-describedby="callback-hint" :aria-invalid="!!callbackError" />
-            </label>
-            <p id="callback-hint" class="hint">Use an HTTPS address. Public destinations are allowed by default. The server sends one JSON POST with job details, status and paths to check the job and fetch a successful result. It omits the prompt and API credentials. Leave blank to skip. <strong>Run again</strong> skips notifications.</p>
-            <p v-if="callbackError" class="error" role="alert">{{ callbackError }}</p>
-          </template>
-        </div>
+        <JobCallback v-model="callback" :disabled="working" video />
         <div>
           <button type="button" class="primary" :disabled="!ready" data-testid="video-generate" @click="generate()">{{ working ? 'Starting…' : 'Generate video' }}</button>
         </div>
@@ -464,9 +440,6 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.callback { max-width: 68ch; min-width: 0; }
-.callback .block { grid-template-columns: minmax(0, 1fr); }
-.callback input[type=url] { min-width: 0; }
 .big {
   max-width: 68ch;
   resize: vertical;

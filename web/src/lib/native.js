@@ -113,6 +113,7 @@ export function serves(m, want) {
   if (want === 'image' && has('text-to-image')) return true;
   if (want === 'chat' && (kind === 'image' || kind === 'speech') && has('text')) return true;
   if (want === 'transcription' && kind === 'speech' && has('speech-to-text')) return true;
+  if (want === 'responses') return !!store.status?.response_storage && !m.remote && serves(m, 'language');
   if (want === 'language') return kind === 'chat' && !decisions && m.runtime !== 'fermion';
   if (want === 'chat' && decisions) return false;
   // GigaAM SSL only produces audio vectors. Older servers and some
@@ -134,7 +135,7 @@ export function voiceFamily(m) {
 const PAGES = {
   chat: 'chat', decision: 'decide', voice: 'voice', image: 'image', video: 'video',
   transcription: 'transcribe', speech: 'speak', isolation: 'isolate', embedding: 'embed',
-  'computer-use': 'computer-use', language: 'text',
+  'computer-use': 'computer-use', language: 'text', responses: 'responses',
   audio_embedding: 'embed', rerank: 'rerank', segmentation: 'segment', depth: 'depth', ocr: 'ocr',
 };
 
@@ -151,6 +152,7 @@ export function viewKind(m) {
 const TOOLS = {
   chat: ['Chat', 'conversation questions', { 'image-input': 'images vision', 'audio-input': 'audio', 'video-input': 'video', tools: 'tools', thinking: 'reasoning' }],
   decision: ['Decisions', 'choices scores classify', { choice: 'choice', 'image-input': 'images', 'video-input': 'video' }],
+  responses: ['Background replies', 'response storage jobs tasks queue'],
   language: ['Text tools', 'tokenize detokenize tokens complete completion prompts'],
   voice: ['Voice chat', 'speech to speech recording', { 'voice-cloning': 'clone a voice', 'image-input': 'images vision' }],
   image: ['Images', 'image', {

@@ -30,6 +30,7 @@ function deferred(loader) {
   });
 }
 const TextTools = deferred(() => import('./components/TextTools.vue'));
+const ResponseJobs = deferred(() => import('./components/ResponseJobs.vue'));
 const CompareReplies = deferred(() => import('./components/CompareReplies.vue'));
 const FilesView = deferred(() => import('./components/FilesView.vue'));
 const TranscribeView = deferred(() => import('./components/TranscribeView.vue'));
@@ -60,13 +61,17 @@ const auto = params.get('auto') === '1';
 const WASM_MODES = ['chat', 'image'];
 const NATIVE_MODES = ALL_MODES;
 // What a user key may do (the server refuses it the rest): the models that are downloaded.
-const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'isolate', 'video', 'embed', 'rerank', 'segment', 'computer-use', 'depth', 'ocr', 'decide', 'perturb', 'connect', 'files', 'text', 'compare'].includes(m));
+const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'isolate', 'video', 'embed', 'rerank', 'segment', 'computer-use', 'depth', 'ocr', 'decide', 'perturb', 'connect', 'files', 'text', 'compare', 'responses'].includes(m));
 const mode = ref(params.get('mode') || 'chat');
 // null while the backend is being detected.
 const backend = ref(null);
 const native = computed(() => backend.value?.native === true);
 const userKey = computed(() => native.value && store.status?.role === 'user');
-const modes = computed(() => (!native.value ? WASM_MODES : (userKey.value ? USER_MODES : NATIVE_MODES).filter((m) => m !== 'files' || store.api?.files.enabled)));
+const modes = computed(() => (!native.value ? WASM_MODES : (userKey.value ? USER_MODES : NATIVE_MODES).filter((m) => {
+  if (m === 'files') return store.api?.files.enabled;
+  if (m === 'responses') return !userKey.value || store.status?.response_storage;
+  return true;
+})));
 
 const connectId = ref('');
 const serverAddress = location.host;
@@ -264,7 +269,7 @@ provide('openFile', openFile);
 const openingText = shallowRef(null);
 provide('openingText', openingText);
 provide('openText', (target, text) => {
-  if (!text || !['chat', 'speak', 'compare'].includes(target) || !modes.value.includes(target)) return;
+  if (!text || !['chat', 'speak', 'compare', 'responses'].includes(target) || !modes.value.includes(target)) return;
   setMode(target);
   openingText.value = { target, text };
 });
@@ -488,6 +493,7 @@ onMounted(async () => {
             </details>
           </template>
         </ChatView>
+        <ResponseJobs v-else-if="mode === 'responses' && store.status.response_storage" @manage="setMode('models')" @busy="store.running.responseJobs = $event" />
         <CompareReplies v-else-if="mode === 'compare'" @manage="setMode('models')" @busy="store.running.compare = $event" />
         <ImageStudio v-else-if="mode === 'image'" :device="device" :log="log" native @manage="setMode('models')" @busy="store.running.image = $event" />
         <SpeechView v-else-if="mode === 'speak'" @manage="setMode('models')" @busy="store.running.speech = $event" />
@@ -495,7 +501,16 @@ onMounted(async () => {
         <VisionView v-else-if="mode === 'ocr'" key="ocr" kind="ocr" @manage="setMode('models')" @busy="store.running.ocr = $event" />
         <VideoView v-else-if="mode === 'video'" @manage="setMode('models')" @busy="store.running.videoJobs = $event" />
       </KeepAlive>
-      <ModelsView v-if="mode === 'models'" :key="access" @use="setMode" @connect="setMode('connect', $event)" />
+      <main v-if="mode === 'responses' && !store.status.response_storage" class="pane">
+        <section class="stack">
+          <h2>Background replies</h2>
+          <p>To keep a reply running after you leave, the server needs space to store the prompt and reply in memory.</p>
+          <p>Response storage is off by default. Start the server with <code>--response-store-mb 64</code> for up to 64 MiB.
+            Connect directly with an API key or use a local client. A restart clears all stored replies.</p>
+          <div><button type="button" class="quiet" @click="setMode('chat')">Open Chat</button></div>
+        </section>
+      </main>
+      <ModelsView v-else-if="mode === 'models'" :key="access" @use="setMode" @connect="setMode('connect', $event)" />
       <IsolateView v-else-if="mode === 'isolate'" @manage="setMode('models')" />
       <VoiceView v-else-if="mode === 'voice'" @manage="setMode('models')" />
       <DecisionView v-else-if="mode === 'decide'" @manage="setMode('models')" />

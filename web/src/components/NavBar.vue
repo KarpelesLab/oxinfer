@@ -35,6 +35,7 @@ export const NAV = [
       { mode: 'computer-use', label: 'Computer use' },
       { mode: 'text', label: 'Text tools' },
       { mode: 'compare', label: 'Compare replies' },
+      { mode: 'responses', label: 'Background replies' },
       { mode: 'decide', label: 'Decisions' },
       { mode: 'perturb', label: 'Reports' },
       { mode: 'connect', label: 'Connect apps' },
@@ -94,6 +95,7 @@ const marks = computed(() => {
   if (store.running.transcription && props.mode !== 'transcribe') out.transcribe = { kind: 'busy', text: 'processing a recording' };
   if (store.running.ocr && props.mode !== 'ocr') out.ocr = { kind: 'busy', text: 'recognizing text' };
   if (store.running.chat && props.mode !== 'chat') out.chat = { kind: 'busy', text: 'writing a reply' };
+  if (store.running.responseJobs && props.mode !== 'responses') out.responses = { kind: 'busy', text: 'writing background replies' };
   if (store.running.compare && props.mode !== 'compare') out.compare = { kind: 'busy', text: 'comparing replies' };
   const s = store.status;
   const c = store.cluster;
