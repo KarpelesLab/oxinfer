@@ -788,11 +788,13 @@ impl<'a> Model<'a> {
             let plan = self.gpu_graph_with(None, Some(layers)).and_then(|g| {
                 if fast {
                     be.decode_plan_multi_fast(&g, tokens)
+                } else if tokens > 16 && layers.is_empty() {
+                    be.decode_plan_rows(&g, tokens)
                 } else {
                     be.decode_plan_multi(&g, tokens)
                 }
             });
-            if plan.is_none() {
+            if plan.is_none() && tokens <= 16 {
                 eprintln!("[no multi-token GPU plan for this model: speculative verification runs on the CPU]");
             }
             plan
@@ -1478,42 +1480,57 @@ impl Model<'_> {
         if b > 1 && !self.cfg.bidirectional() && crate::gpu::active().is_none() && sess.iter().all(|s| Self::hybrid_session(s)) {
             return self.host_rows(None, sess, tokens);
         }
-        // Metal's exact NVFP4 kernels take 16 rows even when the MLPs
-        // quantize their inputs. GB10's wider kernels require a single
-        // plane and unquantized inputs. Keep small batches on the 8-row plan.
-        let rows = if b > 8
-            && self.cfg.glimmer
-            && crate::model::device_act_planes(&self.cfg, self.act_planes) <= 1
-            && self.stream.is_none()
-            && self.gpu_decode_on()
-            && !crate::batch::fast_for(b)
-            && self.layers.first().is_some_and(|l| {
-                let super::Weight::Gguf(w) = &l.gate.w else { return false };
-                crate::gpu::active().is_some_and(|be| (l.act_scale.is_none() || be.name() == "metal") && be.wide_glimmer_rows(w.kind))
-            })
-            && self.hybrid().is_none()
-        {
-            16
-        } else {
-            8
-        };
-        if b > rows
+        if b > 1
             && self.gpu_decode_on()
             && let Some(be) = crate::gpu::active()
         {
-            let per = crate::batch::rows_per_pass(b, rows, be.name() == "metal");
-            return sess
-                .chunks_mut(per)
-                .zip(tokens.chunks(per))
-                .flat_map(|(s, t)| self.forward_batch(s, t))
-                .collect();
-        }
-        if b > 1
-            && let Some(l) = self.gpu_step_rows(sess, tokens, rows)
-        {
-            return l;
+            let rows = self.gpu_rows_limit(be, b);
+            if b <= rows
+                && let Some(l) = self.gpu_step_rows(sess, tokens, rows)
+            {
+                return l;
+            }
+            if b > 8 {
+                // If the plan declined, retry with a smaller one before
+                // falling back to separate one-token steps.
+                let limit = if b > rows {
+                    rows
+                } else if b > 16 {
+                    16
+                } else {
+                    8
+                };
+                let per = crate::batch::rows_per_pass(b, limit, be.name() == "metal");
+                return sess
+                    .chunks_mut(per)
+                    .zip(tokens.chunks(per))
+                    .flat_map(|(s, t)| self.forward_batch(s, t))
+                    .collect();
+            }
         }
         sess.iter_mut().zip(tokens).map(|(s, &t)| self.forward(s, &[t])).collect()
+    }
+
+    fn gpu_rows_limit(&self, be: &dyn crate::gpu::Backend, b: usize) -> usize {
+        // Metal's exact NVFP4 kernels take 16 rows even when the MLPs
+        // quantize their inputs. GB10 requires unquantized MLP inputs.
+        if b > 8
+            && self.cfg.glimmer
+            && crate::model::device_act_planes(&self.cfg, self.act_planes) <= 1
+            && self.stream.is_none()
+            && !crate::batch::fast_for(b)
+            && let Some(l) = self.layers.first()
+            && let super::Weight::Gguf(w) = &l.gate.w
+            && (l.act_scale.is_none() || be.name() == "metal")
+            && be.wide_glimmer_rows(w.kind)
+            && self.hybrid().is_none()
+        {
+            if b > 16 && be.wide_ggml_rows(w.kind) && crate::gpu::ggml_mma32(w.kind, self.cfg.hidden_size) {
+                return 32;
+            }
+            return 16;
+        }
+        8
     }
 
     fn gpu_step_rows(&self, sess: &mut [&mut Session], tokens: &[u32], rows: usize) -> Option<Vec<Vec<f32>>> {

@@ -7,7 +7,8 @@
 //! - a verification pass of 2 to 16 tokens (`Target::forward_verify`, what a drafter's round
 //!   runs) gives every token the logits of its one-token step;
 //! - a batched step of several sessions (`TextLm::forward_batch`, the server's requests at
-//!   once) gives every row the logits of its session's own one-token step.
+//!   once) gives every row the logits of its session's own one-token step. On GB10 this also
+//!   covers the 32-session Q8_0 and Q4_K GGUF plans and the split at 33 sessions.
 //!
 //! Skipped without an NVIDIA GPU. Its own test binary: it installs the process-wide GPU backend.
 
@@ -33,7 +34,7 @@ fn toks(n: usize, seed: usize) -> Vec<u32> {
 #[test]
 fn glimmer_rows_are_one_token_steps_bit_for_bit() {
     let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
-    let Ok(Some(_)) = oxinfer::gpu::init(&oxinfer::platform::detect(), pref) else {
+    let Ok(Some(be)) = oxinfer::gpu::init(&oxinfer::platform::detect(), pref) else {
         eprintln!("no CUDA device: skipped");
         return;
     };
@@ -99,5 +100,44 @@ fn glimmer_rows_are_one_token_steps_bit_for_bit() {
         }
         eprintln!("[{what}: {checked} verified tokens and {rows} batched rows are their one-token steps]");
     }
+    for kind in [oxinfer::ggml::GgmlType::Q8_0, oxinfer::ggml::GgmlType::Q4_K] {
+        if be.wide_glimmer_rows(kind) && be.wide_ggml_rows(kind) {
+            gguf_rows(&base, kind);
+        }
+    }
     std::fs::remove_dir_all(&base).ok();
+}
+
+fn gguf_rows(base: &std::path::Path, kind: oxinfer::ggml::GgmlType) {
+    // Both the gate/up pair and the down projection finish in half tiles.
+    let source = base.join("wide");
+    let config = tiny::tiny_config(
+        tiny::TINY_VOCAB,
+        json!({
+            "num_hidden_layers": 1, "layer_types": ["full_attention"], "layer_rope_theta": [0.0],
+            "hidden_size": 1536, "intermediate_size": 1536, "vision_config": null,
+        }),
+    );
+    tiny::write_tiny(&source, &config).unwrap();
+    let path = base.join(format!("wide-{kind}.gguf"));
+    tiny::write_tiny_gguf_as(&source, &path, &|_, shape| (shape.len() == 2).then_some(kind)).unwrap();
+    let files = ModelFiles::open(&path, true).unwrap();
+    let m = Model::load(oxinfer::config::TextConfig::load(&path).unwrap(), &files, Quant::Bf16).unwrap();
+    let mut alone = Vec::new();
+    for i in 0..33 {
+        let mut s = m.new_session();
+        TextLm::forward(&m, &mut s, &toks(3 + i, i));
+        alone.push(s);
+    }
+    let mut batch = alone.clone();
+    for n in [8, 9, 16, 17, 24, 31, 32, 33] {
+        let next = toks(n, n);
+        let mut refs: Vec<_> = batch.iter_mut().take(n).collect();
+        let got = m.forward_batch(&mut refs, &next);
+        assert_eq!(got.len(), n);
+        for i in 0..n {
+            let want = TextLm::forward(&m, &mut alone[i], &[next[i]]);
+            assert!(bits(&got[i]) == bits(&want), "{kind} row {i} of {n} differs from solo");
+        }
+    }
 }

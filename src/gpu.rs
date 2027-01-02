@@ -763,8 +763,8 @@ pub trait Backend: Send + Sync {
     fn fast_rows_from(&self) -> Option<usize> {
         None
     }
-    /// Up to sixteen independent rows for Glimmer with NVFP4 or Q4_K weights
-    /// and unquantized MLP inputs.
+    /// Glimmer can take at least sixteen independent rows. GB10 requires
+    /// unquantized MLP inputs. Metal also handles quantized NVFP4 inputs.
     fn wide_glimmer_rows(&self, _kind: crate::ggml::GgmlType) -> bool {
         false
     }

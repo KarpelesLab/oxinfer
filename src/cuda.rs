@@ -6927,7 +6927,8 @@ impl Backend for CudaBackend {
             && self.integrated
             && decode::effective_planes(1) == 1
             && decode::mvqt_on()
-            && ((mvq_nvfp4(kind) && mvqt_rows(kind as u32) == 4) || (kind == crate::ggml::GgmlType::Q4_K && mvqt_rows(kind as u32) == 1))
+            && ((mvq_nvfp4(kind) && mvqt_rows(kind as u32) == 4)
+                || (matches!(kind, crate::ggml::GgmlType::Q4_K | crate::ggml::GgmlType::Q8_0) && mvqt_rows(kind as u32) == 1))
     }
 
     fn wide_ggml_rows(&self, kind: crate::ggml::GgmlType) -> bool {

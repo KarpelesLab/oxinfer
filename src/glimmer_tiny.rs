@@ -636,7 +636,13 @@ pub fn interleave_rows(x: &[f32], hd: usize, cols: usize) -> Vec<f32> {
 /// rotary pairs side by side, norm gains with their `1 +`, the query norm's gain
 /// `qk_scale_factor`. The tokenizer goes into the header when the vocabulary is the tiny one.
 pub fn write_tiny_gguf(dir: &Path, path: &Path) -> Result<()> {
-    use crate::deepseek4::tiny::{Meta, gguf_bytes};
+    write_tiny_gguf_as(dir, path, &|_, _| None)
+}
+
+/// Like [`write_tiny_gguf`], with selected tensors quantized in the GGUF.
+/// The callback receives the GGUF name and shape in row-major order.
+pub fn write_tiny_gguf_as(dir: &Path, path: &Path, kind: &dyn Fn(&str, &[usize]) -> Option<crate::ggml::GgmlType>) -> Result<()> {
+    use crate::deepseek4::tiny::{Meta, gguf_bytes_as};
     let config: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
     let t = &config["text_config"];
     let n = |k: &str| t[k].as_u64().unwrap() as usize;
@@ -739,7 +745,7 @@ pub fn write_tiny_gguf(dir: &Path, path: &Path) -> Result<()> {
         .iter_mut()
         .map(|(k, v)| (k.as_str(), std::mem::replace(v, Meta::Bool(false))))
         .collect();
-    std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
+    std::fs::write(path, gguf_bytes_as(&meta, &tensors, kind)).with_context(|| path.display().to_string())
 }
 
 /// Writes the vision tower of the checkpoint in `dir` ([`write_tiny`]) as the `mmproj` file
