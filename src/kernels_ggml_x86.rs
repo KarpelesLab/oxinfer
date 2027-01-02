@@ -3144,18 +3144,32 @@ unsafe fn k_sum_pair(v: __m256i) -> (f32, f32) {
 pub(super) unsafe fn rows_k<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
     if crate::kernels::i8gemm::available() {
         rows_k_wide::<TC>(m, x, y, ys, r0, r1);
+    } else if is_x86_feature_detected!("avxvnni") {
+        rows_k_vnni256::<TC>(m, x, y, ys, r0, r1);
     } else {
-        rows_k_inner::<TC, false>(m, x, y, ys, r0, r1);
+        rows_k_inner::<TC, false, false>(m, x, y, ys, r0, r1);
     }
+}
+
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn rows_k_vnni256<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+    rows_k_inner::<TC, false, true>(m, x, y, ys, r0, r1);
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
 unsafe fn rows_k_wide<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
-    rows_k_inner::<TC, true>(m, x, y, ys, r0, r1);
+    rows_k_inner::<TC, true, false>(m, x, y, ys, r0, r1);
 }
 
 #[inline(always)]
-unsafe fn rows_k_inner<const TC: usize, const WIDE: bool>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+unsafe fn rows_k_inner<const TC: usize, const WIDE: bool, const VNNI256: bool>(
+    m: &GgufMatrix,
+    x: &Act,
+    y: *mut f32,
+    ys: usize,
+    r0: usize,
+    r1: usize,
+) {
     debug_assert!(x.k && q8k_kind(m.kind));
     let five = m.kind == GgmlType::Q5_K;
     let ahead = stream_ahead(m);
@@ -3186,8 +3200,8 @@ unsafe fn rows_k_inner<const TC: usize, const WIDE: bool>(m: &GgufMatrix, x: &Ac
         let stream = TC > 1 && !m.x4 && m.n_in >= 4096;
         let future = || (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
         let o = match (WIDE, five) {
-            (false, false) => q4k_k::<TC, false>(row, m.n_in, x),
-            (false, true) => q4k_k::<TC, true>(row, m.n_in, x),
+            (false, false) => q4k_k::<TC, false, VNNI256>(row, m.n_in, x),
+            (false, true) => q4k_k::<TC, true, VNNI256>(row, m.n_in, x),
             (true, false) if stream => q4k_wide::<TC, false>(row, m.n_in, x, future()),
             (true, false) => q4k_wide::<TC, false>(row, m.n_in, x, None),
             (true, true) if stream => q4k_wide::<TC, true>(row, m.n_in, x, future()),
@@ -3218,7 +3232,7 @@ unsafe fn k_factors(b: *const u8) -> (f32, f32, u64, u64) {
 
 /// One row of Q4_K (Q5_K with `FIVE`) against TC tokens of [`crate::quant::Q8K`] activations.
 #[inline(always)]
-unsafe fn q4k_k<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usize, x: &Act) -> [f32; TC] {
+unsafe fn q4k_k<const TC: usize, const FIVE: bool, const VNNI256: bool>(row: *const u8, n_in: usize, x: &Act) -> [f32; TC] {
     let tsz = if FIVE { 176 } else { 144 };
     let m4 = _mm256_set1_epi8(0x0F);
     let mut acc = [0f32; TC];
@@ -3255,18 +3269,34 @@ unsafe fn q4k_k<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usize, 
             let ks = x.ks.add(c * n_in / 32 + sb * 8);
             // The scales (0..63 and 1..31) fit in the low half-word
             // of each i32. Duplicate their product for both input pairs
-            // of madd, then broadcast one i32 per sub-block.
+            // of madd within a sub-block.
             let f = _mm256_mullo_epi16(sc, _mm256_loadu_si256(ks.cast()));
             let dup = _mm_setr_epi8(0, 1, 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, 12, 13, 12, 13);
             let fs = _mm256_shuffle_epi8(f, _mm256_broadcastsi128_si256(dup));
-            let mut s = _mm256_setzero_si256();
-            for k in 0..8 {
-                // |w * x| pairs stay below 2 * 31 * 127 and the factors `sc * ks` below 63 * 31:
-                // no saturation, and each sub-block's sum fits i32 (see `quant::Q8K`).
-                let p = _mm256_maddubs_epi16(w[k], _mm256_loadu_si256(xq.add(32 * k) as *const __m256i));
-                let f = _mm256_permutevar8x32_epi32(fs, _mm256_set1_epi32(k as i32));
-                s = _mm256_add_epi32(s, _mm256_madd_epi16(p, f));
-            }
+            let s = if VNNI256 {
+                // Four products per i32. Pack two sub-blocks into one
+                // vector and reduce pairs. Even eight Q5_K products fit
+                // in i16 (8 * 31 * 127 = 31496). Each 128-bit lane now
+                // needs the same four factors, in sub-block order.
+                let dot = |k: usize| _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w[k], _mm256_loadu_si256(xq.add(32 * k).cast()));
+                let p: [__m256i; 4] = std::array::from_fn(|j| _mm256_packs_epi32(dot(2 * j), dot(2 * j + 1)));
+                let lo = _mm256_hadd_epi16(p[0], p[1]);
+                let hi = _mm256_hadd_epi16(p[2], p[3]);
+                _mm256_add_epi32(
+                    _mm256_madd_epi16(lo, _mm256_permute2x128_si256::<0x00>(fs, fs)),
+                    _mm256_madd_epi16(hi, _mm256_permute2x128_si256::<0x11>(fs, fs)),
+                )
+            } else {
+                let mut s = _mm256_setzero_si256();
+                for k in 0..8 {
+                    // |w * x| pairs stay below 2 * 31 * 127 and the factors `sc * ks` below 63 * 31:
+                    // no saturation, and each sub-block's sum fits i32 (see `quant::Q8K`).
+                    let p = _mm256_maddubs_epi16(w[k], _mm256_loadu_si256(xq.add(32 * k) as *const __m256i));
+                    let f = _mm256_permutevar8x32_epi32(fs, _mm256_set1_epi32(k as i32));
+                    s = _mm256_add_epi32(s, _mm256_madd_epi16(p, f));
+                }
+                s
+            };
             let kb = x.kbs.add(c * n_in / 16 + sb * 16);
             let m = _mm256_add_epi32(
                 _mm256_mullo_epi32(mlo, _mm256_loadu_si256(kb as *const __m256i)),
@@ -4646,8 +4676,8 @@ mod tests {
     // binary itself uses the baseline target (in particular MinGW fmaf).
     #[target_feature(enable = "avx2,fma,f16c")]
     unsafe fn check_k_rows_avx2(m: &GgufMatrix, act: &Act, got: &mut [f32; 8 * 13]) {
-        rows_k_inner::<1, false>(m, act, got.as_mut_ptr(), 13, 0, 13);
-        rows_k_inner::<7, false>(m, &act.at(1), got.as_mut_ptr().add(13), 13, 0, 13);
+        rows_k_inner::<1, false, false>(m, act, got.as_mut_ptr(), 13, 0, 13);
+        rows_k_inner::<7, false, false>(m, &act.at(1), got.as_mut_ptr().add(13), 13, 0, 13);
     }
 
     /// Use the same Q8K activations in both kernels. Include the extremes of each
@@ -4707,6 +4737,12 @@ mod tests {
                     let mut got = [0f32; 8 * 13];
                     check_k_rows_avx2(&m, &act, &mut got);
                     assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{kind} width {n} AVX2");
+                    if is_x86_feature_detected!("avxvnni") {
+                        got.fill(f32::NAN);
+                        rows_k_vnni256::<1>(&m, &act, got.as_mut_ptr(), 13, 0, 13);
+                        rows_k_vnni256::<7>(&m, &act.at(1), got.as_mut_ptr().add(13), 13, 0, 13);
+                        assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{kind} width {n} AVX-VNNI");
+                    }
                     if crate::kernels::i8gemm::cpu_has_vnni512() {
                         got.fill(f32::NAN);
                         rows_k_wide::<3>(&m, &act, got.as_mut_ptr(), 13, 0, 13);
