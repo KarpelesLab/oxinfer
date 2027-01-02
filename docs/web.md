@@ -920,6 +920,12 @@ to enlarge the first result and refine it with the same prompts, seed,
 sampler, guidance, CLIP skip and LoRAs. Adding an input image disables the
 second pass until you remove it.
 
+For an edit, **Edit size** shows the automatic output dimensions. **Match
+input** keeps the source size when the model accepts it. Otherwise **Nearest
+to input** rounds each side to a valid size. Choose **Custom** for a different
+crop. The model scales the input and mask together and crops at the center.
+The page shows how many denoising steps the edit strength leaves.
+
 - **Hires scale** defaults to 1.5. The preview shows the rounded output
   dimensions. For example, a 512 × 512 image becomes 768 × 768. The scale
   must be greater than 1 and at most 4. Each side must fit in 4,096 pixels.

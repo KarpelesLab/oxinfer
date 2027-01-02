@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { Oxinfer } from '../src/lib/oxinfer.js';
 import { WasmImage, wasmImageOptions } from '../src/lib/image.js';
-import { legacySamplers, sdDefaults, sdPlan, sdSamplers, wasmSdInfo } from '../src/lib/stableDiffusion.js';
+import { legacySamplers, sdDefaults, sdEditSizes, sdPlan, sdSamplers, wasmSdInfo } from '../src/lib/stableDiffusion.js';
 
 const sd = { family: 'sd1', hires_fix: true, size_multiple: 64, clip_skip_max: 12, samplers: sdSamplers };
 const base = { width: 512, height: 768 };
@@ -9,6 +9,13 @@ const values = { ...sdDefaults(), sampler: 'dpmpp_2m_karras', clip_skip: 2, hire
 assert.deepEqual(sdPlan(sdDefaults(), sd, base), { options: {} });
 assert.deepEqual(sdPlan(values, sd, base), { options: values, target: { width: 768, height: 1152 }, denoise: 18 });
 assert.deepEqual(sdPlan(values, sd, { editing: true }).options, { sampler: 'dpmpp_2m_karras', clip_skip: 2 });
+assert.deepEqual(sdEditSizes({ ...sd, default_size: 512 }, { width: 576, height: 384 }), {
+  auto: { width: 640, height: 448 }, match: { width: 576, height: 384 }, exact: true,
+});
+assert.deepEqual(sdEditSizes(sd, { width: 130, height: 500 }).match, { width: 128, height: 512 });
+assert.ok(sdPlan(values, sd, { editing: true, width: 32, height: 128 }).error);
+assert.ok(sdPlan(values, sd, { editing: true, steps: 2, strength: .4 }).error);
+assert.ok(sdPlan(values, sd, { editing: true, steps: 2, strength: .5 }).options);
 assert.deepEqual(sdPlan(values, sd, { width: 320, height: 192 }).target, { width: 512, height: 320 });
 assert.deepEqual(sdPlan(values, { ...sd, size_multiple: 8 }, { width: 320, height: 192 }).target, { width: 480, height: 288 });
 assert.equal(sdPlan({ ...values, hires_strength: .7, hires_steps: 30 }, sd, base).denoise, 21);
@@ -50,7 +57,7 @@ const request = { ...base, ...chosen, prompt: 'Clouds', seed: 42, steps: 12, gui
 const session = new WasmImage(g);
 await assert.rejects(session.generate(request), /does not support CLIP skip/);
 Object.assign(g.ex, { web_sd_clip_skip_max: () => 12, web_sd_hires_supported: () => 1, web_sd_size_multiple: () => 64 });
-assert.deepEqual(wasmSdInfo(g.sdDefaults()), sd);
+assert.deepEqual(wasmSdInfo(g.sdDefaults()), { ...sd, default_size: 512 });
 let sent;
 g.sdGenerateRequestRaw = (p, n) => { sent = JSON.parse(g.str(p, n)); return 0; };
 const result = await session.generate(request);

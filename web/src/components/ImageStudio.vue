@@ -11,7 +11,7 @@ import { Oxinfer, WebGpuHost, hasJspi } from '../lib/oxinfer.js';
 import { cachedBytes, loadDiffusersFromFolder, loadDiffusersFromUrl, loadLoras, sourceBase, splitLoras } from '../lib/loader.js';
 import { validSeed as validImageSeed } from '../lib/seed.js';
 import { HttpImage, WasmImage, imageFeatures, imageSize, sizeFields, wasmImageOptions } from '../lib/image.js';
-import { samplerLabel, sdDefaults, sdPlan, wasmSdInfo } from '../lib/stableDiffusion.js';
+import { denoiseSteps, samplerLabel, sdDefaults, sdEditSizes, sdPlan, wasmSdInfo } from '../lib/stableDiffusion.js';
 import { store, modelsOf } from '../lib/native.js';
 import { expired, linkExpired, releaseUrl } from '../lib/files.js';
 import { addImageResult, imageReplay, initialLayout, refreshImageLinks, resultFile } from '../lib/imageHistory.js';
@@ -213,6 +213,9 @@ const options = ref({});
 const count = ref(1);
 const customWidth = ref(1024);
 const customHeight = ref(768);
+const editSize = ref('auto');
+const editWidth = ref(512);
+const editHeight = ref(512);
 const editKind = ref('img2img'); // img2img | inpaint | instruct
 const strength = ref(0.8);
 const imageGuidance = ref(1.5);
@@ -350,9 +353,15 @@ function fmt(n) {
 }
 
 function stepLabel(result) {
+  if (result.hires && result.steps > result.hires.denoise) {
+    return result.steps + ' steps (' + (result.steps - result.hires.denoise) + ' + ' + result.hires.denoise + ')';
+  }
   const unit = { tiles: 'tile', tokens: 'token' }[result.stepUnit] || 'step';
   return result.steps + ' ' + unit + (result.steps === 1 ? '' : 's');
 }
+
+// Avoid displaying the trailing digits of an f32 expanded to a JSON number.
+const displayNumber = value => Number.isFinite(value) ? Number(value.toPrecision(7)) : value;
 
 const pause = () => new Promise((r) => setTimeout(r, 0));
 
@@ -447,7 +456,7 @@ async function decodeImage(file, keepSize = false) {
     bmp.close();
     throw new Error('Choose an image no larger than 4096 pixels on either side.');
   }
-  const k = retainSize ? 1 : Math.min(1, 1024 / Math.max(bmp.width, bmp.height));
+  const k = retainSize ? 1 : Math.min(1, (sd.value ? 4096 : 1024) / Math.max(bmp.width, bmp.height));
   const w = Math.max(1, Math.round(bmp.width * k));
   const h = Math.max(1, Math.round(bmp.height * k));
   if (props.native && k === 1 && file.type === 'image/png') {
@@ -568,12 +577,29 @@ function reuseSeed() {
 const editing = computed(() => features.value.edit && !!inputImg.value);
 const needsImage = computed(() => features.value.requiresImage || !!maskImg.value || (editKind.value !== 'img2img' && editKind.value !== 'any'));
 const sdEditing = computed(() => !!(editing.value || needsImage.value || type.value));
+const editSizes = computed(() => editing.value && !type.value && sdEditSizes(sd.value, inputImg.value));
+watch([inputImg, nativeModel, wasmSd], () => {
+  editSize.value = 'auto';
+  if (editSizes.value) {
+    editWidth.value = editSizes.value.match.width;
+    editHeight.value = editSizes.value.match.height;
+  }
+});
+const outputSize = computed(() => {
+  if (!editSizes.value || editSize.value === 'auto') return {};
+  if (editSize.value === 'match') return editSizes.value.match;
+  return { width: editWidth.value, height: editHeight.value };
+});
 const baseSize = computed(() => {
+  if (sdEditing.value) return outputSize.value;
   if (size.value === -1) return { width: customWidth.value, height: customHeight.value };
   const side = size.value || sd.value?.default_size;
   return side ? { width: side, height: side } : {};
 });
-const sdRequest = computed(() => sdPlan(sdDraft.value, sd.value, { editing: sdEditing.value, ...baseSize.value }));
+const sdRequest = computed(() => sdPlan(sdDraft.value, sd.value, {
+  editing: sdEditing.value, ...baseSize.value, steps: runSteps.value,
+  strength: editing.value && usesStrength.value ? strength.value : null,
+}));
 const usesStrength = computed(() => editKind.value !== 'instruct' && features.value.strength);
 const usesMask = computed(() => editKind.value !== 'instruct' && features.value.mask);
 watch([inputImg, usesMask], ([image, allowed]) => {
@@ -653,8 +679,8 @@ async function generate(previous = null) {
       controlEnd: type.value === 'controlnet' ? controlEnd.value : null,
       controlMask: type.value === 'controlnet' ? controlMask.value : null,
       references: extraSources.value ? references.value : [],
-      width: world.value ? 2 * height : custom ? customWidth.value : height,
-      height,
+      width: world.value ? 2 * height : custom ? customWidth.value : outputSize.value.width ?? height,
+      height: outputSize.value.height ?? height,
       trueCfg: world.value ? trueCfg.value : null,
       image: editing.value ? inputImg.value : null,
       mask: usesMask.value ? maskImg.value : null,
@@ -690,7 +716,8 @@ async function generate(previous = null) {
     } else {
       draw(img);
       result.value = { width: img.width, height: img.height, secs, seed: requestedSeed, description, loras: img.loras, sizes: img.sizes,
-        sampler: input.sampler, clipSkip: img.clipSkip, hires: img.hires };
+        sampler: input.sampler, clipSkip: img.clipSkip, hires: img.hires,
+        steps: step.n || undefined, guidance: input.guidance, strength: input.image ? input.strength : undefined };
     }
     props.log(`[image ${img.width}x${img.height} in ${secs.toFixed(1)}s]`);
   } catch (e) {
@@ -891,7 +918,8 @@ onMounted(async () => {
         </template>
         <template v-if="usesStrength && !world && !references.length && (!sd || editing)">
           <label class="inline">Strength <input v-model.number="strength" class="num" type="number" min="0.05" max="1" step="0.05" /></label>
-          <p class="hint">How much of the picture is redrawn: low keeps it, 1 starts from noise.</p>
+          <p class="hint">Lower strength keeps more of the picture. A strength of 1 starts from noise.</p>
+          <p v-if="sd && runSteps && !sdRequest.error" class="hint">Edit · {{ denoiseSteps(runSteps, strength) }} of {{ runSteps }} steps</p>
         </template>
         <template v-else-if="!native && editKind === 'instruct'">
           <label class="inline">Image guidance
@@ -944,6 +972,20 @@ onMounted(async () => {
           </select>
         </label>
         <p v-else-if="masked && inputImg" class="hint">Output size matches the {{ inputImg.width }} × {{ inputImg.height }} input.</p>
+        <template v-else-if="editSizes">
+          <label class="block">Edit size
+            <select class="field" v-model="editSize">
+              <option value="auto">Automatic{{ editSizes.auto ? ' · ' + editSizes.auto.width + ' × ' + editSizes.auto.height : '' }}</option>
+              <option value="match">{{ editSizes.exact ? 'Match input' : 'Nearest to input' }} · {{ editSizes.match.width }} × {{ editSizes.match.height }}</option>
+              <option value="custom">Custom</option>
+            </select>
+          </label>
+          <template v-if="editSize === 'custom'">
+            <label class="inline">Edit width <input v-model="editWidth" type="number" min="64" max="4096" class="num" /></label>
+            <label class="inline">Edit height <input v-model="editHeight" type="number" min="64" max="4096" class="num" /></label>
+          </template>
+          <p class="hint">Input {{ inputImg.width }} × {{ inputImg.height }}. The model fits and center crops both the image and mask. Use multiples of {{ sd.size_multiple }} pixels.</p>
+        </template>
         <label v-else-if="!world && !editing && !needsImage" class="inline">Size
           <select v-model.number="size">
             <option v-if="native" :value="0">Model default</option>
@@ -1038,17 +1080,17 @@ onMounted(async () => {
         <div v-if="result && phase !== 'generating'" class="meta">
           <span>{{ result.width }} × {{ result.height }}</span>
           <span v-if="result.node || result.nodeId" :title="result.nodeId">On {{ result.node || result.nodeId }}</span>
-          <span v-if="result.steps != null">{{ stepLabel(result) }}<template v-if="result.requestedSteps != null && result.requestedSteps !== result.steps"> ({{ result.requestedSteps }} requested)</template></span>
+          <span v-if="result.steps != null">{{ stepLabel(result) }}<template v-if="!result.hires && result.requestedSteps != null && result.requestedSteps !== result.steps"> ({{ result.requestedSteps }} requested)</template></span>
           <span v-if="result.sampler" :title="result.sampler">Sampler {{ samplerLabel(result.sampler) }}</span>
           <span v-if="result.clipSkip != null">CLIP skip {{ result.clipSkip }}</span>
           <template v-if="result.hires">
             <span>Hires fix · {{ result.hires.baseWidth }} × {{ result.hires.baseHeight }} at {{ result.hires.scale }}×</span>
-            <span>Second pass · {{ result.hires.denoise }} of {{ result.hires.steps }} steps · strength {{ result.hires.strength }}</span>
+            <span>Second pass · {{ result.hires.denoise }} of {{ result.hires.steps }} steps · strength {{ displayNumber(result.hires.strength) }}</span>
           </template>
           <span v-if="result.promptSyntax && result.promptSyntax !== 'plain'">{{ result.promptSyntax }}</span>
-          <span v-if="result.guidance != null">Guidance {{ result.guidance }}</span>
-          <span v-if="result.imageGuidance != null">Image guidance {{ result.imageGuidance }}</span>
-          <span v-if="result.strength != null">Strength {{ result.strength }}</span>
+          <span v-if="result.guidance != null">Guidance {{ displayNumber(result.guidance) }}</span>
+          <span v-if="result.imageGuidance != null">Image guidance {{ displayNumber(result.imageGuidance) }}</span>
+          <span v-if="result.strength != null">Strength {{ displayNumber(result.strength) }}</span>
           <template v-if="result.sizes">
             <template v-for="[key, label, order] in sizeFields" :key="key">
               <span v-if="result.sizes[key]" :title="order">{{ label }} {{ result.sizes[key].join(', ') }}</span>

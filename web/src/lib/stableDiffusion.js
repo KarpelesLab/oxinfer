@@ -51,6 +51,7 @@ export function wasmSdInfo(info) {
     family: info.xl ? 'sdxl' : info.clipSkipMax ? 'sd1' : extended ? 'sd2' : '',
     hires_fix: !!info.hiresSupported,
     clip_skip_max: info.clipSkipMax,
+    ...(info.size ? { default_size: info.size } : {}),
     size_multiple: info.sizeMultiple || 64,
     samplers: extended ? sdSamplers : legacySamplers,
   };
@@ -60,7 +61,21 @@ export function wasmSdInfo(info) {
 // dropping a step when decimal strengths round down in single precision.
 export const denoiseSteps = (steps, strength) => Math.floor(steps * Math.fround(strength) + .0001);
 
-export function sdPlan(draft, sd, { editing = false, width, height } = {}) {
+// Pipeline::edit_size uses the aspect ratio at the model's default area,
+// rounded to 64 even when a smaller UNet also accepts other multiples.
+export function sdEditSizes(sd, image) {
+  if (!sd || !image) return null;
+  const { width, height } = image;
+  const multiple = sd.size_multiple || 64;
+  const nearest = n => Math.max(64, Math.min(4096, Math.round(n / multiple) * multiple));
+  const match = { width: nearest(width), height: nearest(height) };
+  const ratio = Math.sqrt(Math.max(1, width) / Math.max(1, height));
+  const side = ratio => Math.max(1, Math.round(sd.default_size * ratio / 64)) * 64;
+  const auto = sd.default_size && { width: side(ratio), height: side(1 / ratio) };
+  return { auto, match, exact: width === match.width && height === match.height };
+}
+
+export function sdPlan(draft, sd, { editing = false, width, height, steps: baseSteps, strength: editStrength } = {}) {
   const options = {};
   const fail = error => ({ error });
   if (!sd) return { options };
@@ -75,13 +90,21 @@ export function sdPlan(draft, sd, { editing = false, width, height } = {}) {
     }
     options.clip_skip = draft.clip_skip;
   }
-  // Keep the draft while switching between text generation and edits.
-  // Only text-to-image has a second pass.
-  if (editing) return { options };
   const multiple = sd.size_multiple || 64;
   const explicit = width != null || height != null;
   if (explicit && ![width, height].every(v => Number.isInteger(v) && v >= 64 && v <= 4096 && v % multiple === 0)) {
     return fail('Choose width and height from 64 to 4096 pixels in multiples of ' + multiple + '.');
+  }
+  if (baseSteps != null && baseSteps !== '' && (!Number.isInteger(baseSteps) || baseSteps < 1)) {
+    return fail('Enter a positive whole number of steps.');
+  }
+  // Keep the second pass draft while switching between text and edits.
+  if (editing) {
+    if (editStrength != null) {
+      if (!Number.isFinite(editStrength) || editStrength <= 0 || editStrength > 1) return fail('Choose a strength greater than 0 and at most 1.');
+      if (baseSteps && !denoiseSteps(baseSteps, editStrength)) return fail('Increase the strength or steps to run at least one denoising step.');
+    }
+    return { options };
   }
   if (!draft.hires_fix) return { options };
   if (!sd.hires_fix) return fail('Hires fix needs a compatible Stable Diffusion 1.x text-to-image model.');

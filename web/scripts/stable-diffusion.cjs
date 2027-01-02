@@ -40,7 +40,9 @@ async function smoke(page, base) {
       const result = {
         type: editing ? 'image_edit.completed' : 'image_generation.completed', image_index: 0,
         seed_str: body.seed, steps: body.steps, node: 'worker', sampler: body.sampler, clip_skip: Number(body.clip_skip) || undefined,
+        strength: editing ? Math.fround(body.strength) : undefined,
         ...(body.hires_fix ? {
+          requested_steps: body.steps, steps: body.steps + 18,
           width: 512, height: 320, base_width: 320, base_height: 192, hires_fix: true, hires_denoise_steps: 18,
           hires_steps: body.hires_steps, hires_scale: body.hires_scale, hires_strength: body.hires_strength,
         } : {}),
@@ -98,6 +100,7 @@ async function smoke(page, base) {
   await go.click();
   await text('Hires fix · 320 × 192 at 1.5×').waitFor();
   await text('Second pass · 18 of 36 steps · strength 0.5').waitFor();
+  await text('42 steps (24 + 18)').waitFor();
   await text('CLIP skip 2').waitFor();
   await text('Sampler DPM++ 2M SDE Karras').waitFor();
   assert.deepEqual(requests[0], { model: 'studio', prompt: 'Green hills', response_format: 'b64_json', stream: true, n: 1,
@@ -121,18 +124,33 @@ async function smoke(page, base) {
   assert.equal(await label('Hires strength').count(), 0);
   await button('Edit').click();
   await text('Sampler DDIM').waitFor();
+  await text('Strength 0.8').waitFor();
   assert.equal(requests[2].sampler, 'ddim');
   assert.equal(requests[2].clip_skip, '1');
   for (const key of ['size', 'hires_fix', 'hires_scale', 'hires_steps', 'hires_strength']) assert.equal(requests[2][key], undefined);
+  await select('Edit size').selectOption('match');
+  await Promise.all([page.waitForResponse('**/v1/images/edits'), button('Edit').click()]);
+  assert.equal(requests.at(-1).size, '512x320');
+  await select('Edit size').selectOption('custom');
+  await label('Edit width').fill('507');
+  assert.ok(await button('Edit').isDisabled());
+  await label('Edit width').fill('640');
+  await label('Edit height').fill('384');
+  await label('Strength').fill('.01');
+  assert.ok(await button('Edit').isDisabled());
+  await label('Strength').fill('.5');
+  await text('Edit · 12 of 24 steps').waitFor();
+  await Promise.all([page.waitForResponse('**/v1/images/edits'), button('Edit').click()]);
+  assert.equal(requests.at(-1).size, '640x384');
   await button('Clear the image').click();
   await button('Reset hires settings').click();
   await sampler.selectOption('unipc');
   await label('Run in background').check();
   await go.click();
   await text('Sampler UniPC').waitFor();
-  assert.equal(requests[3].async, true);
-  assert.equal(requests[3].hires_scale, 1.5);
-  assert.equal(requests[3].file_mode, 'reference');
+  assert.equal(requests.at(-1).async, true);
+  assert.equal(requests.at(-1).hires_scale, 1.5);
+  assert.equal(requests.at(-1).file_mode, 'reference');
   await label('Run in background').uncheck();
   for (const id of ['other', 'large']) {
     await picker.selectOption(id);
