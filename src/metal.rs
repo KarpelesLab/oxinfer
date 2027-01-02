@@ -1346,7 +1346,9 @@ GEMM(gemm_LAMQ_LM6, LamqW<106>, MK_LQ_LM6) GEMM(gemm_LAMQ_LM8, LamqW<108>, MK_LQ
 /// those take a ~1.6x slower path, so the inputs are padded to whole tiles instead.
 /// `mmag_*` run many weight matrices in one dispatch (MoE experts): each threadgroup row looks up
 /// its tile (expert, segment start and length, offset) and the expert's weight addresses.
-const MMA_SHADER_SRC: &str = r#"
+macro_rules! mma_templates {
+    () => {
+        r#"
 #if MMA_UNITS
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -1893,6 +1895,16 @@ kernel void NAME(device const EP* ep [[buffer(0)]], device const GT* tiles [[buf
 MMAG_SIG(NAME) { MMAG_XS MMAG_PRE WT w = MAKE; MMAG_T32(WT) } \
 MMAG_SIG(NAME##_l) { MMAG_PRE WT w = MAKE; mma_tile<WT, 128>(MMAG_ARGS); } \
 MMAG_SIG(NAME##_s) { MMAG_XS MMAG_PRE WT w = MAKE; MMAG_T16(WT) }
+#define GGM(T) MMAD(mma_##T, T##W, MK_GG(T##W)) MMAG(mmag_##T, T##W, MK_GG(T##W))
+"#
+    };
+}
+
+/// `mma_templates!` also feeds the SIMD-group library of each GGUF
+/// format. Changes to unrelated kernels below leave those libraries cached.
+const MMA_SHADER_SRC: &str = concat!(
+    mma_templates!(),
+    r#"
 MMAD(mma_q8, Q8W, MK_Q8) MMAD(mma_q4, Q4W, MK_Q4)
 #if MMA_UNITS
 // 128-token tiles of hi + lo half inputs (xl at buffer 8; metal_h3.rs `--inputs split`).
@@ -2007,11 +2019,12 @@ kernel void NAME(device const EP* ep [[buffer(0)]], device const GT* tiles [[buf
     mma_tile<BfW, TM>(w, xh + (ulong)g.r0 * p.n_in, rs + g.r0, y + (ulong)g.r0 * p.n_out, p.n_out, p.n_in, g.rows, tg.x * 64, g.t0, tid, Ws); }
 MMAG_BF(mmag_bf, GTM) MMAG_BF(mmag_bf_l, 128) MMAG_BF(mmag_bf_s, 16)
 #endif
-#define GGM(T) MMAD(mma_##T, T##W, MK_GG(T##W)) MMAG(mmag_##T, T##W, MK_GG(T##W))
+#ifndef OX_SPLIT_MMA
 GGM(F16) GGM(Q4_1) GGM(Q5_0) GGM(Q5_1) GGM(MLX8)
 GGM(Q4_0) GGM(IQ4_NL) GGM(Q8_0) GGM(Q4_K) GGM(Q5_K) GGM(Q6_K) GGM(Q3_K) GGM(Q2_K) GGM(IQ4_XS)
 GGM(IQ2_XXS) GGM(IQ2_XS) GGM(IQ2_S) GGM(IQ3_XXS) GGM(IQ3_S) GGM(IQ1_S) GGM(IQ1_M) GGM(MXFP4)
 GGM(Q2_0) GGM(PQ2_0) GGM(PTQ1_0)
+#endif
 #if MMA_UNITS
 // Prefill plans: a gate / up pair and its SwiGLU in one GEMM (`mmap_*`). A threadgroup's 64
 // weight rows are 32 gate rows and the 32 matching up rows, so the products run as one dense GEMM
@@ -2636,7 +2649,8 @@ kernel void tile_blocks(device const TSrc* src [[buffer(0)]], device uchar* dst 
         }
     }
 }
-"#;
+"#
+);
 
 /// GGUF types with a Metal GEMM (`gemm_<TYPE>` in `GGUF_SHADER_SRC`) and a decode matvec
 /// (`metal_decode.rs`). FP8 E4M3 (128 x 128 block scales, [`fp8_ok`]) has the GEMMs only.
@@ -2779,8 +2793,23 @@ impl GroupedRows {
     }
 }
 
-fn find_kind(v: &[(GgmlType, Id)], k: GgmlType) -> Option<Id> {
-    v.iter().find(|(t, _)| *t == k).map(|(_, p)| *p)
+/// The regular GGUF GEMMs instantiated by GGM in the SIMD-group shader.
+/// NVFP4 and FP8 have their own definitions in the main library.
+fn gguf_mma_formats() -> impl Iterator<Item = &'static str> {
+    GGUF_MMA_TYPES
+        .into_iter()
+        .filter(|k| !matches!(k, GgmlType::NVFP4 | GgmlType::F8E4M3))
+        .map(GgmlType::name)
+}
+
+fn gguf_mma_format(kernel: &str) -> Option<&'static str> {
+    let (prefix, rest) = kernel.split_once('_')?;
+    let suffixes: &[&str] = match prefix {
+        "mma" => &["", "_s", "_m", "_k"],
+        "mmag" => &["", "_s", "_l"],
+        _ => return None,
+    };
+    gguf_mma_formats().find(|&name| rest.strip_prefix(name).is_some_and(|suffix| suffixes.contains(&suffix)))
 }
 
 /// Whether the device kernels take `m`: anything but FP8, FP8 with the 128 x 128 block scales
@@ -2963,18 +2992,15 @@ struct Mma {
     q8: Id,
     q4: Id,
     q4a: Id,
-    gguf: Vec<(GgmlType, Id)>,
     /// The same with 32-token tiles.
     bf_s: [Id; 2],
     q8_s: Id,
     q4_s: Id,
     q4a_s: Id,
-    gguf_s: Vec<(GgmlType, Id)>,
     /// Grouped (MoE) variants.
     g_bf: Id,
     g_q8: Id,
     g_q4: Id,
-    g_gguf: Vec<(GgmlType, Id)>,
     /// Fused attention for 128-wide heads on the matrix units: half operands, and f32 operands
     /// (as accurate as `flash_attn128`, ~15% faster).
     flash128: Id,
@@ -3295,6 +3321,14 @@ pub(crate) fn gpu_class() -> GpuClass {
     }
 }
 
+/// A fixed source per format, whether requested at model open or on first use.
+struct FormatSource {
+    head: String,
+    metal4: bool,
+    /// None when the GEMMs stay in the main library or are disabled.
+    gguf_mma: Option<String>,
+}
+
 pub struct MetalBackend {
     stats: Stats,
     o: Objc,
@@ -3326,6 +3360,7 @@ pub struct MetalBackend {
     mma: Option<Mma>,
     narrow_gguf: bool,
     narrow_native: bool,
+    warm_gguf: bool,
     #[cfg_attr(not(test), allow(dead_code))]
     mma_error: Option<String>,
     /// Keeps MoE expert weights resident (see `new`).
@@ -3335,11 +3370,10 @@ pub struct MetalBackend {
     index_pipe: std::sync::OnceLock<Option<prefill::Owned>>,
     index_off: std::sync::atomic::AtomicBool,
     sels: Sels,
-    /// The compiled shader library, and pipelines made from it on demand (decode kernels).
+    /// The main shader library.
     lib: Id,
-    /// The source a weight format's matvec kernels are compiled after, and whether in Metal
-    /// 4's language (None: they are in `lib`, `OXINFER_METAL_LIBRARIES=one`).
-    fmt_src: Option<(String, bool)>,
+    /// None when all the kernels are in `lib` (`OXINFER_METAL_LIBRARIES=one`).
+    fmt_src: Option<FormatSource>,
     /// The source the library was compiled from, and whether as Metal 4: the narrow variants
     /// of its kernels are compiled from it ([`guard::kernel_pipeline`]).
     main_src: (String, bool),
@@ -3463,9 +3497,8 @@ impl MetalBackend {
             Some("1") => true,
             _ => apple10,
         };
-        // The matvec kernels of each weight format are libraries of their own, compiled when a
-        // model first asks for one of the format ([`Self::format_library`]): they are most of
-        // what the compiler takes (10.3 s of 13.4 s on an M3 Ultra for all 27 formats).
+        // Each format's matvec kernels and regular GGUF SIMD-group GEMMs share
+        // a library ([`Self::format_library`]). They make up most of the compile time.
         // `OXINFER_METAL_LIBRARIES=one`: every format's in this library, as before.
         let one_library = std::env::var("OXINFER_METAL_LIBRARIES").as_deref() == Ok("one");
         let head_src = format!("{SHADER_SRC}{}{GGUF_SHADER_SRC}", gguf_shader_tables());
@@ -3511,12 +3544,13 @@ impl MetalBackend {
             b
         };
         // `OXINFER_MMA_SG_SRC=FILE`: the SIMD-group library's GEMM source from a file (kernel work).
+        let sg_override = std::env::var_os("OXINFER_MMA_SG_SRC").and_then(|f| std::fs::read_to_string(f).ok());
+        let split_mma = !one_library && sg_override.is_none();
         let sg_src = || {
-            let mma = std::env::var_os("OXINFER_MMA_SG_SRC")
-                .and_then(|f| std::fs::read_to_string(f).ok())
-                .unwrap_or_else(|| MMA_SHADER_SRC.to_string());
+            let split = if split_mma { "#define OX_SPLIT_MMA 1\n" } else { "" };
+            let mma = sg_override.as_deref().unwrap_or(MMA_SHADER_SRC);
             format!(
-                "#define GTM {MMA_GTM}\n#define MMA_UNITS 0\n{base_src}{mma}{}{}{}",
+                "#define GTM {MMA_GTM}\n#define MMA_UNITS 0\n{split}{base_src}{mma}{}{}{}",
                 unet::SRC,
                 unet::SIMD_SRC,
                 extra()
@@ -3582,7 +3616,11 @@ impl MetalBackend {
             };
             // (Without the kernels of that source: its types, templates and macros only.)
             let templates = libcache::without_kernels(&format!("{head_src}{}", decode::shader_prefix()));
-            (format!("{defs}{templates}"), has_mma && units)
+            FormatSource {
+                head: format!("{defs}{templates}"),
+                metal4: has_mma && units,
+                gguf_mma: (split_mma && has_mma && !units).then(|| libcache::without_kernels(mma_templates!())),
+            }
         });
         let main_src = main_src.into_inner();
         let the_guard = guard::Guard::new(&o);
@@ -3607,12 +3645,6 @@ impl MetalBackend {
         let flash64 = pipeline(c"flash_attn64")?;
         let flash128 = pipeline(c"flash_attn128")?;
         let mma = if has_mma {
-            let gg = |prefix: &str| {
-                GGUF_MMA_TYPES
-                    .iter()
-                    .map(|&k| Ok((k, pipeline(&CString::new(format!("{prefix}_{}", k.name()))?)?)))
-                    .collect::<Result<Vec<_>>>()
-            };
             let (flash128, flash128_f32) = match units {
                 true => (pipeline(c"flash_attn128_mma")?, pipeline(c"flash_attn128_mma_f32")?),
                 false => (flash128, flash128),
@@ -3628,19 +3660,13 @@ impl MetalBackend {
                 q8: pipeline(c"mma_q8")?,
                 q4: pipeline(c"mma_q4")?,
                 q4a: pipeline(c"mma_q4a")?,
-                gguf: gg("mma")?,
                 bf_s: [pipeline(c"mma_bf64_s")?, pipeline(c"mma_bf128_s")?],
                 q8_s: pipeline(c"mma_q8_s")?,
                 q4_s: pipeline(c"mma_q4_s")?,
                 q4a_s: pipeline(c"mma_q4a_s")?,
-                gguf_s: GGUF_MMA_TYPES
-                    .iter()
-                    .map(|&k| Ok((k, pipeline(&CString::new(format!("mma_{}_s", k.name()))?)?)))
-                    .collect::<Result<Vec<_>>>()?,
                 g_bf: pipeline(c"mmag_bf")?,
                 g_q8: pipeline(c"mmag_q8")?,
                 g_q4: pipeline(c"mmag_q4")?,
-                g_gguf: gg("mmag")?,
             })
         } else {
             None
@@ -3752,6 +3778,7 @@ impl MetalBackend {
             mma,
             narrow_gguf: narrow("OXINFER_METAL_GGUF_TILES"),
             narrow_native: narrow("OXINFER_METAL_NATIVE_TILES") && gpu_class() == GpuClass::M3,
+            warm_gguf: !units && gpu_class() == GpuClass::M3 && gpu_name.ends_with(" Ultra"),
             mma_error,
             staging: Mutex::new(Staging {
                 x: std::ptr::null_mut(),
@@ -3825,29 +3852,39 @@ impl MetalBackend {
         pick("dec_gdn_rule", "dec_gdn_rule_t", hdk / 32 * hdv).or_else(|| pick("dec_gdn_rule_s", "dec_gdn_rule_ts", hdk.max(hdv)))
     }
 
-    /// The library of the matvec kernels of the weight format `kernel` is of
-    /// ([`decode::format_of_kernel`]): compiled, or read from the kernel cache, the first time
-    /// a kernel of the format is asked for. A format's library is always the same source
-    /// whatever the model, so it is the same code for every model with that format.
+    /// Look up or compile the library for a weight format. Each model
+    /// using a given format gets the same source and the same code.
     fn format_library(&self, kernel: &str) -> Option<Id> {
-        self.fmt_src.as_ref()?;
-        let format = decode::format_of_kernel(kernel)?;
+        let source = self.fmt_src.as_ref()?;
+        let format = decode::format_of_kernel(kernel).or_else(|| {
+            source.gguf_mma.as_ref()?;
+            gguf_mma_format(kernel)
+        })?;
         self.fmt_libs.get(format, |name| self.load_format(name)).map(|lib| lib as Id)
     }
 
     /// Both precompilation and on-demand use build exactly the same source.
     fn load_format(&self, format: &str) -> usize {
-        let Some((head, metal4)) = self.fmt_src.as_ref() else { return 0 };
+        let Some(source) = self.fmt_src.as_ref() else { return 0 };
         let t = Instant::now();
         let Some(kernels) = decode::format_kernels_src(format) else {
             return 0;
         };
-        let src = format!("{head}{kernels}");
-        let lib = match libcache::library(&self.o, self.device, &src, *metal4) {
+        let mut src = format!("{}{kernels}", source.head);
+        if let Some(mma) = &source.gguf_mma
+            && gguf_mma_formats().any(|k| k == format)
+        {
+            // Match the pragma before these templates in the main library
+            // (see decode::shader_tail). Matvecs keep reassociation off.
+            src.push_str("\n#pragma clang fp reassociate(on)\n");
+            src.push_str(mma);
+            src.push_str(&format!("\nGGM({format})\n"));
+        }
+        let lib = match libcache::library(&self.o, self.device, &src, source.metal4) {
             Ok(l) => l,
             Err(e) => {
                 crate::gpu::warn(format!(
-                    "metal: the matrix-vector kernels of {format} weights failed to compile, their users fall back to slower paths: {}",
+                    "metal: the kernels of {format} weights failed to compile, their users fall back to slower paths: {}",
                     e.lines().find(|l| l.contains("error")).unwrap_or(&e)
                 ));
                 std::ptr::null_mut()
@@ -3855,7 +3892,7 @@ impl MetalBackend {
         };
         if std::env::var_os("OXINFER_METAL_TRACE").is_some() {
             eprintln!(
-                "[metal: the library of {format} matvec kernels ready in {:.0} ms]",
+                "[metal: the library of {format} kernels ready in {:.0} ms]",
                 t.elapsed().as_secs_f64() * 1e3
             );
         }
@@ -4721,14 +4758,11 @@ impl MetalBackend {
                 WeightRef::Q4(_) if affine => ("mma_q4a".to_string(), 64),
                 WeightRef::Q4(_) => ("mma_q4".to_string(), 64),
                 WeightRef::Gguf(g) if !fp8_ok(g) => return None,
-                WeightRef::Gguf(g) => {
-                    find_kind(&m.gguf, g.kind)?;
-                    (format!("mma_{}", g.kind.name()), 64)
-                }
+                WeightRef::Gguf(g) if GGUF_MMA_TYPES.contains(&g.kind) => (format!("mma_{}", g.kind.name()), 64),
+                WeightRef::Gguf(_) => return None,
             };
             return Some((self.named_pipeline(&format!("{base}_m"))?, tn));
         }
-        let find = find_kind;
         let small = tile == Tile::Small;
         let pick = |big: Id, s: Id| if small { s } else { big };
         Some(match (w, tile) {
@@ -4744,11 +4778,13 @@ impl MetalBackend {
             (WeightRef::Q4(_), _) if affine => (pick(m.q4a, m.q4a_s), 64),
             (WeightRef::Q4(_), _) => (pick(m.q4, m.q4_s), 64),
             (WeightRef::Gguf(g), _) if !fp8_ok(g) => return None,
-            (WeightRef::Gguf(g), Tile::Grouped) => match self.gk_override(g.kind) {
-                Some((p, _)) => (p, 64),
-                None => (find(&m.g_gguf, g.kind)?, 64),
-            },
-            (WeightRef::Gguf(g), _) => (pick(find(&m.gguf, g.kind)?, find(&m.gguf_s, g.kind)?), 64),
+            (WeightRef::Gguf(g), Tile::Grouped) if let Some((p, _)) = self.gk_override(g.kind) => (p, 64),
+            (WeightRef::Gguf(g), _) if !GGUF_MMA_TYPES.contains(&g.kind) => return None,
+            (WeightRef::Gguf(g), Tile::Grouped) => (self.named_pipeline(&format!("mmag_{}", g.kind.name()))?, 64),
+            (WeightRef::Gguf(g), _) => {
+                let suffix = if small { "_s" } else { "" };
+                (self.named_pipeline(&format!("mma_{}{suffix}", g.kind.name()))?, 64)
+            }
         })
     }
 
@@ -4766,10 +4802,7 @@ impl MetalBackend {
             // splitting the corresponding packed projections changed
             // short-prompt logits by up to 1.6e-3 on M3 Ultra.
             WeightRef::Gguf(g) if g.kind == GgmlType::MLX8 => return None,
-            WeightRef::Gguf(g) if fp8_ok(g) => {
-                find_kind(&m.gguf, g.kind)?;
-                format!("mma_{}", g.kind.name())
-            }
+            WeightRef::Gguf(g) if fp8_ok(g) && GGUF_MMA_TYPES.contains(&g.kind) => format!("mma_{}", g.kind.name()),
             _ => return None,
         };
         self.named_pipeline(&format!("{base}_k"))
@@ -5423,10 +5456,13 @@ impl Backend for MetalBackend {
     }
 
     fn prepare_gguf(&self, kinds: &mut dyn Iterator<Item = u32>) {
-        let requested = std::env::var("OXINFER_METAL_PRECOMPILE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let configured = std::env::var("OXINFER_METAL_PRECOMPILE").ok();
+        let automatic = self.warm_gguf && configured.is_none();
+        let requested = if automatic {
+            8
+        } else {
+            configured.and_then(|s| s.parse().ok()).unwrap_or(0)
+        };
         if requested < 2 || self.fmt_src.is_none() {
             return;
         }
@@ -5441,8 +5477,17 @@ impl Backend for MetalBackend {
             .chain(crate::platform::memory_headroom())
             .min();
         let limit = formats::workers(requested, cpus, headroom);
+        if limit < 2 {
+            return;
+        }
         let names = kinds.filter_map(GgmlType::from_id).map(GgmlType::name);
-        self.fmt_libs.prepare(names, limit, |name| self.load_format(name));
+        if automatic {
+            // Skip singletons such as a separate embedding table.
+            self.fmt_libs
+                .prepare(formats::repeated(names).into_iter(), limit, |name| self.load_format(name));
+        } else {
+            self.fmt_libs.prepare(names, limit, |name| self.load_format(name));
+        }
     }
 
     fn upload(&self, w: &WeightRef, _n_out: usize, _n_in: usize) -> Option<DeviceWeight> {
@@ -6581,20 +6626,30 @@ mod tests {
         }
     }
 
-    /// Each weight format's matvec kernels are a library of their own, compiled when first
+    /// Each weight format's kernels are a library of their own, compiled when first
     /// asked for: it holds kernels of that format only (none of the source it is compiled
     /// after), the library of every start holds none of them, and a kernel's name finds
     /// its format's library.
     #[test]
-    fn a_format_s_library_holds_its_matvec_kernels_only() {
+    fn a_format_s_library_holds_its_own_kernels_only() {
         let Ok(b) = MetalBackend::new() else { return };
         if b.fmt_src.is_none() {
             eprintln!("[one library (OXINFER_METAL_LIBRARIES=one): nothing to check]");
             return;
         }
         let main = function_names(&b, b.lib);
-        let strays: Vec<&String> = main.iter().filter(|n| decode::format_of_kernel(n).is_some()).collect();
-        assert!(strays.is_empty(), "matvec kernels in the library of every start: {strays:?}");
+        let split = b.fmt_src.as_ref().unwrap().gguf_mma.is_some();
+        if split {
+            assert!(gguf_mma_formats().all(|name| decode::kernel_formats().any(|k| k == name)));
+            for kernel in ["mma_F32", "mma_F16_l", "mmag_F16_k", "mma_q4", "mma_NVFP4", "mma_F8_E4M3"] {
+                assert!(gguf_mma_format(kernel).is_none(), "{kernel}");
+            }
+        }
+        let strays: Vec<&String> = main
+            .iter()
+            .filter(|n| decode::format_of_kernel(n).is_some() || (split && gguf_mma_format(n).is_some()))
+            .collect();
+        assert!(strays.is_empty(), "format kernels in the library of every start: {strays:?}");
         assert!(main.iter().any(|n| n == "dec_rms_norm") && main.iter().any(|n| n == "gemm_bf"));
         // The warmed libraries must be the same ones normal dispatch
         // finds. The loop below checks every function in both of them.
@@ -6609,10 +6664,20 @@ mod tests {
                 .format_library(&format!("mv_{format}_2_4"))
                 .unwrap_or_else(|| panic!("the library of {format} matvec kernels"));
             let names = function_names(&b, lib);
+            if split && gguf_mma_formats().any(|k| k == format) {
+                for (family, suffixes) in [("mma", &["", "_s", "_m", "_k"][..]), ("mmag", &["", "_s", "_l"][..])] {
+                    for suffix in suffixes {
+                        let kernel = format!("{family}_{format}{suffix}");
+                        assert!(names.contains(&kernel), "{kernel}");
+                        assert_eq!(b.format_library(&kernel), Some(lib));
+                        assert!(b.named_pipeline(&kernel).is_some(), "{kernel}");
+                    }
+                }
+            }
             assert!(!names.is_empty(), "{format}: an empty library");
             for n in &names {
                 assert_eq!(
-                    decode::format_of_kernel(n),
+                    decode::format_of_kernel(n).or_else(|| gguf_mma_format(n)),
                     Some(format),
                     "{n} is in the library of {format} kernels"
                 );
@@ -6623,7 +6688,7 @@ mod tests {
             "[{} kernels in the library of every start, {total} in the formats' libraries]",
             main.len()
         );
-        assert!(total > 1000, "{total} matvec kernels");
+        assert!(total > 1000, "{total} format kernels");
         // A name of no format's family, and one of a format that does not exist.
         assert!(decode::format_of_kernel("dec_rms_norm").is_none() && decode::format_of_kernel("mv_NOPE_2_4").is_none());
         assert!(b.named_pipeline("mv_bf_2_4").is_some() && b.named_pipeline("mv_NOPE_2_4").is_none());

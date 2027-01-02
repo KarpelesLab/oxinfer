@@ -1124,7 +1124,7 @@ under another name starts in 24 ms).
 
 The matrix-vector kernels of the weight formats a model does not use were most of the
 13.4 s, so since December 19 they are not compiled for it. The source is cut the same way
-on every start, whatever the model:
+on every start. The initial split was as follows.
 
 - the backend's library is everything but the per-format matrix-vector kernels (556
   kernels): 3.2 s to compile;
@@ -1158,11 +1158,10 @@ that the cut itself changes no result, and that is held by results rather than b
   same text as the build before at temperature 0;
 - the library's tests and the integration tests pass as before (below, with the limits).
 
-`OXINFER_METAL_LIBRARIES=one` compiles the one library as before. What is left of a first
-start: the 3.2 s of the backend's library (the decode kernels written by hand, the image,
-video, audio and matrix-unit kernels: every family's, compiled together for the reason
-above), Inkling-2's 4.4 s, and a model of seven formats compiles seven libraries one
-after the other (4.2 s of Qwen4's 8.5).
+`OXINFER_METAL_LIBRARIES=one` still compiles a single library. With
+the original split each cold start spent 3.2 s compiling the backend
+library. Compiling seven format libraries in sequence took another
+4.2 s for Qwen4. Inkling-2 spent 4.4 s compiling its own kernels.
 
 Several step sizes can share a compiled kernel. The SIMD-group matrix
 kernels use one tile for one through eight tokens and two for nine
@@ -1175,22 +1174,56 @@ eighteen kernels respectively, bringing the count to 2,178.
 With Qwen4-35B-A3B GSQ-RCO IQ2_S on that Mac, loading with an empty
 kernel cache took 13.99 and 14.06 s, down from 15.59 and 15.72 s.
 The two builds ran in opposite orders with the `ci` profile, all
-features and the default on-demand loading. With cached kernels both
+features and on-demand loading. With cached kernels both
 took 0.78–0.79 s. All runs matched the greedy token IDs and top-five
 log probabilities over four steps after the same 64 prompt tokens.
 
-By default, each format library loads on first use. For a mixed GGUF,
-`OXINFER_METAL_PRECOMPILE=4` lets the backend load up to four format
-libraries concurrently when the model opens. Each worker checks the
-same kernel cache and compiles the same source as on-demand loading.
-The limit also respects the available CPUs and allows one GiB of
-reported memory headroom per worker. Concurrent model opens share the
-result for each format. Only one warmup runs at a time.
+#### Loading only the GGUF prompt kernels a model uses
 
-Use `OXINFER_METAL_TRACE=1` to see which libraries the backend reads
-and which it compiles. A GGUF may contain formats the model will never
-use for decoding, so precompiling can add work. Values below two and
-`OXINFER_METAL_LIBRARIES=one` leave the regular loading policy in place.
+On the SIMD-group matrix path, 25 GGUF formats each have four dense
+and three grouped GEMMs. Each set of seven now lives alongside its
+format's matrix-vector kernels. This removes 175 kernels from the
+main library. FP8, NVFP4 and the Metal 4 matrix-unit GEMMs stay in
+the main library. The backend creates GGUF GEMM pipelines on demand.
+
+M1–M3 Ultra GPUs start loading format libraries in parallel when
+opening a mixed GGUF. Automatic loading requires at least two formats
+used by multiple matrices each. It skips singletons such as embedding
+tables that may only be read on the host. Other GPUs load on demand.
+Set `OXINFER_METAL_PRECOMPILE=0` or `1` to load on demand, or a value
+of two or more to request that many workers and include singletons.
+
+Each worker checks the same kernel cache and compiles the same source
+as on-demand loading. Only one warmup runs at a time. Concurrent
+requests share each library. The worker limit respects available CPUs
+and allows one GiB of reported memory headroom per worker. With at
+least 16 available CPUs and 16 GiB of headroom, the cap rises from
+four to eight. `OXINFER_METAL_LIBRARIES=one` disables precompilation.
+Use `OXINFER_METAL_TRACE=1` to see which libraries are read or compiled.
+
+On the 96 GiB M3 Ultra, time from `Engine::load` to the first streamed
+token fell by 35% on Qwen3.5 and 37–49% on Qwen4 with cold kernels,
+averaging two runs. The table gives both runs in seconds. The paired
+cached runs measure the same interval in fresh processes.
+
+| Model | Cold before | Cold after | Cached before | Cached after |
+|---|---:|---:|---:|---:|
+| Llama 3.2 1B Q4_K_M | 7.935 / 7.817 | 6.901 / 5.837 | 0.273 / 0.272 | 0.266 / 0.265 |
+| Qwen3.5 9B Q4_K_M | 11.116 / 10.306 | 7.384 / 6.603 | 0.920 / 0.929 | 0.923 / 0.920 |
+| Qwen4 35B A3B UD-Q4_K_M | 13.440 / 12.642 | 8.493 / 7.865 | 0.920 / 0.920 | 0.909 / 0.907 |
+| Qwen4 35B A3B GSQ-RCO IQ2_S | 17.981 / 15.172 | 9.220 / 7.796 | 0.816 / 0.793 | 0.796 / 0.803 |
+| CellGemma E4B BF16 | 9.928 / 7.740 | 6.562 / 6.525 | 1.675 / 1.703 | 1.678 / 1.692 |
+
+The two builds ran in both orders with all features, the `ci` profile,
+macOS 27.2.1 and [startup timing](performance.md#measuring-startup-and-time-to-the-first-token).
+Each pair used a fresh `OXINFER_METAL_SALT` and repeated it immediately.
+The OS file cache was left alone. Hashes of the four reply tokens
+matched across all runs for each model.
+
+```sh
+target/ci/examples/parity_bench "$MODEL" device=metal lookup=0 draft=none mtp=0 \
+    startup=1 pp= tg=0 hash=1
+```
 
 ### Threads a threadgroup
 
@@ -1540,7 +1573,7 @@ For reproducing on one Mac what another would do. None changes a default.
 | `OXINFER_METAL_THREADS_LOG=1` | prints each kernel's name, the threads a threadgroup it is dispatched with and its pipeline's limit, once per pair |
 | `OXINFER_METAL_THREADS_STRICT=1` / `list` | a dispatch above its pipeline's limit panics instead of taking the GPU out of use (the tests' way of finding one), or (`list`) is printed once and dispatched as asked: for listing what a model would meet under `OXINFER_METAL_MAX_THREADS` on a GPU that takes more, never on the device with the lower limit itself |
 | `OXINFER_METAL_TUNE=m3` / `m5` | the kernels of that class of GPU |
-| `OXINFER_METAL_PRECOMPILE=N` | Load up to N format libraries concurrently when opening a mixed GGUF (2 to 4 workers, off by default) |
+| `OXINFER_METAL_PRECOMPILE=N` | Load up to N format libraries concurrently when opening a mixed GGUF ([limits and defaults](#loading-only-the-gguf-prompt-kernels-a-model-uses), automatic on M1–M3 Ultra, 0 for on demand) |
 | `OXINFER_METAL_LIBRARIES=one` | one library for every kernel of the backend, as before December 19, instead of a library a weight format ([Compiling less](#compiling-less-the-first-start-of-a-build)) |
 | `OXINFER_METAL_SALT=text` | a comment at the end of every kernel source, so that no cache (macOS's or oxinfer's) has the libraries: for timing a first start |
 | `OXINFER_KERNEL_CACHE=0` / `DIR` | the compiled kernel libraries are not kept (every start compiles them, or finds them in macOS's own cache), or are kept in `DIR` instead of `~/.cache/oxinfer/kernels` ([A start that takes 13 s more on a Mac](#a-start-that-takes-13-s-more-on-a-mac)) |
