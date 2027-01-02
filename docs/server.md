@@ -273,7 +273,9 @@ WAV or `pcm` once generated. On Haru it is refused (Haru speaks only in answer t
 
 For SD 1.x, 2.x and XL, both image endpoints accept `sampler` and
 `prompt_syntax`. Set `sampler` to `euler`, `euler_a`, `euler_trailing`,
-`euler_a_trailing` or `lcm`. For a base with an LCM-LoRA, use `lcm`
+`euler_a_trailing`, `lcm`, `dpmpp_2m`, `dpmpp_2m_karras`,
+`dpmpp_2m_sde_karras`, `unipc`, `ddim` or `kdpm2`. See the
+[sampler guide](sd-samplers.md) for aliases and cost. For a base with an LCM-LoRA, use `lcm`
 (default four steps and guidance 1). Euler ancestral (`euler_a`) adds noise between steps.
 The trailing variants override the model's timestep spacing for adapters
 such as SDXL-Lightning. Omitting the field uses the pipeline default.
@@ -286,6 +288,25 @@ it also reports `strength` or, on InstructPix2Pix, `image_guidance`.
 The latter defaults to 1.5. Values below 1 or text guidance of 1 or lower
 disable guidance for instruction edits. Use `requested_steps` for replay
 because `steps` counts only the denoising steps that actually ran.
+
+Look for `hires-fix` and `clip-skip` in model capabilities. The `sd` object
+gives the sampler list, default side, required size multiple and any CLIP
+skip limit. For [two-pass generation](stable-diffusion.md#high-resolution-refinement-on-sd-1x),
+send the base dimensions as `size`.
+
+```json
+{
+  "model": "sd15", "prompt": "a watercolor lighthouse",
+  "size": "512x512", "seed": 7, "sampler": "dpmpp_2m_sde_karras",
+  "steps": 25, "clip_skip": 2, "hires_fix": true,
+  "hires_scale": 1.5, "hires_steps": 36, "hires_strength": 0.5
+}
+```
+
+The returned `size` is the **final** size. To replay, use `base_width` ×
+`base_height` as input `size`, copy `seed_str` into `seed`, and retain
+`clip_skip` and all four hires options. Here `requested_steps` is 25,
+`hires_denoise_steps` is 18 and `steps` is 43.
 
 SDXL models list `size-conditioning` in `capabilities` on `GET /v1/models`.
 For [SDXL framing](stable-diffusion.md#stable-diffusion-xl), send

@@ -1080,8 +1080,13 @@ void oxi_sd_cancel(const OxiSd *s);
  *   {"negative": "", "steps": 25 (turbo 1; edits: InstructPix2Pix 20, turbo enough for one step),
  *    "guidance": 7.5 (turbo 0, SDXL 5), "seed": 42, "width": W, "height": H (multiples of 64; default
  *    the model's size, or for an edit the model's area at the image's aspect ratio),
- *    "sampler": "euler_a" | "euler" | "euler_trailing" | "euler_a_trailing" | "lcm" (default euler_a,
+ *    "sampler": "euler_a" | "euler" | "euler_trailing" | "euler_a_trailing" | "lcm" |
+ *    "dpmpp_2m" | "dpmpp_2m_karras" | "dpmpp_2m_sde_karras" | "unipc" | "ddim" | "kdpm2" (default euler_a,
  *    SDXL uses its scheduler. For LCM-LoRA use "lcm", default 4 steps and guidance 1),
+ *    "clip_skip": 1 (SD 1.x, 2 for the normalized penultimate CLIP layer),
+ *    "hires_fix": true (optional SD 1.x text-to-image upscale then img2img with the same seed),
+ *    "hires_scale": 1.5 (over 1 to 4), "hires_steps": 36 (1 to 200), "hires_strength": 0.5
+ *    (over 0 to 1). Each option enables refinement. Progress includes both passes.
  *    "n": 1 (1 to 10, each image uses seed + index, wrapping at 64 bits),
  *    "loras": [{"id":"ink","scale":0.8}] (up to 8 distinct registered IDs in order,
  *    scale -4 to 4, default 1. Omit for the base with just its permanent merges),

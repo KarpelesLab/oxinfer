@@ -423,6 +423,14 @@ Pass the adapter array again for an edit to reuse the
 selection. Omitting it uses the model's configured defaults, even when
 the input is an earlier `image_id` or `file_id`.
 
+For [high-resolution refinement](stable-diffusion.md#high-resolution-refinement-on-sd-1x),
+filter `oxinfer_models` by `hires-fix`. Choose from `sd.samplers` and pass
+`hires_fix: true` to `oxinfer_generate_image`. The defaults upscale by 1.5×
+and run the last 18 steps of a 36-step schedule. For replay, rebuild the input
+`size` from `base_width` and `base_height` and copy `hires_scale`, `hires_steps`,
+`hires_strength` and `clip_skip`. The returned `size` describes the final PNG.
+Filter by `clip-skip` to select an earlier CLIP layer for generation or editing.
+
 Call `oxinfer_models` with `{"capability":"size-conditioning"}` to find
 SDXL models that accept [framing hints](stable-diffusion.md#stable-diffusion-xl)
 in generation and editing requests.

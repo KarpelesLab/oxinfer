@@ -17,7 +17,10 @@ With `--init-image FILE` the same models edit an image instead (image-to-image, 
 
 Turbo models (recognised by name) default to 1 step without guidance, others to 25 Euler-ancestral
 steps at guidance 7.5. The CLIP tokenizer and text encoder, the UNet (ResNets, spatial transformers
-with GEGLU, skip connections), the VAE decoder and the Euler samplers are implemented here.
+with GEGLU, skip connections), the VAE and the [samplers](sd-samplers.md) run locally.
+Choose `dpmpp_2m` (DPMS / DPM++), `dpmpp_2m_karras`, `unipc`, `ddim`,
+`kdpm2` or `dpmpp_2m_sde_karras` (Spot's DPM++ 2M SDE Karras) for generation
+or editing. KDPM2 evaluates the UNet twice per step except at the end.
 Activations are channels-last. Large convolutions can read pixels directly on
 the CPU and GPU. Other CPU convolutions unfold neighborhoods into bounded
 chunks for the same matrix multiplication kernels as the language models.
@@ -478,6 +481,48 @@ no login, fetched with its SHA-256 verified and merged into `frankjoshua/albedob
 refused with the message that says where the key is set. No run here had a CivitAI key: a
 download made with one was checked against the local server only.
 
+### High-resolution refinement on SD 1.x
+
+Use `--hires-fix` to draw at the base size, resize the decoded RGB image
+with bicubic interpolation and refine it with image-to-image. Both passes
+share the model, LoRAs, positive and negative prompts, prompt weighting,
+CLIP layer, guidance and sampler. Each pass starts its own schedule and
+random stream at the same seed. A batch advances the seed once per image.
+
+```sh
+oxinfer --model stable-diffusion-v1-5/stable-diffusion-v1-5 \
+  -p "a watercolor lighthouse on a rocky headland" --negative "blurry" \
+  --size 512x512 --steps 25 --guidance 7.5 --seed 7 --clip-skip 2 \
+  --sampler dpmpp_2m_sde_karras --hires-fix --hires-scale 1.5 \
+  --hires-steps 36 --hires-strength 0.5 -o lighthouse-768.png
+```
+
+The defaults produce a 768×768 final image from a 512×512 base. At
+strength 0.5 the encoder adds noise at the midpoint of a 36-step schedule
+and runs its last 18 steps. Progress covers both passes, 43 steps in this
+example. Lower strength preserves more of the first image. Higher strength
+can move objects or change the composition. More pixels also take more
+time and GPU memory, especially in the UNet and VAE.
+
+| CLI | JSON | Default | Meaning |
+|---|---|---|---|
+| `--hires-fix` | `hires_fix` | off | Enable a second pass for SD 1.x text-to-image |
+| `--hires-scale` | `hires_scale` | 1.5 | Over 1 through 4. Round each side to the nearest UNet multiple (64 for SD 1.5), ties up. At least one side must grow and neither may exceed 4096 |
+| `--hires-steps` | `hires_steps` | 36 | Schedule length from 1 to 200, subject to the sampler's own limit |
+| `--hires-strength` | `hires_strength` | 0.5 | Over 0 through 1. The step count times strength must leave at least one whole step |
+| `--clip-skip` | `clip_skip` | 1 | Count CLIP layers from the end. 1 selects the last, 2 the penultimate. Both use final layer normalization |
+
+Supplying a scale, strength or step count enables refinement. Combining
+one of these with `hires_fix: false` is an error. CLIP skip also works
+on its own for SD 1.x generation and editing. It applies to both branches
+of guidance, including weighted and masked prompt chunks.
+
+The [image API](server.md#reproducing-stable-diffusion-images),
+`oxinfer_generate_image` in MCP and `oxi_sd_generate` in the C API use
+the JSON keys above. In Rust set `params.hires_fix = Some(oxinfer::sd::HiresFix::default())`
+and `params.clip_skip = 2`. Use `pipeline.hires_size(&params)?` to preview the
+final dimensions. A pipeline needs encoder weights in its VAE for refinement.
+
 ### Generating a batch
 
 Call `Pipeline::generate_batch(&params, edit, count, progress)` to share the
@@ -701,6 +746,7 @@ The SDXL implementation in `src/sd/xl.rs` shares the SD 1.x pipeline.
   1024x1024 for the base model and 1 step without guidance at 512x512 for Turbo.
   `--sampler euler_trailing` / `euler_a_trailing` run over "trailing" timesteps whatever the
   config says, which few-step LoRAs such as SDXL-Lightning need on the base model.
+  The other [samplers](sd-samplers.md) also work with SDXL.
 - **LoRA.** `--lora` reads kohya SDXL files, whose UNet keys follow the original (SGM) layout
   (`lora_unet_input_blocks_4_1_transformer_blocks_0_attn1_to_q`, `lora_unet_output_blocks_...`,
   `lora_unet_middle_block_...`) with `lora_te1_` / `lora_te2_` for the two text encoders, the
@@ -1032,12 +1078,11 @@ What to know:
 
 - **The anime models** (Counterfeit, Koji, Hassaku, WAI, and Illustrious, NoobAI and Pony
   models generally) are prompted in danbooru tags, with quality tags and a negative prompt.
-- **CLIP skip.** The SDXL pipeline conditions on the penultimate layer of both text encoders,
-  which is what "clip skip 2" means for SDXL, so Illustrious models get what their pages ask
-  for. There is no `--clip-skip` for SD 1.x: Counterfeit, Koji and other anime SD 1.5 models,
-  whose pages recommend 2, run on the last layer.
-- **Samplers** are Euler and Euler ancestral (and LCM): a page that asks for DPM++ 2M Karras
-  or DPM++ SDE gets `euler_a`, which these models also accept.
+- **CLIP skip.** SDXL conditions on the penultimate layer of both text encoders.
+  For SD 1.5 fine-tunes such as Counterfeit and Koji, use `--clip-skip 2`
+  when the checkpoint recommends the normalized penultimate layer.
+- **Samplers.** Select `--sampler dpmpp_2m_karras` for DPM++ 2M Karras or
+  `--sampler dpmpp_2m_sde_karras` for the stochastic 2M variant.
 - **"Turbo" in a name** selects the one-step defaults of SD-Turbo and SDXL-Turbo. DreamShaper
   XL Turbo is a few-step merge, not a one-step model: give it `--steps 6 --guidance 2
   --sampler euler_a` (its page: 4 to 8 steps, CFG 2).
