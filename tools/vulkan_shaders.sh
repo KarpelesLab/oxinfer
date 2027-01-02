@@ -4,7 +4,7 @@
 # needs no shader compiler. Needs glslc (shaderc); run from the repository root after editing
 # a shader, and commit the .spv files with it.
 set -e
-for f in bf16 q8 q4 q4a gguf f16; do
+for f in bf16 q8 q4 q4a gguf f16 iq; do
     def=$(echo "$f" | tr a-z A-Z)
     for kernel in gemm gemv; do
         glslc -O --target-env=vulkan1.0 -fshader-stage=compute "-DFMT_$def" "src/vulkan/$kernel.comp" -o "src/vulkan/${kernel}_$f.spv"

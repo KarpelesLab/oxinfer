@@ -2744,8 +2744,12 @@ memory first within a type); `OXINFER_VULKAN_DEVICE=N` picks the device listed a
   (512 MB kept free), otherwise the allocation's failure decides. Device weights are freed with
   their layer.
 - **GGUF.** Both kernels read F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K,
-  Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS and MXFP4 directly. A mixed file such as Q4_K_M
-  keeps each matrix in its own format. The upload restores CPU-interleaved rows in
+  Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL,
+  IQ4_XS and MXFP4 directly. A mixed file such as Q4_K_M keeps each matrix in its
+  own format. Each IQ1–3 buffer includes a 1–16 KiB lookup table. The GPU expands
+  eight weights per lane at the point of use. This covers individual matrix
+  products. Routing and fused MoE layers still use the host.
+  The upload restores CPU-interleaved rows in
   chunks of up to 32 MiB. The CPU retains its interleaved copy. Other types and
   matrices with external scales use the host path.
 - **Generation.** For 1–15 tokens, `gemv.comp` assigns 32 lanes to a dot product and

@@ -26,7 +26,9 @@ float f16f(uint h) {
     return uintBitsToFloat(sign | ((e + 112u) << 23) | (m << 13));
 }
 
-#ifdef FMT_GGUF
+#ifdef FMT_IQ
+#include "iq.glsl"
+#elif defined(FMT_GGUF)
 #include "gguf.glsl"
 #else
 // Eight consecutive weights in a block of 32, shared by the prompt and decode kernels.

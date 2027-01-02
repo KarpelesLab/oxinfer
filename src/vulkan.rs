@@ -72,7 +72,7 @@ macro_rules! shaders {
 const STEP_PIPELINE: usize = SPIRV.len() - 4;
 const GDN_PIPELINE: usize = STEP_PIPELINE + 2;
 const LORA_PIPELINE: usize = STEP_PIPELINE + 3;
-const SPIRV: &[&[u8]] = shaders!("bf16", "q8", "q4", "q4a", "gguf", "f16");
+const SPIRV: &[&[u8]] = shaders!("bf16", "q8", "q4", "q4a", "gguf", "f16", "iq");
 
 // Dispatchable handles are pointers; the others are 64-bit on every platform.
 type Ptr = *mut c_void;
@@ -729,6 +729,25 @@ struct Stats {
     copy_out_ns: AtomicU64,
 }
 
+/// Each packed IQ chunk carries a copy of its small lookup table, so both
+/// kernels can read it through the weight binding, even in whole-step plans.
+fn iq_grid(kind: crate::ggml::GgmlType) -> &'static [u8] {
+    use crate::ggml::{GgmlType::*, tables::*};
+    fn bytes<T>(values: &'static [T]) -> &'static [u8] {
+        // SAFETY: only fully initialized u32 and u64 grid entries are used here.
+        unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
+    }
+    match kind {
+        IQ1_S | IQ1_M => bytes(&IQ1S_GRID),
+        IQ2_XXS => bytes(&IQ2XXS_GRID),
+        IQ2_XS => bytes(&IQ2XS_GRID),
+        IQ2_S => bytes(&IQ2S_GRID),
+        IQ3_XXS => bytes(&IQ3XXS_GRID),
+        IQ3_S => bytes(&IQ3S_GRID),
+        _ => &[],
+    }
+}
+
 pub struct VulkanBackend {
     core: Arc<Core>,
     st: Mutex<State>,
@@ -738,7 +757,7 @@ pub struct VulkanBackend {
     set_layout: H,
     layout: H,
     modules: [H; SPIRV.len()],
-    /// bf16, q8, q4, affine q4, GGUF, f16.
+    /// bf16, q8, q4, affine q4, GGUF, f16, GGUF IQ1–3.
     pipelines: [H; SPIRV.len()],
     cmd_pool: H,
     /// Weights in device-local memory behind a staging buffer, activations copied up and down
@@ -1264,6 +1283,10 @@ impl VulkanBackend {
         {
             return None;
         }
+        let grid = match w {
+            WeightRef::Gguf(m) => iq_grid(m.kind),
+            _ => &[],
+        };
         // The values, scales and offsets with their bytes per row.
         let (fmt, q, s, o, gpr, gk): (usize, &[u8], &[u8], &[u8], usize, usize) = match w {
             WeightRef::Gguf(m) if (m.n_out, m.n_in) == (n_out, n_in) && m.block_scales.is_none() => {
@@ -1278,6 +1301,7 @@ impl VulkanBackend {
                 match m.kind {
                     BF16 => (0, &m.data[..], &[], &[], 0, 0),
                     F16 => (5, &m.data[..], &[], &[], 0, 0),
+                    _ if !grid.is_empty() => (6, &m.data[..], &[], &[], stride, m.kind as usize),
                     F32 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | IQ4_NL | IQ4_XS | MXFP4 => {
                         (4, &m.data[..], &[], &[], stride, m.kind as usize)
                     }
@@ -1304,8 +1328,8 @@ impl VulkanBackend {
         if q.len() != q_row * n_out
             || s.len() != s_row * n_out
             || o.len() != o_row * n_out
-            || q_row != [n_in * 2, n_in, n_in / 2, n_in / 2, gpr, n_in * 2][fmt]
-            || s_row != [0, n_in / 8, n_in / 16, n_in / 16, 0, 0][fmt]
+            || q_row != [n_in * 2, n_in, n_in / 2, n_in / 2, gpr, n_in * 2, gpr][fmt]
+            || s_row != [0, n_in / 8, n_in / 16, n_in / 16, 0, 0, 0][fmt]
             || o_row != if fmt == 3 { gpr * 2 } else { 0 }
         {
             return None;
@@ -1323,7 +1347,7 @@ impl VulkanBackend {
         }
         // Both kernels use the same chunks. Bound the tighter GEMV dispatch and the
         // shader's 32-bit element index even for drivers allowing very large bindings.
-        let per_chunk = (limit.saturating_sub(16) / (q_row + s_row + o_row))
+        let per_chunk = (limit.saturating_sub(16 + grid.len()) / (q_row + s_row + o_row))
             .min((self.max_groups[0] as usize).saturating_mul(MV_ROWS))
             .min(u32::MAX as usize / n_in)
             / TILE
@@ -1353,7 +1377,7 @@ impl VulkanBackend {
             // Each part starts on a word (the row counts are multiples of 64, so only odd
             // lengths of 16-bit scales per row could end off one).
             let s_off = (rows * q_row).next_multiple_of(4);
-            let o_off = (s_off + rows * s_row).next_multiple_of(4);
+            let o_off = (s_off + rows * s_row + grid.len()).next_multiple_of(4);
             let size = (o_off + rows * o_row).next_multiple_of(16);
             // Dropping `dw` on failure frees the chunks made so far.
             let mut buf = self.core.create_buf(size as u64, usage, place, !self.staged, Some(VRAM_RESERVE))?;
@@ -1372,6 +1396,7 @@ impl VulkanBackend {
                 &[
                     (0, values),
                     (s_off as u64, &s[row0 * s_row..(row0 + rows) * s_row]),
+                    (s_off as u64, grid),
                     (o_off as u64, &o[row0 * o_row..(row0 + rows) * o_row]),
                 ],
             );
@@ -2298,7 +2323,8 @@ mod tests {
             // Odd blocks per row and split weight buffers exercise the unaligned half words.
             let n = 128;
             for kind in [
-                F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4,
+                F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4, IQ1_S, IQ1_M, IQ2_XXS,
+                IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
             ] {
                 let k = if kind.block_size() == 256 { 768 } else { 352 };
                 let bytes = random_blocks(kind, n * k / kind.block_size(), &mut seed);
@@ -2314,7 +2340,7 @@ mod tests {
                 for m in &forms {
                     let wr = WeightRef::Gguf(m);
                     let range = be.range_limit;
-                    be.range_limit = (64 * m.row_bytes() + 16) as u64;
+                    be.range_limit = (64 * m.row_bytes() + 16 + iq_grid(kind).len()) as u64;
                     let dev = be.upload(&wr, n, k).unwrap();
                     be.range_limit = range;
                     assert_eq!(dev.downcast_ref::<Arc<VkWeight>>().unwrap().chunks.len(), 2);
@@ -2333,6 +2359,11 @@ mod tests {
                     }
                 }
             }
+            let raw = random_blocks(TQ1_0, n, &mut seed);
+            let m = GgufMatrix::from_bytes(TQ1_0, &raw, n, 256).unwrap();
+            assert!(be.upload(&WeightRef::Gguf(&m), n, 256).is_none());
+            // A full tile fits by itself but not with its grid.
+            be.range_limit = (TILE * IQ2_S.type_size() + 16) as u64;
             let raw = random_blocks(IQ2_S, n, &mut seed);
             let m = GgufMatrix::from_bytes(IQ2_S, &raw, n, 256).unwrap();
             assert!(be.upload(&WeightRef::Gguf(&m), n, 256).is_none());
