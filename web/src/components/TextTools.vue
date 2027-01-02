@@ -1,8 +1,9 @@
 <script setup>
 import SettingsPanel from './SettingsPanel.vue';
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { store } from '../lib/native.js';
 import ModelPicker from './ModelPicker.vue';
+import TokenProbabilities from './TokenProbabilities.vue';
 
 const emit = defineEmits(['manage']);
 const model = computed({ get: () => store.chosen.language || '', set: (value) => { store.chosen.language = value; } });
@@ -28,7 +29,7 @@ const fields = [
 const stop = ref('');
 const working = ref(false);
 const error = ref('');
-const result = ref(null);
+const result = shallowRef(null);
 const raw = computed(() => action.value === 'completions' || (action.value === 'tokenize' && !chat.value));
 let controller;
 
@@ -154,7 +155,7 @@ async function run() {
             <section v-for="c in result.choices" :key="c.index">
               <h3>Completion {{ c.index + 1 }} · {{ c.finish_reason }}</h3>
               <pre>{{ c.text }}</pre>
-              <details v-if="c.logprobs"><summary>Token log probabilities</summary><pre>{{ JSON.stringify(c.logprobs, null, 2) }}</pre></details>
+              <TokenProbabilities v-if="c.logprobs?.tokens?.length" :scores="c.logprobs" />
             </section>
           </template>
         </template>

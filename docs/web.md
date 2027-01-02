@@ -106,7 +106,7 @@ before that.
 | View | |
 |---|---|
 | **Models** | this computer (memory, the memory budget, one line per accelerator: the CPU with its SIMD features, each GPU with its memory, unified or not, and whether it runs prefill and decode, or that there is none, and the Neural Engine on Apple systems), the cache's disk (free and total), the models in use with their load state, the downloads, the [catalog](cli.md#what-runs-on-this-machine) grouped by kind (chat, vision-language, images, speech to text, text to speech, embeddings, video) with the download size, the memory of the recommended precision, whether it fits this machine, the accelerator it uses here (`GPU (Metal) prefill + decode`, `GPU (CUDA) prefill, CPU decode`, `CPU`, ...) and its estimated speed, whether it is downloaded and the notes; any other model by its spec; the downloaded models with size, kind, last use, `catalog` / `in use` / `downloading` / `incomplete` marks, *Load…* and *Delete* (after a confirmation; refused while the model is loaded or downloading) |
-| **Chat** | Stream replies, attach images, audio and video, set a system prompt, and enable the browser’s date or sandboxed JavaScript tools. Open *Sampling and output* for top-k, min-p, repetition penalty, seed, stop sequences, reasoning history and structured JSON replies. Janus and BAGEL accept text and pictures here and also appear in the Image picker. |
+| **Chat** | Stream replies, attach images, audio and video, set a system prompt, and enable the browser’s date or sandboxed JavaScript tools. Open *Sampling and output* for top-k, min-p, repetition penalty, seed, stop sequences, reasoning history and structured JSON replies. Select *Inspect token probabilities* for [candidate scores](#token-probabilities). Janus and BAGEL accept text and pictures here and also appear in the Image picker. |
 | **Image** | Generate, edit, inpaint, upscale or make a panorama, depending on the selected model. Follow [progress](server.md#image-progress) through download, load and generation. The result shows dimensions, worker, steps, timing and seed when available. For Stable Diffusion, [mix LoRAs](#stable-diffusion-loras) per request. Choose *Reuse seed* to keep the exact seed for the next run. With [Qwen-Image-Layered](qwen-image.md#serve-qwen-image-layered), separate an input into transparent layers, toggle their visibility, save individual PNGs or use a layer as input. Request up to ten images in a batch. Choose additional references on multi-image editors. Configured Qwen ControlNet and FLUX control pipelines accept control images. *Pipeline settings* includes Stable Diffusion prompt syntax, Qwen transparency, MOSS-Image sampling and Nemotron generation options. |
 | **Transcribe** | Choose a file (including video) or record a 16 kHz WAV in the page. Transcribe or, when supported, translate into English. View timed segments. Copy or download plain text, SRT or WebVTT. Options include language, word timings, temperature, beam size and an initial prompt. For [GigaAM Emo](gigaam.md), view the predicted label and probabilities for the whole recording, copy the label or download the scores as JSON. |
 | **Speak** | For [ZONOS3-Small](zonos.md#http-mcp-and-the-web-ui), describe a voice, add reference clips or generate a sound. The model also appears in **Chat** for questions and captions and in **Transcribe** with a translation target. Select a [named voice](server.md#spoken-replies-lfm3-omni-haru) or give a voice reference on supported models. Supply the reference transcript when prompted. Drama and compatible Orpheus checkpoints take up to 16 reference clips. Speech models can generate up to 64 clips at once with one line per clip and a shared reference or individual voice IDs. ZONOS3 also exposes speaker conditioning and speaking rate. LFM3-Omni produces one clip per request. |
@@ -150,6 +150,24 @@ Each view has a model picker: the server's models of that kind, their state (loa
 with its progress, an error), *Load now* / *Unload*, and the downloaded models of that kind not
 loaded yet (with a precision for chat checkpoints). A kind is told from the files as the server
 does (`kind` option to override it).
+
+### Token probabilities
+
+In **Chat**, open *Sampling and output* and enable *Inspect token probabilities*
+on a native chat model. Use *Top candidates per token* for up to 20 scores
+at each position, or 0 for just the chosen token. **Text tools** offers the
+same inspector for raw completions with *Top log probabilities* set. Leave
+these options off for normal generation, since collecting scores can slow it
+down. Dedicated image, audio and Fermion chat endpoints do not offer this
+option.
+
+Expand *Token probabilities* below a reply. The line under each token shows
+its probability. Select one for the exact spelling, score and candidate list.
+The server scores whole visible tokens before sampling and constraints.
+Hidden reasoning and tool calls have no entries. Chat returns bytes too,
+so parts of a split UTF-8 character can be identified. *Save probabilities
+JSON* keeps the server's scores for this answer. Scores stay out of later
+requests, including edits and retries.
 
 ### Checking device performance
 

@@ -6,11 +6,12 @@ import { mediaUrl, releaseUrl } from '../lib/files.js';
 // chat session (lib/chat.js): the wasm engine of this tab or a model of the native backend. The
 // model section of the side column comes from the parent (slot "model"), and more sections can
 // follow (slot "after").
-import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, shallowRef, watch } from 'vue';
+import { computed, markRaw, nextTick, onBeforeUnmount, onDeactivated, ref, shallowRef, watch } from 'vue';
 import DraftInsert from './DraftInsert.vue';
 import TextActions from './TextActions.vue';
 import Reply from './Reply.vue';
 import CopyText from './CopyText.vue';
+import TokenProbabilities from './TokenProbabilities.vue';
 import { runTool } from '../lib/tools.js';
 
 const props = defineProps({
@@ -67,6 +68,8 @@ const thinkingBudget = ref('');
 const budget = ref(50);
 const history = ref('');
 const sampling = ref({});
+const inspect = ref(false);
+const topLogprobs = ref(3);
 const stops = ref('');
 const format = ref('');
 const schema = ref('{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}');
@@ -205,6 +208,13 @@ function nativeOptions(media, captioning) {
       thinking_budget: thinkingOn.value && budget !== '' ? budget : undefined,
     };
   }
+  if (inspect.value) {
+    if (!Number.isInteger(topLogprobs.value) || topLogprobs.value < 0 || topLogprobs.value > 20) {
+      throw new Error('Choose a whole number of top candidates from 0 to 20.');
+    }
+    options.logprobs = true;
+    options.top_logprobs = topLogprobs.value;
+  }
   if (format.value === 'json_object') options.response_format = { type: 'json_object' };
   if (format.value === 'json_schema') {
     let definition;
@@ -316,6 +326,9 @@ async function submit(text, index = null) {
         },
         onStage(s) {
           if (current()) stage.value = s;
+        },
+        onLogprobs(entries) {
+          if (current()) reply.logprobs = markRaw(entries);
         },
         async onTool(c) {
           if (!current()) return 'Stopped';
@@ -565,6 +578,13 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         <label v-if="fullSampling" class="inline">Repetition penalty <input v-model="sampling.repetition_penalty" class="num" type="number" min="0.01" step="0.05" placeholder="default" /></label>
         <label class="inline">Seed <input v-model="sampling.seed" class="num" type="number" placeholder="random" /></label>
         <label class="block">Stop sequences, one per line<textarea v-model="stops" class="field" rows="2"></textarea></label>
+        <template v-if="fullSampling">
+          <label class="inline"><input v-model="inspect" type="checkbox" /> Inspect token probabilities</label>
+          <template v-if="inspect">
+            <label class="inline">Top candidates per token <input v-model="topLogprobs" class="num" type="number" min="0" max="20" /></label>
+            <p class="hint">Show scores for the visible reply. Use 0 for the chosen tokens alone. Requesting scores can slow generation.</p>
+          </template>
+        </template>
         <label v-if="fullSampling && canThink" class="block">Previous reasoning
           <select class="field" v-model="history"><option value="">Model default</option><option value="keep">Keep</option><option value="drop">Drop</option></select>
         </label>
@@ -647,6 +667,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
                 <span v-if="m.stats.elapsedMs != null">{{ (m.stats.elapsedMs / 1000).toFixed(2) }} s total</span>
               </p>
               <p v-if="m.stats?.hostFallback" class="fallback">Part of this reply ran on the CPU because device memory was short. {{ m.stats.hostFallback }}</p>
+              <TokenProbabilities v-if="m.logprobs" :scores="m.logprobs" />
             </template>
           </article>
         </template>

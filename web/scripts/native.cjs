@@ -104,6 +104,12 @@ async function smoke(page, url) {
     switch (pathname) {
       case '/v1/chat/completions':
         if (body.audio) return send({ choices: [{ message: { audio: { ...file('reply', 'audio/wav'), transcript: 'Welcome!' } } }] });
+        if (body.logprobs) return route.fulfill(sse([
+          { choices: [{ delta: { content: 'Answer' }, logprobs: { content: [{ token: 'Answer', logprob: Math.log(0.5), bytes: [65, 110, 115, 119, 101, 114],
+            top_logprobs: [{ token: 'Answer', logprob: Math.log(0.5) }, { token: '<img>', logprob: Math.log(0.25) }] }] } }] },
+          { choices: [{ delta: { content: '.' } }] },
+          { choices: [{ delta: {}, logprobs: { content: [{ token: '.', logprob: 0, bytes: [46], top_logprobs: [] }] }, finish_reason: 'stop' }] },
+        ]));
         if (body.model === 'judge') return route.fulfill(sse([
           { choices: [{ delta: { content: 'Answer.' }, finish_reason: 'length' }] },
           { choices: [], usage: { prompt_tokens: 128, prompt_tokens_details: { cached_tokens: 105 }, completion_tokens: 2, host_fallback: 'KV cache' } },
@@ -158,7 +164,9 @@ async function smoke(page, url) {
         if (body.count_only) return send({ count: 128, max_model_len: 400 });
         return send({ tokens: [1, 12], token_strs: ['Test', '.'], count: 2, max_model_len: 4096 });
       case '/v1/detokenize': return send({ content: 'Test.' });
-      case '/v1/completions': return send({ choices: [{ index: 0, text: 'Filled', finish_reason: 'stop' }], usage: { prompt_tokens: 4, completion_tokens: 2 } });
+      case '/v1/completions': return send({ choices: [{ index: 0, text: 'Filled', finish_reason: 'stop', logprobs: {
+        tokens: ['Fill', 'ed'], token_logprobs: [0, -9999], text_offset: [0, 4], top_logprobs: [{ Fall: -10, Fill: 0 }, {}],
+      } }], usage: { prompt_tokens: 4, completion_tokens: 2 } });
       default: errors.push('unexpected ' + pathname); return send({});
     }
   });
@@ -313,20 +321,33 @@ async function smoke(page, url) {
 
   const original = requests['/v1/chat/completions'];
   assert.deepEqual(original, { ...countBody, max_tokens: 272, stream: true, stream_options: { include_usage: true, progress: true } });
+  assert.equal(original.logprobs, undefined);
   await label('Message').fill('Test context');
   await button('Count tokens').click();
   await page.getByText('128 prompt tokens of 400').waitFor();
   assert.equal(requests['/v1/tokenize'].messages.at(-2).content, 'Answer.');
+  await label('Inspect token probabilities').check();
+  await label('Top candidates per token').fill('2');
   await button('Edit').click();
   await label('Edit message').fill('Try another class.');
   await button('Send edit').click();
   await button('Show original').waitFor();
   const revised = requests['/v1/chat/completions'];
   assert.equal(revised.messages.at(-1).content, 'Try another class.');
+  assert.equal(revised.logprobs, true);
+  assert.equal(revised.top_logprobs, 2);
+  await page.getByText('Token probabilities · 2').click();
+  await page.getByText('25.00%').waitFor();
+  assert.equal(await page.locator('.probabilities img').count(), 0);
+  await button('Token 2 · . · 100.00%').click();
+  await page.getByText(/Bytes 46/).waitFor();
+  await label('Inspect token probabilities').uncheck();
   await button('Count tokens').click();
   await page.getByText('128 prompt tokens of 400').waitFor();
   assert.equal(requests['/v1/tokenize'].messages.at(-3).content, 'Try another class.');
+  assert.equal(requests['/v1/tokenize'].messages.at(-2).logprobs, undefined);
   await button('Show original').click();
+  assert.equal(await page.locator('.probabilities').count(), 0);
   assert.equal(await page.locator('.context-count').count(), 0);
   await button('Count tokens').click();
   await page.getByText('128 prompt tokens of 400').waitFor();
@@ -753,9 +774,15 @@ async function smoke(page, url) {
   assert.deepEqual(requests['/v1/detokenize'].tokens, [1, 12]);
   await page.getByLabel('Action').selectOption('completions');
   await label('Suffix (optional)').fill('after');
+  await label('Top log probabilities').fill('2');
   await button('Complete').click();
   await page.getByText('Filled', { exact: true }).waitFor();
   assert.equal(requests['/v1/completions'].suffix, 'after');
+  assert.equal(requests['/v1/completions'].logprobs, 2);
+  await page.getByText('Token probabilities · 2').click();
+  assert.equal(await page.locator('.probabilities tbody tr').first().textContent(), '"Fill"100.00%');
+  await button('Token 2 · ed · 0%').click();
+  await page.getByText(/Character offset 4/).waitFor();
   assert.deepEqual(errors, []);
   const storage = await page.evaluate(() => JSON.stringify({ localStorage, sessionStorage }));
   assert.doesNotMatch(storage, /signature=|file-clip/);

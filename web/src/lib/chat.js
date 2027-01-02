@@ -209,6 +209,9 @@ export class HttpChat {
         );
         pending = false;
         finish = r.finish;
+        // Each tool round can have its own visible assistant message.
+        // Diagnostics stay with the transcript, outside prompt history.
+        if (r.logprobs?.length) hooks.onLogprobs?.(r.logprobs);
         if (r.usage) {
           // Later rounds count the same conversation again, plus tool results.
           if (round === 0) {

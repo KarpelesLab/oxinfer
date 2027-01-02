@@ -298,7 +298,7 @@ export class HttpApi {
 
   // ---- /v1 ---------------------------------------------------------------------------------
   /// A streamed chat completion: `on.delta({content, reasoning})`, `on.progress(event)`;
-  /// resolves to { finish, toolCalls, usage }.
+  /// resolves to { finish, toolCalls, usage, logprobs? }.
   async chatStream(body, on = {}, signal) {
     const r = await this.raw('v1/chat/completions', {
       method: 'POST',
@@ -326,6 +326,12 @@ export class HttpApi {
       if (v.usage) out.usage = v.usage;
       const c = v.choices?.[0];
       if (!c) return;
+      // A stop sequence or split UTF-8 character can delay the entries
+      // until a later packet, including one without a text delta.
+      if (body.logprobs && Array.isArray(c.logprobs?.content)) {
+        out.logprobs ??= [];
+        for (const entry of c.logprobs.content) out.logprobs.push(entry);
+      }
       const d = c.delta || {};
       if (d.content || d.reasoning_content) on.delta?.({ content: d.content || '', reasoning: d.reasoning_content || '' });
       for (const t of d.tool_calls || []) {
