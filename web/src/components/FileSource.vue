@@ -19,7 +19,7 @@ function receive() {
     !files.value.some(f => f.file_id === incoming.file.file_id)) return;
   opening.value = null;
   expandSettings?.();
-  emit('pick', incoming.file);
+  emit('pick', incoming.file, incoming.mask);
 }
 onMounted(receive);
 onActivated(receive);

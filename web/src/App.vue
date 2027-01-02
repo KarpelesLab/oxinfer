@@ -255,7 +255,7 @@ provide('openText', (target, text) => {
   setMode(target);
   openingText.value = { target, text };
 });
-function openFile({ route, file }) {
+function openFile({ route, file, mask }) {
   if (store.running[route.kind]) return;
   if (route.kind === 'chat' && chatModel.value && chatModel.value !== route.model.id &&
     !window.confirm('Changing the chat model will clear the conversation. Continue?')) return;
@@ -264,7 +264,7 @@ function openFile({ route, file }) {
   setMode(page);
   // A lazy view can mount several ticks later. FileSource consumes this
   // once, and any intervening navigation cancels it.
-  openingFile.value = { target: route.target, file };
+  openingFile.value = { target: route.target, file, mask };
 }
 const access = computed(() => store.needKey || !store.status ? '' : store.status.role || 'local');
 const httpSession = computed(() => {

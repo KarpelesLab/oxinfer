@@ -105,9 +105,22 @@ export class TemporaryFiles {
     this.items = this.items.filter((f) => f.file_id !== id);
   }
 
+  cached(file) {
+    const id = file.file_id || this.uploads.get(file);
+    return id && this.items.find(v => v.file_id === id && !expired(v));
+  }
+
+  async reuse(file, signal) {
+    const item = this.cached(file);
+    if (!item) {
+      if (!file.file_id) return file;
+      throw new Error('This file has expired or was removed.');
+    }
+    return linkExpired(item) ? this.lookup(item.file_id, signal) : item;
+  }
+
   async upload(file, signal, filename = file.name || 'upload') {
-    const cached = this.uploads.get(file);
-    const item = cached && this.items.find((v) => v.file_id === cached && !expired(v));
+    const item = this.cached(file);
     if (item) return item;
     if (!file.size) throw new Error(`${filename} is empty.`);
     if (this.maxBytes && file.size > this.maxBytes) throw new Error(`${filename} exceeds this server’s upload limit.`);

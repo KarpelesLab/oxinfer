@@ -627,6 +627,36 @@ async function smoke(page, url) {
   await page.locator('canvas').waitFor();
   assert.equal(requests['/v1/images/segment'].get('image'), 'file-1');
   assert.equal(requests['/v1/images/segment'].get('file_mode'), 'reference');
+  const earlierEdit = requests['/v1/images/edits'];
+  await button('Clear selection').click();
+  assert(await button('Edit selection').isDisabled());
+  await button('Select all').click();
+  await page.getByRole('combobox', { name: 'Inpainting model' }).selectOption('sd');
+  await button('Edit selection').click();
+  await page.locator('img[alt="Mask"][src*="file-mask"]').waitFor();
+  await page.locator('img[alt^="Input image"][src*="file-1"]').waitFor();
+  assert.equal(requests['/v1/images/edits'], earlierEdit);
+  await label('Image description').fill('Change only the selected area');
+  await Promise.all([page.waitForResponse('**/v1/images/edits'), button('Edit').click()]);
+  assert.equal(requests['/v1/images/edits'].get('image'), 'file-1');
+  assert.equal(requests['/v1/images/edits'].get('mask'), 'file-mask');
+  assert.equal(uploads.length, 2);
+  await go('Tools', 'Segment');
+  await select('Use temporary file', 'file-1');
+  await label('Objects to find').fill('spot');
+  await button('Find objects').click();
+  await page.getByRole('combobox', { name: 'Inpainting model' }).selectOption('sd');
+  await button('Edit background').click();
+  const background = page.locator('img[alt="Mask"][src^="data:image/png"]');
+  await background.waitFor();
+  const pixel = await background.evaluate(async image => {
+    await image.decode();
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.drawImage(image, 0, 0);
+    return Array.from(ctx.getImageData(0, 0, 1, 1).data);
+  });
+  assert.deepEqual(pixel, [0, 0, 0, 255], 'the selected white pixel is protected in the background mask');
+  assert.equal(uploads.length, 2);
 
   await go('Create', 'Video');
   await label('Prompt').fill('A boat');

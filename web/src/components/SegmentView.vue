@@ -2,8 +2,8 @@
 import SettingsPanel from './SettingsPanel.vue';
 import FileSource from './FileSource.vue';
 import { appendMedia, mediaUrl, releaseUrl } from '../lib/files.js';
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { store } from '../lib/native.js';
+import { computed, inject, onBeforeUnmount, ref, watch } from 'vue';
+import { store, modelsOf } from '../lib/native.js';
 import ModelPicker from './ModelPicker.vue';
 
 const emit = defineEmits(['manage']);
@@ -23,10 +23,25 @@ const mode = ref('Overlay');
 const ready = computed(() => model.value && file.value && prompt.value.trim() && !busy.value
   && [threshold.value, maskThreshold.value].every((v) => Number.isFinite(v) && v >= 0 && v <= 1)
   && Number.isInteger(limit.value) && limit.value > 0 && limit.value <= 100);
+const openFile = inject('openFile');
+const editors = computed(() => modelsOf('image').filter(m => m.capabilities?.includes('inpainting') &&
+  !m.control_type && (!m.world_mode || (m.world_mode !== 'text' && result.value?.width === 2 * result.value?.height))));
+const editor = ref('');
+const preparing = ref(false);
+let transfer;
+watch(editors, (items) => {
+  if (!items.some(m => m.id === editor.value)) editor.value = items[0]?.id || '';
+}, { immediate: true });
+function stopTransfer() {
+  transfer?.abort();
+  preparing.value = false;
+}
+watch([selected, editor], stopTransfer);
 let controller;
 let revision = 0;
 
 function clear() {
+  stopTransfer();
   controller?.abort();
   ++revision;
   error.value = '';
@@ -65,7 +80,10 @@ async function run() {
     const r = await store.api.raw('v1/images/segment', { method: 'POST', body, signal });
     const data = await r.json();
     if (!signal.aborted) {
-      data.instances.forEach((item, i) => { item.mask = store.api.files.png(item.mask, `mask-${i + 1}.png`); });
+      data.instances.forEach((item, i) => {
+        if (item.mask?.file_id) item.source = item.mask;
+        item.mask = store.api.files.png(item.mask, `mask-${i + 1}.png`);
+      });
       result.value = data;
       selected.value = data.instances.map((_, i) => i);
     }
@@ -130,6 +148,49 @@ watch([selected, mode, canvas], async () => {
   }
 }, { flush: 'post' });
 
+async function inpaint(background) {
+  const target = editor.value;
+  if (!selected.value.length || !target || preparing.value || store.running.image) return;
+  const files = store.api.files;
+  error.value = '';
+  preparing.value = true;
+  transfer = new AbortController();
+  const { signal } = transfer;
+  try {
+    const data = result.value;
+    const indices = selected.value.slice();
+    // Reuse a single stored mask without converting or uploading it. Only
+    // a union, an inversion or an inline response needs a new PNG.
+    const original = !background && indices.length === 1 && data.instances[indices[0]].source;
+    let mask;
+    if (original) {
+      mask = await files.reuse(original, signal);
+    } else {
+      const image = await render('Mask', data, indices);
+      if (!image || signal.aborted) return;
+      if (background) {
+        const ctx = image.getContext('2d');
+        ctx.globalCompositeOperation = 'difference';
+        ctx.fillStyle = 'white';
+        ctx.fillRect(0, 0, image.width, image.height);
+      }
+      const blob = await new Promise(resolve => image.toBlob(resolve));
+      if (!blob) throw new Error('Could not create the mask.');
+      mask = new File([blob], 'selection.png', { type: 'image/png' });
+    }
+    if (signal.aborted) return;
+    const input = await files.reuse(file.value, signal);
+    if (signal.aborted) return;
+    const model = editors.value.find(m => m.id === target);
+    if (!model || store.running.image) throw new Error('This editor is no longer available.');
+    openFile({ route: { kind: 'image', target: 'image', model }, file: input, mask });
+  } catch (e) {
+    if (!signal.aborted) error.value = e.message;
+  } finally {
+    if (!signal.aborted) preparing.value = false;
+  }
+}
+
 async function save(view) {
   try {
     const image = await render(view, result.value, selected.value);
@@ -183,6 +244,20 @@ async function save(view) {
             <button type="button" :disabled="!selected.length" @click="save('Mask')">Save mask</button>
             <button type="button" :disabled="!selected.length" @click="save('Cutout')">Save cutout</button>
           </div>
+          <section v-if="editors.length" class="inpaint">
+            <label class="block">Inpainting model
+              <select v-model="editor" class="field">
+                <option v-for="m in editors" :key="m.id" :value="m.id">{{ m.id }}{{ m.remote ? ' (cluster)' : '' }}</option>
+              </select>
+            </label>
+            <p class="hint">Open the picture and mask in Image. Describe what to repaint there.</p>
+            <div class="actions">
+              <button type="button" class="quiet" :disabled="!selected.length || preparing || !!store.running.image" @click="inpaint(false)">Edit selection</button>
+              <button type="button" class="quiet" :disabled="!selected.length || preparing || !!store.running.image" @click="inpaint(true)">Edit background</button>
+              <span v-if="store.running.image" class="hint">An image is being generated.</span>
+              <span v-else-if="preparing" role="status">Preparing mask…</span>
+            </div>
+          </section>
           <canvas ref="canvas" :aria-label="mode + ' of selected objects'" />
           <div class="actions">
             <strong role="status">{{ selected.length }} of {{ result.instances.length }} selected</strong>
@@ -205,6 +280,7 @@ async function save(view) {
 </template>
 
 <style scoped>
+.inpaint { max-width: 34rem; min-width: 0; }
 .actions, .match { display: flex; align-items: center; gap: 0.85rem; }
 .actions { flex-wrap: wrap; }
 .match { cursor: pointer; padding-block: 0.5rem; border-top: 1px solid var(--line); }

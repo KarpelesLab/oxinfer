@@ -365,10 +365,10 @@ function friendly(e) {
 
 // Keep a panorama and its mask on the original pixel grid. Other pipelines resize
 // the input. Only the in-browser engine needs a separate copy of the RGB bytes.
-async function decodeImage(file) {
+async function decodeImage(file, keepSize = false) {
   if (file.file_id) return { ...file, url: file.download_url, ...await imageSize(file.download_url) };
   const bmp = await createImageBitmap(file);
-  const retainSize = world.value || layered.value || features.value.upscale;
+  const retainSize = keepSize || world.value || layered.value || features.value.upscale;
   if (retainSize && Math.max(bmp.width, bmp.height) > 4096) {
     bmp.close();
     throw new Error('Choose an image no larger than 4096 pixels on either side.');
@@ -402,6 +402,30 @@ async function pick(e, isMask) {
   if (!f) return;
   e.target.value = '';
   return selectImage(f, isMask);
+}
+
+// An editor opened from Segment must never mix the new picture with
+// an old mask (or the reverse), even if either preview fails to decode.
+async function receiveImage(file, mask) {
+  if (!mask) return selectImage(file, false);
+  const ticket = Symbol();
+  pending.image = pending.mask = ticket;
+  const current = () => pending.image === ticket && pending.mask === ticket;
+  try {
+    if (!features.value.mask) throw new Error('Choose an inpainting model.');
+    const [image, area] = await Promise.all([decodeImage(file, true), decodeImage(mask, true)]);
+    if (!current()) return;
+    if (image.width !== area.width || image.height !== area.height) throw new Error('The selection and image dimensions differ.');
+    inputImg.value = image;
+    maskImg.value = area;
+    references.value = [];
+    error.value = '';
+  } catch (e) {
+    if (current()) error.value = 'Could not open the selection. ' + e.message;
+  } finally {
+    if (pending.image === ticket) pending.image = null;
+    if (pending.mask === ticket) pending.mask = null;
+  }
 }
 
 async function selectImage(f, isMask) {
@@ -730,7 +754,7 @@ onMounted(async () => {
         <label class="block">Image
           <input class="field" type="file" accept="image/*" :disabled="busy" @change="pick($event, false)" />
         </label>
-        <FileSource v-if="native && !busy" accept="image" target="image" label="Reuse input image" @pick="selectImage($event, false)" />
+        <FileSource v-if="native && !busy" accept="image" target="image" label="Reuse input image" @pick="receiveImage" />
         <MediaInput v-if="extraSources && inputImg" label="Additional images (multi-image models)" accept="image" multiple v-model="references" />
         <img v-if="inputImg" class="thumb" :src="inputImg.url" :alt="`Input image, ${inputImg.width}×${inputImg.height}`" />
         <template v-if="usesMask">

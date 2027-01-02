@@ -3,7 +3,7 @@
 // stays on the server and inline media stays in this tab until submission.
 import { computed, inject, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from 'vue';
 import { store, allModels } from '../lib/native.js';
-import { expired, linkExpired } from '../lib/files.js';
+import { expired } from '../lib/files.js';
 import { fileTools } from '../lib/fileTools.js';
 import { decodeBase64 } from '../lib/binary.js';
 
@@ -49,10 +49,7 @@ async function open() {
   try {
     let file = props.file;
     if (file?.file_id) {
-      const files = store.api.files;
-      file = files.items.find(f => f.file_id === file.file_id);
-      if (!file || expired(file)) throw new Error('This file has expired or was removed.');
-      if (linkExpired(file)) file = await files.lookup(file.file_id, signal);
+      file = await store.api.files.reuse(file, signal);
     } else {
       const bytes = file instanceof Blob ? file : decodeBase64(props.png.slice('data:image/png;base64,'.length));
       file = new File([bytes], props.name, { type: type.value });
