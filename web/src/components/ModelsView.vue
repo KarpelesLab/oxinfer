@@ -12,7 +12,7 @@ import OpencodeButtons from './OpencodeButtons.vue';
 
 const emit = defineEmits(['use', 'connect']);
 
-const KIND_LABEL = { language: 'text tools', segmentation: 'segmentation', 'computer-use': 'computer use', decision: 'decisions', audio_embedding: 'audio embeddings', voice: 'voice chat', chat: 'chat', embedding: 'embeddings', rerank: 'reranking', image: 'images', isolation: 'voice isolation', separation: 'source separation', depth: 'depth', ocr: 'OCR', transcription: 'speech to text', speech: 'text to speech' };
+const KIND_LABEL = { language: 'text tools', segmentation: 'segmentation', 'computer-use': 'computer use', decision: 'decisions', audio_embedding: 'audio embeddings', voice: 'voice chat', chat: 'chat', embedding: 'embeddings', rerank: 'reranking', image: 'images', isolation: 'voice isolation', separation: 'source separation', vad: 'voice activity detection', depth: 'depth', ocr: 'OCR', transcription: 'speech to text', speech: 'text to speech' };
 
 const catalog = ref(null);
 const catalogError = ref('');

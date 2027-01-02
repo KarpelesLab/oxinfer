@@ -87,7 +87,7 @@ normal setup dialog with that precision selected. Comparing models does
 not download or load them.
 
 The pages are in two levels (`web/src/components/NavBar.vue`). The top row has six entries:
-**Models**, **Chat**, **Create** (Image, Video), **Audio** (Transcribe, Speak, Voice chat, Isolate, Separate),
+**Models**, **Chat**, **Create** (Image, Video), **Audio** (Transcribe, Speak, Voice chat, Isolate, Separate, Speech regions),
 **Tools** (Files, Media jobs, Embed, Rerank, Segment, Depth, OCR, Computer use, Text tools, Compare replies, Background replies, Decisions, Reports, Connect apps) and **Server** (Status, Cluster, Learning, API keys). Models and Chat are
 pages; the four others are groups, and the pages of the group shown are a second row under the
 first, with the group and the page both marked. A group opens on the page last used in it (kept
@@ -102,7 +102,7 @@ before that.
 - A group with a single page for this backend and this key shows as that page: the wasm site has
   Chat and Image and no second row, and a user key has Chat, Create, Audio and Tools.
 - Every page has its address, `?mode=NAME`, with the names the flat row of tabs had (`models`,
-  `chat`, `image`, `video`, `transcribe`, `speak`, `voice`, `isolate`, `separate`, `files`, `jobs`, `compare`, `responses`, `embed`, `rerank`, `segment`, `depth`, `ocr`, `computer-use`, `text`, `decide`, `perturb`, `connect`, `status`,
+  `chat`, `image`, `video`, `transcribe`, `speak`, `voice`, `isolate`, `separate`, `vad`, `files`, `jobs`, `compare`, `responses`, `embed`, `rerank`, `segment`, `depth`, `ocr`, `computer-use`, `text`, `decide`, `perturb`, `connect`, `status`,
   `cluster`, `learning`, `keys`): the entries are links to them, and the address follows the page shown.
   Without `mode`, an admin lands on Chat when a chat model is loaded and on Models otherwise; a
   name that is not a page of this backend and key gives the same page.
@@ -125,6 +125,7 @@ before that.
 | **Voice chat** | Ask for a spoken reply from [LFM3-Omni or Haru](server.md#spoken-replies-lfm3-omni-haru). Start with a recording. LFM3-Omni also accepts typed questions, images and a visual token budget. For Haru, set a character card, optional voice reference, longest answer and silence cutoff. Both offer sampling controls and [live playback](#listening-while-a-model-generates-speech). Copy the transcript, download a WAV or open the recording in another tool. |
 | **Isolate** | [Separate voice and background](voice-isolation.md) from a recording, listen to each track, and download the two float32 WAVs. Choose an output sample rate or keep the original. Load the model with `mode=streaming` for the realtime checkpoint. |
 | **Separate** | Split a recording into [music stems](#separating-music), switch between tracks at the same playback position and download each WAV. |
+| **Speech regions** | [Locate speech](#finding-speech) in a recording. Inspect probabilities, play individual intervals, export timestamps and send clips to Transcribe. |
 | **Video** | Start, follow, cancel or delete jobs and download the available video and audio tracks. The draft and active uploads stay in the tab while you use other tools. Check which worker ran a job, reuse its seed or choose *Run again* to submit the same inputs and settings without overwriting your draft. Replay keeps up to eight seeded requests within a 32 MiB budget. It needs the original model and unexpired inputs. The selected pipeline determines the settings. MiniMax-H3 offers motion guidance and Ref2VA inputs. LTX offers audio, retakes, guidance, conditioning videos and adapter options. MAGI-2 preview accepts an optional refinement size and, with an image encoder, a first frame or reference images. LongCat and Joi offer portrait and speech inputs. |
 | **Files** | Upload, retrieve, download, reuse and delete [temporary files](#temporary-files). Available when the server advertises file support for the current key. |
 | **Media jobs** | [Find recent jobs](#media-jobs), follow progress, cancel work or open a result by ID. Requires temporary files. |
@@ -528,6 +529,34 @@ Switch between **Original** and the individual tracks to hear the same passage.
 Use **Download WAV** or **Open with…** beside any stem to save it or send it
 to another tool, such as Transcribe.
 
+### Finding speech
+
+Choose **Audio → Speech regions** and a voice activity detector such as
+[`gigaam:vad`](gigaam.md). Record audio, open a temporary file or select
+up to an hour of audio. **Use part of the WAV** limits a local upload to
+the selected range. All times start at the beginning of that selection.
+
+**Speech intervals** locates stretches of speech. Raise the speech threshold
+to reject more noise, or lower it to catch quiet speech. The end threshold
+controls when a stretch ends. You can also set minimum durations for speech
+and silence. **Chunks for transcription** joins nearby intervals, pads the ends
+and breaks up long passages. Select **Find speech** to run with these settings.
+
+Use the timeline to seek, or choose **Play** on a region to hear just that
+passage. **Include frame probabilities** adds a graph above the intervals.
+For large sets of probabilities the server can return a temporary file.
+Select **Show probabilities** to load it. Save the intervals as CSV or save
+JSON to include loaded probabilities. Neither export includes download links.
+Each analysis page covers up to 4,096 regions.
+
+With a local PCM or float WAV you can save clips directly from the original.
+For other formats or [background jobs](#media-jobs), select **Return 16 kHz
+mono WAV clips** to have the server cut up to 32 clips per request. Choose
+the starting clip by number. Requesting another group or analysis page
+reruns detection with the original settings. To work with several clips at
+once, open the visible clips in **Transcribe**. Check the model and settings
+there before starting transcription.
+
 ### Reviewing a recording
 
 Select several recordings together in the file picker to process them
@@ -678,7 +707,7 @@ copies a single block without its fences.
 ### Media jobs
 
 In **Depth** (including video and 3D panoramas), **Segment**, **OCR**,
-**Transcribe**, **Speak**, **Isolate** or **Separate**, choose **Run in background** to
+**Transcribe**, **Speak**, **Isolate**, **Separate** or **Speech regions**, choose **Run in background** to
 keep processing after leaving the tool. Speak and Transcribe support
 individual clips and batches. Turn off live playback or streaming text
 first. Finished clips wait for you to press Play. You can also request a one-time [HTTPS callback](server.md#https-job-callbacks).

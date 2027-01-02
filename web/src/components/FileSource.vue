@@ -4,7 +4,7 @@ import { computed, inject, ref, onActivated, onMounted, onBeforeUnmount, onDeact
 import { store, fmtBytes } from '../lib/native.js';
 import { expired, linkExpired } from '../lib/files.js';
 const props = defineProps({ target: String, accept: String, label: { type: String, default: 'Use temporary file' } });
-const emit = defineEmits(['pick']);
+const emit = defineEmits(['pick', 'recordings']);
 function accepts(f) {
   return !props.accept || props.accept.split(',').some((type) =>
     type.startsWith('.') ? f.name.toLowerCase().endsWith(type) : f.type === type || f.type.startsWith(type + '/'));
@@ -15,11 +15,13 @@ const expandSettings = inject('expandSettings', null);
 function receive() {
   const incoming = opening?.value;
   if (!incoming || incoming.target !== props.target) return;
-  if (incoming.file instanceof File ? !accepts(incoming.file) :
-    !files.value.some(f => f.file_id === incoming.file.file_id)) return;
+  const batch = props.target === 'transcription' && incoming.recordings;
+  if (!(batch || [incoming.file]).every(item =>
+    item instanceof File ? accepts(item) : files.value.some(f => f.file_id === item.file_id))) return;
   opening.value = null;
   expandSettings?.();
-  emit('pick', incoming.file, incoming.mask);
+  if (batch) emit('recordings', batch);
+  else emit('pick', incoming.file, incoming.mask);
 }
 onMounted(receive);
 onActivated(receive);

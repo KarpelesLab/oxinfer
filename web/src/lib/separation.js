@@ -41,7 +41,7 @@ export function estimateSeparation(duration, tracks, options, model) {
   if (!duration || !tracks) return null;
   const rate = model?.sample_rate || 44100;
   const samples = Math.ceil(duration * rate);
-  const bytes = (44 + samples * 2 * (options.pcm16 ? 2 : 4)) * tracks;
+  const bytes = ((options.pcm16 ? 44 : 58) + samples * 2 * (options.pcm16 ? 2 : 4)) * tracks;
   const segment = Math.floor((options.segment || model?.segment || 7.8) * rate);
   const stride = Math.max(1, Math.floor((1 - options.overlap) * segment));
   const shifts = options.shifts;

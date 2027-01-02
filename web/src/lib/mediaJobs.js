@@ -11,7 +11,7 @@ export const labels = {
   '/v1/images/depth': 'Image depth', '/v1/videos/depth': 'Video depth',
   '/v1/images/edits': 'Image edit', '/v1/images/generations': 'Image generation',
   '/v1/audio/speech': 'Speech', '/v1/audio/isolations': 'Voice isolation',
-  '/v1/audio/separations': 'Source separation',
+  '/v1/audio/separations': 'Source separation', '/v1/audio/segments': 'Speech regions',
 };
 export function jobLabel(job) {
   return [labels[job.endpoint] || 'Media', job.model].filter(Boolean).join(' · ');

@@ -56,6 +56,9 @@ export function fileTools(models, type, features = {}) {
         case 'audio_embedding':
           if (audio) add();
           break;
+        case 'vad':
+          if (audio || (video && features.media)) add();
+          break;
         case 'transcription':
           if (audio || video) add();
           break;

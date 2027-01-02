@@ -91,6 +91,7 @@ const CAP_LABEL = {
   'image-to-video': 'image to video',
   'voice-isolation': 'voice isolation',
   'source-separation': 'source separation',
+  'voice-activity-detection': 'speech detection',
   'text-to-music': 'text to music',
   'depth-estimation': 'depth',
   segmentation: 'segmentation',

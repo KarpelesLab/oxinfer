@@ -21,6 +21,7 @@ export const NAV = [
       { mode: 'voice', label: 'Voice chat' },
       { mode: 'isolate', label: 'Isolate' },
       { mode: 'separate', label: 'Separate' },
+      { mode: 'vad', label: 'Speech regions' },
     ],
   },
   {
@@ -95,6 +96,7 @@ const marks = computed(() => {
   if (store.running.videoJobs && props.mode !== 'video') out.video = { kind: 'busy', text: 'video jobs in progress' };
   if ((store.running.image || store.running.imageJobs) && props.mode !== 'image') out.image = { kind: 'busy', text: 'generating an image' };
   if (store.running.speech && props.mode !== 'speak') out.speak = { kind: 'busy', text: 'generating audio' };
+  if (store.running.vad && props.mode !== 'vad') out.vad = { kind: 'busy', text: 'locating speech' };
   if (store.running.separation && props.mode !== 'separate') out.separate = { kind: 'busy', text: 'separating stems' };
   if (store.running.transcription && props.mode !== 'transcribe') out.transcribe = { kind: 'busy', text: 'processing a recording' };
   if (store.running.ocr && props.mode !== 'ocr') out.ocr = { kind: 'busy', text: 'recognizing text' };

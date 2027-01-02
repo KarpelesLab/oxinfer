@@ -99,6 +99,10 @@ function setRecordings(items) {
 function setAudio(blob, name) {
   setRecordings([{ blob, name }]);
 }
+function receiveClips(files) {
+  if (recordings.value.length && !window.confirm('Replace the current recordings and results with the speech clips?')) return;
+  setRecordings(files.map(blob => ({ blob, name: blob.name })));
+}
 
 const { recording, preparing, recSecs, record, stopRecording, cancel } = useRecorder(error, (blob) =>
   setAudio(blob, `recording-${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.wav`));
@@ -267,7 +271,7 @@ onUnmounted(() => {
         <h2>Audio</h2>
         <div class="row-actions wrap">
           <label class="quiet as-button">Choose a file…<input class="sr-only" type="file" multiple accept="audio/*,video/*" @change="pickFile" /></label>
-          <FileSource target="transcription" accept="audio,video" @pick="setAudio($event, $event.name)" />
+          <FileSource target="transcription" accept="audio,video" @pick="setAudio($event, $event.name)" @recordings="receiveClips" />
           <template v-if="preparing">
             <span role="status" class="hint">{{ preparing }}</span>
             <button type="button" class="link" @click="cancel">Cancel recording</button>

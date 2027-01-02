@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { wavInfo, wavSection } from '../src/lib/wav.js';
 import { estimateSeparation } from '../src/lib/separation.js';
+import { intervalsPath, probabilityPath, readRegions, regionDefaults, regionExport, regionSettings } from '../src/lib/speechRegions.js';
+import { TemporaryFiles } from '../src/lib/files.js';
 
 function fixture({ channels = 2, bits = 16, format = 1, extensible = false } = {}) {
   const rate = 8000;
@@ -59,10 +61,35 @@ assert.equal(await wavInfo(fixture({ format: 2 }).file), null);
 assert.equal(await wavInfo(fixture().file.slice(0, 200)), null);
 assert.equal(await wavInfo({ file_id: 'file-recording' }), null);
 const options = { split: true, overlap: .25, shifts: 0 };
-assert.deepEqual(estimateSeparation(60, 4, options), { bytes: 84672176, passes: 11, tooLong: false });
+assert.deepEqual(estimateSeparation(60, 4, options), { bytes: 84672232, passes: 11, tooLong: false });
 assert.equal(estimateSeparation(60, 4, { ...options, pcm16: true, shifts: 2 }, { source: 'htdemucs_ft' }).passes, 88);
 assert.ok(estimateSeparation(7.7, 2, { ...options, split: false, shifts: 1 }).tooLong);
 assert.ok(estimateSeparation(200, 6, options).bytes > 256 << 20);
 assert.ok(estimateSeparation(200, 6, { ...options, pcm16: true }).bytes < 256 << 20);
 assert.ok(estimateSeparation(200, 2, { ...options, segment: .25, overlap: .9 }).passes > 4096);
-console.log('WAV section alignment, integer and float samples, metadata removal and Demucs output estimates passed.');
+const files = new TemporaryFiles({ base: new URL('http://localhost/') });
+const invalid = { file_id: 'file-away', download_url: 'http://example.org/content?signature=once' };
+const regions = readRegions({ segments: [
+  { start: 0, end: .1, ...invalid },
+  { start: .2, end: .3, ...invalid, status: 'unavailable' },
+  { start: .3, end: .5, b64_json: Buffer.from('wav').toString('base64') },
+], duration: .5, probabilities_file: invalid }, files);
+assert.match(regions.rows[0].error, /belong to this server/);
+assert.match(regions.rows[1].error, /expired/);
+assert.equal(await regions.rows[2].file.text(), 'wav');
+assert.equal(files.items.length, 0);
+assert.match(regions.seriesError, /belong to this server/);
+assert.doesNotMatch(await regionExport(regions, 'json').text(), /signature|file-|b64_json|download_url/);
+assert.match(readRegions({ segments: [], duration: 3, probabilities: [2] }, files).seriesError, /Invalid/);
+assert.throws(() => readRegions({ segments: [], duration: 3, offset: '-2' }, files));
+assert.throws(() => readRegions({ segments: [{ start: 1, end: 0 }], duration: 3 }, files));
+assert.equal(intervalsPath([], 3), '');
+assert.equal(intervalsPath([{ start: 0, end: 1 }], 3, true), 'M0 64H320V76H0Z');
+const series = Array(90000).fill(0);
+series[125] = 1;
+const chart = probabilityPath(series, 3600, .04);
+assert.equal(chart.split('H').length, 961);
+assert.match(chart, /V0H/);
+assert.ok(regionSettings({ ...regionDefaults, mode: 'chunks', merge_gap: 1, max_duration: 1.5 }).options);
+assert.ok(regionSettings({ ...regionDefaults, mode: 'chunks', merge_gap: 1, max_duration: 1.49 }).error);
+console.log('WAV section alignment, sample formats, Demucs estimates, speech clips, timeline and exports passed.');

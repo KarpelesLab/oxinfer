@@ -7,6 +7,8 @@ import { callbackLabel, currentJob, running } from '../lib/jobs.js';
 import { expired, linkExpired } from '../lib/files.js';
 import { mediaJobId } from '../lib/backgroundJobs.js';
 import { labels, jobLabel, mediaOutputs, textJobs } from '../lib/mediaJobs.js';
+import { readRegions, regionsPath } from '../lib/speechRegions.js';
+import SpeechRegions from './SpeechRegions.vue';
 import TextJobResult from './TextJobResult.vue';
 import CopyText from './CopyText.vue';
 import OpenWith from './OpenWith.vue';
@@ -88,6 +90,8 @@ watch([endpoint, status, notification, model], ([, , , value], [, , , old]) => {
 const opening = ref(false);
 const error = ref('');
 const outputs = shallowRef([]);
+const speech = shallowRef(null);
+const speechError = ref('');
 const results = ref(null);
 const record = ref(null);
 const stats = computed(() => data.value?.endpoint === '/v1/videos/depth' && data.value.result?.per_frame ? data.value.result : null);
@@ -95,11 +99,25 @@ const cancelling = computed(() => running(data.value) && (job.value.cancelling |
 
 watch(() => data.value?.result, () => {
   outputs.value = data.value?.status === 'completed' ? mediaOutputs(data.value, store.api.files) : [];
+  speech.value = null;
+  speechError.value = '';
+  if (data.value?.endpoint === '/' + regionsPath && data.value.status === 'completed') {
+    try {
+      speech.value = readRegions(data.value.result, store.api.files);
+    } catch (e) {
+      speechError.value = e.message;
+    }
+  }
 }, { immediate: true });
 watch(selected, () => {
   // A completed job may have been waiting in another view for some time.
   const files = outputs.value.map(o => o.file).filter(Boolean);
   if (data.value?.result?.file_id) files.push(data.value.result);
+  if (speech.value) {
+    const result = data.value.result;
+    files.push(...result.segments.filter(s => s.file_id));
+    if (result.probabilities_file) files.push(result.probabilities_file);
+  }
   if (files.some(file => expired(file) || linkExpired(file)) && !job.value.operation) update(job.value);
 }, { immediate: true });
 
@@ -133,7 +151,7 @@ function pauseOthers(event) {
   <main class="pane" aria-label="Media jobs">
     <div class="stack">
       <h2>Media jobs</h2>
-      <p class="hint">Use <strong>Run in background</strong> in Depth, Segment, Image, OCR, Transcribe, Speak or Isolate. Reopen a job here with its ID, the same server and the same API key. Save outputs before the temporary files expire.</p>
+      <p class="hint">Use <strong>Run in background</strong> in Depth, Segment, Image, OCR, Transcribe, Speak, Isolate, Separate or Speech regions. Reopen a job here with its ID, the same server and the same API key. Save outputs before the temporary files expire.</p>
       <details class="more" @toggle="$event.target.open ? list() : stopListing()">
         <summary>Find recent jobs on this server</summary>
         <p class="hint">Clients sharing a key see the same list. Finished jobs expire after 30 minutes, when the list fills or on restart.</p>
@@ -222,6 +240,8 @@ function pauseOthers(event) {
         </section>
         <TextJobResult v-if="textJobs[data.endpoint] && data.result" :key="selected" :data="data.result" :ocr="data.endpoint === '/v1/ocr'" />
         <DepthResult v-if="stats" :key="selected" format="json" :data="stats" />
+        <SpeechRegions v-if="speech" :key="selected" :data="speech" />
+        <p v-if="speechError" role="alert" class="error">{{ speechError }}</p>
         <p v-if="data.result?.instances?.length === 0" class="hint">No objects found.</p>
         <div v-else-if="data.result?.instances?.length" class="row-actions wrap">
           <span>Objects found · {{ data.result.instances.length }}</span>
@@ -244,7 +264,7 @@ function pauseOthers(event) {
             </template>
           </li>
         </ul>
-        <p v-if="outputs.length" class="hint">Use <strong>Refresh job</strong> to renew download links. Deleting a job leaves its temporary files available in Files.</p>
+        <p v-if="outputs.length || speech" class="hint">Use <strong>Refresh job</strong> to renew download links. Deleting a job leaves its temporary files available in Files.</p>
       </template>
     </div>
   </main>

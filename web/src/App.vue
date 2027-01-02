@@ -36,6 +36,7 @@ const ResponseJobs = deferred(() => import('./components/ResponseJobs.vue'));
 const CompareReplies = deferred(() => import('./components/CompareReplies.vue'));
 const FilesView = deferred(() => import('./components/FilesView.vue'));
 const TranscribeView = deferred(() => import('./components/TranscribeView.vue'));
+const SpeechRegionsView = deferred(() => import('./components/SpeechRegionsView.vue'));
 const SeparateView = deferred(() => import('./components/SeparateView.vue'));
 const IsolateView = deferred(() => import('./components/IsolateView.vue'));
 const SpeechView = deferred(() => import('./components/SpeechView.vue'));
@@ -65,7 +66,7 @@ const auto = params.get('auto') === '1';
 const WASM_MODES = ['chat', 'image'];
 const NATIVE_MODES = ALL_MODES;
 // What a user key may do (the server refuses it the rest): the models that are downloaded.
-const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'isolate', 'separate', 'video', 'embed', 'rerank', 'segment', 'computer-use', 'depth', 'ocr', 'decide', 'perturb', 'connect', 'files', 'jobs', 'text', 'compare', 'responses'].includes(m));
+const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'isolate', 'separate', 'vad', 'video', 'embed', 'rerank', 'segment', 'computer-use', 'depth', 'ocr', 'decide', 'perturb', 'connect', 'files', 'jobs', 'text', 'compare', 'responses'].includes(m));
 const mode = ref(params.get('mode') || 'chat');
 // null while the backend is being detected.
 const backend = ref(null);
@@ -293,7 +294,7 @@ provide('openIds', (model, action, text) => {
   setMode('text');
   openingText.value = { target: 'text', action, text };
 });
-function openFile({ route, file, mask }) {
+function openFile({ route, file, mask, recordings }) {
   if (store.running[route.kind]) return;
   if (route.kind === 'chat' && chatModel.value && chatModel.value !== route.model.id &&
     !window.confirm('Changing the chat model will clear the conversation. Continue?')) return;
@@ -302,7 +303,7 @@ function openFile({ route, file, mask }) {
   setMode(page);
   // A lazy view can mount several ticks later. FileSource consumes this
   // once, and any intervening navigation cancels it.
-  openingFile.value = { target: route.target, file, mask };
+  openingFile.value = { target: route.target, file, mask, recordings };
 }
 const access = computed(() => store.needKey || !store.status ? '' : store.status.role || 'local');
 const httpSession = computed(() => {
@@ -510,6 +511,7 @@ onMounted(async () => {
         <CompareReplies v-else-if="mode === 'compare'" @manage="setMode('models')" @busy="store.running.compare = $event" />
         <ImageStudio v-else-if="mode === 'image'" :device="device" :log="log" native @manage="setMode('models')" @busy="store.running.image = $event" @jobs="store.running.imageJobs = $event" />
         <SpeechView v-else-if="mode === 'speak'" @manage="setMode('models')" @busy="store.running.speech = $event" />
+        <SpeechRegionsView v-else-if="mode === 'vad'" @manage="setMode('models')" @busy="store.running.vad = $event" />
         <SeparateView v-else-if="mode === 'separate'" @manage="setMode('models')" @busy="store.running.separation = $event" />
         <TranscribeView v-else-if="mode === 'transcribe'" @manage="setMode('models')" @busy="store.running.transcription = $event" />
         <VisionView v-else-if="mode === 'ocr'" key="ocr" kind="ocr" @manage="setMode('models')" @busy="store.running.ocr = $event" />
