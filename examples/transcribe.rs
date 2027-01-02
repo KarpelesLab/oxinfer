@@ -8,27 +8,46 @@
 //! `--also AUDIO` (repeatable: more inputs, transcribed with the first as a batch of `--batch N`; `--json` then prints
 //! an array), `--max-new N`,
 //! `--prompt TEXT`, `--condition` (on previous text), `--json`, `--precision f32|f16|bf16`, `--quant q8|q4` (decoder),
-//! `--device cpu|metal|...`, `--threads N`, `--profile`, `--dump DIR` (writes the first window's log-mel features, encoder
-//! output and first-step logits as f32 files, plus the PCM, for reference comparisons).
+//! `--device cpu|metal|...`, `--threads N`, `--profile`, `--dump DIR` (Whisper only, writes the first window's
+//! log-mel features, encoder output and first-step logits as f32 files, plus the PCM, for reference comparisons).
+//!
+//! `--warmup N --reps N` times repeated transcriptions with the same loaded model and PCM. Defaults to zero
+//! warm-ups and one timed run. The example prints only the last transcript and sends timings to stderr.
+//! Batch timings measure the whole batch because some encoder and decoder passes serve several inputs.
 
 use oxinfer::engine::Flow;
-use oxinfer::whisper::{Task, TranscribeOptions, Transcriber, TranscriberOptions, mel};
+use oxinfer::whisper::{Segment, Task, TranscribeOptions, Transcriber, TranscriberOptions, mel};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 fn write_f32(path: &Path, v: &[f32]) -> anyhow::Result<()> {
     std::fs::write(path, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
     Ok(())
 }
 
+fn show_segment(s: &Segment) {
+    println!("[{:7.2} -> {:7.2}] {}", s.start, s.end, s.text);
+    for w in &s.words {
+        println!("    {:7.2} {:7.2} {:.2} {}", w.start, w.end, w.probability, w.word);
+    }
+}
+
+fn median_ms(mut secs: Vec<f64>) -> f64 {
+    secs.sort_unstable_by(f64::total_cmp);
+    let mid = secs.len() / 2;
+    500.0 * (secs[(secs.len() - 1) / 2] + secs[mid])
+}
+
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: transcribe MODEL AUDIO [--also AUDIO]... [--batch N] [--language xx] [--translate] [--timestamps] [--words] [--fallback] [--beam N] [--patience P] [--length-penalty A] [--best-of N] [--temperature T] [--max-new N] [--prompt TEXT] [--condition] [--json] [--raw] [--precision P] [--quant Q] [--device D] [--threads N] [--dump DIR]";
+    let usage = "usage: transcribe MODEL AUDIO [--also AUDIO]... [--batch N] [--warmup N] [--reps N] [--language xx] [--translate] [--timestamps] [--words] [--fallback] [--beam N] [--patience P] [--length-penalty A] [--best-of N] [--temperature T] [--max-new N] [--prompt TEXT] [--condition] [--json] [--raw] [--precision P] [--quant Q] [--device D] [--threads N] [--dump DIR]";
     let model = args.next().expect(usage);
     let audio = PathBuf::from(args.next().expect(usage));
     let mut lo = TranscriberOptions::default();
     let mut o = TranscribeOptions::default();
     let (mut json, mut raw, mut dump, mut profile) = (false, false, None::<PathBuf>, false);
     let mut also: Vec<PathBuf> = Vec::new();
+    let (mut warmup, mut reps) = (0usize, 1usize);
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| panic!("{a} needs a value"));
         match a.as_str() {
@@ -47,6 +66,8 @@ fn main() -> anyhow::Result<()> {
             "--also" => also.push(PathBuf::from(val())),
             "--prompt" => o.initial_prompt = Some(val()),
             "--condition" => o.condition_on_prev_tokens = true,
+            "--warmup" => warmup = val().parse()?,
+            "--reps" => reps = val().parse()?,
             "--json" => json = true,
             "--raw" => raw = true,
             "--precision" => lo.set("precision", &val())?,
@@ -58,11 +79,14 @@ fn main() -> anyhow::Result<()> {
             _ => panic!("unknown option {a}\n{usage}"),
         }
     }
+    anyhow::ensure!(reps > 0, "--reps must be positive");
     oxinfer::hf::set_hub(oxinfer::hf::Hub::Auto);
     let asr = Transcriber::load(&model, &lo)?;
     let info = asr.info();
+    anyhow::ensure!(dump.is_none() || info.family == "whisper", "--dump requires a Whisper model");
     eprintln!(
-        "[whisper d={} enc {}L dec {}L, {} mels, encoder {}, decoder {}, device {}, {:.2}s]",
+        "[{} d={} enc {}L dec {}L, {} mels, encoder {}, decoder {}, device {}, {:.2}s]",
+        info.family,
         info.d_model,
         info.encoder_layers,
         info.decoder_layers,
@@ -85,28 +109,6 @@ fn main() -> anyhow::Result<()> {
         })
     };
     let pcm: Vec<f32> = load(&audio)?;
-    if !also.is_empty() {
-        // A batch: the first input and the others together.
-        let mut pcms = vec![pcm];
-        for a in &also {
-            pcms.push(load(a)?);
-        }
-        let refs: Vec<&[f32]> = pcms.iter().map(|p| &p[..]).collect();
-        let ts = asr.transcribe_batch(&refs, &o)?;
-        if json {
-            println!("{}", serde_json::to_string_pretty(&ts)?);
-        }
-        for (i, t) in ts.iter().enumerate() {
-            if !json {
-                println!("{i}: {}", t.text);
-            }
-            eprintln!(
-                "[{i}: language {} | {:.1}s audio, {} windows, {} tokens]",
-                t.language, t.stats.audio_secs, t.stats.windows, t.stats.tokens
-            );
-        }
-        return Ok(());
-    }
     if let Some(d) = &dump {
         std::fs::create_dir_all(d)?;
         write_f32(&d.join("pcm.f32"), &pcm)?;
@@ -134,18 +136,67 @@ fn main() -> anyhow::Result<()> {
             d.display()
         );
     }
-    oxinfer::prof::reset();
-    let t = asr.transcribe_with(&pcm, &o, &mut |s| {
-        if !json && (o.timestamps || o.word_timestamps) {
-            println!("[{:7.2} -> {:7.2}] {}", s.start, s.end, s.text);
-            for w in &s.words {
-                println!("    {:7.2} {:7.2} {:.2} {}", w.start, w.end, w.probability, w.word);
+    let others = also.iter().map(|a| load(a)).collect::<anyhow::Result<Vec<_>>>()?;
+    let inputs: Vec<_> = std::iter::once(pcm.as_slice()).chain(others.iter().map(Vec::as_slice)).collect();
+    for _ in 0..warmup {
+        asr.transcribe_batch(&inputs, &o)?;
+    }
+    let timed = warmup > 0 || reps > 1;
+    let show = !json && inputs.len() == 1 && (o.timestamps || o.word_timestamps);
+    let mut wall = Vec::new();
+    let mut encode = Vec::new();
+    let mut decode = Vec::new();
+    let ts = loop {
+        oxinfer::prof::reset();
+        let start = Instant::now();
+        let ts = asr.transcribe_batch_with(&inputs, &o, &mut |_, s| {
+            if show && !timed {
+                show_segment(s);
             }
+            Flow::Continue
+        })?;
+        wall.push(start.elapsed().as_secs_f64());
+        if let [t] = ts.as_slice() {
+            encode.push(t.stats.encode_secs);
+            decode.push(t.stats.decode_secs);
         }
-        Flow::Continue
-    })?;
+        if wall.len() == reps {
+            break ts;
+        }
+    };
+    if timed {
+        let stages = if inputs.len() == 1 {
+            format!(", encode {:.2} ms, decode {:.2} ms", median_ms(encode), median_ms(decode))
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "[inputs {}, warm-up {warmup}, timed {reps}, median wall {:.2} ms{stages}]",
+            inputs.len(),
+            median_ms(wall)
+        );
+    }
+    if !also.is_empty() {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&ts)?);
+        }
+        for (i, t) in ts.iter().enumerate() {
+            if !json {
+                println!("{i}: {}", t.text);
+            }
+            eprintln!(
+                "[{i}: language {} | {:.1}s audio, {} windows, {} tokens]",
+                t.language, t.stats.audio_secs, t.stats.windows, t.stats.tokens
+            );
+        }
+        return Ok(());
+    }
+    let t = &ts[0];
+    if timed && show {
+        t.segments.iter().for_each(show_segment);
+    }
     if json {
-        println!("{}", serde_json::to_string_pretty(&t)?);
+        println!("{}", serde_json::to_string_pretty(t)?);
     } else if !(o.timestamps || o.word_timestamps) {
         println!("{}", t.text);
     }
@@ -171,4 +222,16 @@ fn main() -> anyhow::Result<()> {
         s.rtf
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn medians_in_milliseconds() {
+        assert_eq!(median_ms(vec![0.25]), 250.0);
+        assert_eq!(median_ms(vec![0.25, 1.0, 0.125]), 250.0);
+        assert_eq!(median_ms(vec![0.25, 1.0, 0.125, 0.5]), 375.0);
+    }
 }
