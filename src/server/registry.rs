@@ -123,6 +123,60 @@ pub(crate) enum ImageKind {
 pub(crate) struct SdKind {
     edit: crate::sd::EditKind,
     xl: bool,
+    clip: Option<usize>,
+    side: usize,
+    multiple: usize,
+}
+
+impl SdKind {
+    pub(super) fn catalog(m: &crate::advisor::Model) -> Option<Self> {
+        use crate::advisor::Cap::{ClipSkip, ImageEdit, SizeConditioning, TextToImage};
+        use crate::sd::EditKind::*;
+        let xl = m.can(SizeConditioning);
+        let clip = m.can(ClipSkip).then_some(12);
+        if !xl && clip.is_none() && m.repo != "stabilityai/sd-turbo" {
+            return None;
+        }
+        let edit = if m.can(TextToImage) {
+            Img2Img
+        } else if m.can(ImageEdit) {
+            Instruct
+        } else {
+            Inpaint
+        };
+        let side = if xl && m.repo != "stabilityai/sdxl-turbo" { 1024 } else { 512 };
+        Some(Self {
+            edit,
+            xl,
+            clip,
+            side,
+            multiple: if xl { 32 } else { 64 },
+        })
+    }
+
+    fn loaded(pipe: &crate::sd::Pipeline) -> Option<Self> {
+        Some(Self {
+            edit: pipe.edit_kind(false).or_else(|_| pipe.edit_kind(true)).ok()?,
+            xl: pipe.is_xl(),
+            clip: pipe.clip_skip_max(),
+            side: pipe.default_size(),
+            multiple: pipe.size_multiple(),
+        })
+    }
+
+    pub(super) fn describe(self) -> serde_json::Value {
+        use serde_json::json;
+        let mut v = json!({
+            "family": if self.xl {"sdxl"} else if self.clip.is_some() {"sd1"} else {"sd2"},
+            "hires_fix":self.clip.is_some() && self.edit == crate::sd::EditKind::Img2Img,
+            "size_multiple":self.multiple, "default_size":self.side,
+            "samplers":crate::sd::sched::Sampler::ALL.iter().map(|s|s.name()).collect::<Vec<_>>()
+        });
+        if let Some(n) = self.clip {
+            v["clip_skip_max"] = json!(n);
+        }
+        v
+    }
 }
 
 impl ImageKind {
@@ -146,6 +200,11 @@ impl ImageKind {
                 &[TextToImage, ImageToImage, Inpainting, Control]
             }
             QwenImage(crate::qwen_image::Kind::TextToImage) => &[TextToImage, ImageToImage, Inpainting],
+            Sd(Some(sd)) if sd.clip.is_some() => match sd.edit {
+                EditKind::Img2Img | EditKind::InpaintBlend => crate::advisor::SD15,
+                EditKind::Inpaint => &[Inpainting, ClipSkip],
+                EditKind::Instruct => &[ImageEdit, ClipSkip],
+            },
             Sd(Some(sd)) => match (sd.edit, sd.xl) {
                 (EditKind::Img2Img | EditKind::InpaintBlend, true) => &[TextToImage, ImageToImage, Inpainting, SizeConditioning],
                 (EditKind::Img2Img | EditKind::InpaintBlend, false) => &[TextToImage, ImageToImage, Inpainting],
@@ -499,13 +558,7 @@ impl Entry {
                     crate::advisor::Kind::Embedding => Some((Kind::Embedding, None)),
                     crate::advisor::Kind::Image if m.repo == "ByteDance-Seed/BAGEL-7B-MoT" => Some((Kind::Image, Some(ImageKind::Bagel))),
                     crate::advisor::Kind::Image if m.repo.starts_with("deepseek-ai/Janus") => Some((Kind::Image, Some(ImageKind::Janus))),
-                    crate::advisor::Kind::Image if m.can(crate::advisor::Cap::SizeConditioning) => Some((
-                        Kind::Image,
-                        Some(ImageKind::Sd(Some(SdKind {
-                            edit: crate::sd::EditKind::Img2Img,
-                            xl: true,
-                        }))),
-                    )),
+                    crate::advisor::Kind::Image => SdKind::catalog(m).map(|kind| (Kind::Image, Some(ImageKind::Sd(Some(kind))))),
                     #[cfg(feature = "media")]
                     crate::advisor::Kind::Video if m.repo == crate::magi2::PREVIEW_REPO => Some((Kind::Video, None)),
                     crate::advisor::Kind::Video if !crate::magi2::is_repo(m.repo) => Some((Kind::Video, None)),
@@ -1461,6 +1514,13 @@ impl Registry {
         kind.capabilities(Some(&e.spec))
     }
 
+    pub(super) fn sd_kind(&self, id: &str) -> Option<SdKind> {
+        match *lock(&self.lookup(id)?.detected) {
+            Some((Kind::Image, Some(ImageKind::Sd(kind)))) => kind,
+            _ => None,
+        }
+    }
+
     pub(super) fn sd_lora_ids(&self, id: &str) -> Vec<&str> {
         let Some(e) = self.lookup(id) else { return vec![] };
         if matches!(*lock(&e.detected), Some((_, Some(kind))) if !matches!(kind, ImageKind::Sd(_))) {
@@ -2378,9 +2438,12 @@ impl Registry {
         };
         e.bytes.store(est.clamp(1, budget), Ordering::Relaxed);
         if let Loaded::Image(image) = &loaded
-            && let ImageModel::Sd(super::media::SdModel::Selectable { pipe, .. }) = image.as_ref()
+            && let ImageModel::Sd(sd) = image.as_ref()
         {
-            e.account_blends(pipe.cached_weight_bytes());
+            *lock(&e.detected) = Some((Kind::Image, Some(ImageKind::Sd(SdKind::loaded(sd.base())))));
+            if let super::media::SdModel::Selectable { pipe, .. } = sd {
+                e.account_blends(pipe.cached_weight_bytes());
+            }
         }
         let vram = match (vram_before, device_memory()) {
             (Some((before, _)), Some((after, _))) => before.saturating_sub(after),
@@ -2826,14 +2889,33 @@ fn sd_kind(dir: &Path) -> Option<SdKind> {
     if xl && (!index["text_encoder"][1].is_string() || !index["text_encoder_2"][1].is_string()) {
         return None;
     }
-    let edit = match read("unet/config.json").and_then(|unet| unet["in_channels"].as_u64()) {
+    let unet = read("unet/config.json").unwrap_or_default();
+    let edit = match unet["in_channels"].as_u64() {
         Some(4) => Img2Img,
         Some(8) if !xl => Instruct,
         Some(9) => Inpaint,
         None => default,
         _ => return None,
     };
-    Some(SdKind { edit, xl })
+    let text = read("text_encoder/config.json").unwrap_or_default();
+    let hidden = text["hidden_size"].as_u64().or_else(|| unet["cross_attention_dim"].as_u64());
+    let clip = (!xl && hidden.is_some_and(|n| n < 1024)).then(|| text["num_hidden_layers"].as_u64().unwrap_or(12) as usize);
+    let side = unet["sample_size"]
+        .as_u64()
+        .filter(|n| (8..=512).contains(n))
+        .map_or(if xl { 1024 } else { 512 }, |n| n as usize * 8);
+    let multiple = unet["block_out_channels"]
+        .as_array()
+        .map(Vec::len)
+        .filter(|n| (1..=10).contains(n))
+        .map_or(if xl { 32 } else { 64 }, |n| 8 << (n - 1));
+    Some(SdKind {
+        edit,
+        xl,
+        clip,
+        side,
+        multiple,
+    })
 }
 
 /// The kind of the model at `path` (a directory or a GGUF file).
@@ -3657,7 +3739,10 @@ mod tests {
                 Kind::Image,
                 Some(ImageKind::Sd(Some(SdKind {
                     edit: crate::sd::EditKind::Img2Img,
-                    xl: false
+                    xl: false,
+                    clip: None,
+                    side: 512,
+                    multiple: 64
                 })))
             )
         );

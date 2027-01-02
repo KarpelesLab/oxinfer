@@ -180,7 +180,8 @@ pub(super) fn tools(has_files: bool, profiles: bool) -> Vec<Value> {
     let mut image = json!({"prompt":text,"negative_prompt":text,"size":{"type":"string","description":"WIDTHxHEIGHT, e.g. 1024x512 for a panorama."},
         "background":{"enum":["auto","opaque","transparent"],"description":"Qwen-Image-2.1 only. Keep the PNG alpha channel with transparent."},
         "steps":{"type":"integer","minimum":1},"seed":{"type":["integer","string"],"description":"Unsigned 64-bit integer. Reuse seed_str for exact replay."},
-        "sampler":{"type":"string","description":"Stable Diffusion 1.x/2.x/XL takes euler, euler_a, euler_trailing, euler_a_trailing or lcm (for LCM-LoRA, defaults to 4 steps and guidance 1). MOSS-Image takes euler or er_sde. Omit to use the model default."},
+        "sampler":{"type":"string","description":format!("Stable Diffusion 1.x/2.x/XL takes {}. DPMS = dpmpp_2m. Spot's = dpmpp_2m_sde_karras. LCM-LoRA defaults to 4 steps and guidance 1. MOSS-Image takes euler or er_sde. Omit to use the model default.",crate::sd::sched::Sampler::NAMES)},
+        "clip_skip":{"type":"integer","minimum":1,"description":"SD 1.x CLIP layer counted from the end. 1 uses the final layer, 2 the penultimate. See sd.clip_skip_max."},
         "prompt_syntax":{"enum":["plain","compel","compel-truncate"],"description":"Stable Diffusion only. Use compel for weighted or long prompts, compel-truncate for one text chunk."},
         "loras":{"type":"array","maxItems":8,"description":"Stable Diffusion only. Apply these adapters in order for this request. Use each ID once from this model's lora_ids in oxinfer_models. Omit for the configured default.",
             "items":{"type":"object","additionalProperties":false,"required":["id"],"properties":{
@@ -217,10 +218,16 @@ pub(super) fn tools(has_files: bool, profiles: bool) -> Vec<Value> {
     if has_files {
         image["keep_image"] = json!({"type":"boolean","default":true,"description":"Inline mode only. Retain PNGs in bounded memory for up to 30 minutes for reuse by image_id."});
     }
+    let mut generation = image.clone();
+    generation["hires_fix"] = json!({"type":"boolean","description":"SD 1.x text-to-image only. Upscale the first image then refine with the same seed and prompt settings. Check sd.hires_fix in oxinfer_models. Any hires option enables it."});
+    generation["hires_scale"] = json!({"type":"number","exclusiveMinimum":1,"maximum":4,"description":"Default 1.5. Both sides of size round after scaling to the nearest sd.size_multiple, at most 4096."});
+    generation["hires_steps"] =
+        json!({"type":"integer","minimum":1,"maximum":200,"description":"Full second schedule length, default 36."});
+    generation["hires_strength"] = json!({"type":"number","exclusiveMinimum":0,"maximum":1,"description":"Fraction of second schedule to run. Default 0.5 runs 18 of 36 steps. Leave at least one step."});
     inference(
         "generate_image",
         "Generate one or more PNG images from text. Choose the configured panorama model for a 2:1 HunyuanWorld scene.",
-        image.clone(),
+        generation,
         &["prompt"],
     );
     image["image"] = json!({"oneOf":[picture,{"type":"array","items":picture,"minItems":1}]});

@@ -558,6 +558,9 @@ impl Api {
                 row["segment"] = json!(segment);
             }
         } else if kind == Some(Kind::Image) {
+            if let Some(sd) = self.models.sd_kind(id) {
+                row["sd"] = sd.describe();
+            }
             let ids = self.models.sd_lora_ids(id);
             if !ids.is_empty() {
                 row["lora_ids"] = json!(ids);
@@ -645,6 +648,9 @@ pub(super) fn describe_cache(row: &mut Value, e: &crate::model_cache::Entry) -> 
     if let Some(image) = image {
         if let Some(caps) = image.capabilities(None) {
             write_caps(row, caps);
+        }
+        if let super::registry::ImageKind::Sd(Some(sd)) = image {
+            row["sd"] = sd.describe();
         }
         if image == super::registry::ImageKind::HunyuanWorld {
             row["world_mode"] = json!("text");

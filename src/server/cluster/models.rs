@@ -665,8 +665,32 @@ struct Operations {
     control: Option<&'static str>,
     reference_text: Option<bool>,
     transcription: Option<Transcription>,
+    sd: Option<Value>,
     context: Option<u64>,
     runtime: Option<&'static str>,
+}
+
+// Peers may be on an older build. Keep only samplers the serving node
+// explicitly advertises, without forwarding arbitrary metadata.
+fn public_sd(v: &Value) -> Option<Value> {
+    let family = ["sd1", "sd2", "sdxl"].into_iter().find(|&s| v["family"] == s)?;
+    let side = v["default_size"].as_u64().filter(|n| (64..=4096).contains(n))?;
+    let multiple = v["size_multiple"]
+        .as_u64()
+        .filter(|n| n.is_power_of_two() && (8..=4096).contains(n))?;
+    let samplers: Vec<_> = crate::sd::sched::Sampler::ALL
+        .iter()
+        .map(|s| s.name())
+        .filter(|&name| v["samplers"].as_array().is_some_and(|a| a.iter().any(|s| s == name)))
+        .collect();
+    let mut sd = json!({"family":family, "default_size":side, "size_multiple":multiple,
+        "hires_fix":family=="sd1" && v["hires_fix"]==true, "samplers":samplers});
+    if family == "sd1"
+        && let Some(n) = v["clip_skip_max"].as_u64().filter(|n| (1..=256).contains(n))
+    {
+        sd["clip_skip_max"] = json!(n);
+    }
+    Some(sd)
 }
 
 /// Only public capability labels may cross into the user inventory.
@@ -686,6 +710,7 @@ fn capabilities(model: &Value) -> Option<Operations> {
         control: ["flux", "controlnet"].into_iter().find(|&v| model["control_type"] == v),
         reference_text: model["voice_reference_text"].as_bool(),
         transcription: Transcription::advertised(&model["transcription"]),
+        sd: public_sd(&model["sd"]),
         context: model["context_length"].as_u64().filter(|v| (1..=u32::MAX as u64).contains(v)),
         runtime: ["skycua", "fermion", "joi"].into_iter().find(|&v| model["runtime"] == v),
     })
@@ -913,6 +938,11 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                 let caps = operations.names;
                 if operations.preview {
                     model["capabilities_source"] = json!("catalog");
+                }
+                if model["kind"] == "image"
+                    && let Some(sd) = operations.sd
+                {
+                    model["sd"] = sd;
                 }
                 if caps.contains(&"speech-to-text")
                     && let Some(asr) = operations.transcription

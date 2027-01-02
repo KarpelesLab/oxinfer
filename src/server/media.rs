@@ -294,6 +294,8 @@ struct ImageJob {
     mask: Option<RgbImage>,
     control: control::Controls,
     loras: Vec<loras::Selection>,
+    clip_skip: Option<usize>,
+    hires_fix: Option<crate::sd::HiresFix>,
     /// Pipeline-specific settings by name (MOSS-Image: `sampler`, `scheduler`,
     /// `uncond_skip_layers`, ...; see `crate::moss_image::Params::KEYS`).
     extra: Vec<(String, Value)>,
@@ -362,16 +364,23 @@ impl ImageJob {
         {
             return Err(ApiError::bad("output_format: only png is supported").param("output_format"));
         }
-        let stream = match get("stream") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => b,
-            Some(Value::String(t)) => match t.trim() {
-                "true" | "1" => true,
-                "false" | "0" | "" => false,
-                _ => return Err(ApiError::bad("stream must be a boolean").param("stream")),
-            },
-            Some(_) => return Err(ApiError::bad("stream must be a boolean").param("stream")),
+        let flag = |key: &'static str| match get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(b)),
+            Some(Value::String(t)) if key == "stream" && t.trim().is_empty() => Ok(Some(false)),
+            Some(Value::String(t)) => crate::sd::parse_flag(key, t.trim())
+                .map(Some)
+                .map_err(|e| ApiError::bad(e.to_string()).param(key)),
+            _ => Err(ApiError::bad(format!("{key} must be a boolean")).param(key)),
         };
+        let stream = flag("stream")?.unwrap_or(false);
+        let hires_fix = crate::sd::HiresFix::resolve(
+            flag("hires_fix")?,
+            num("hires_scale")?,
+            integer("hires_steps")?,
+            num("hires_strength")?.map(|v| v as f32),
+        )
+        .map_err(sd::hires_error)?;
         // Previews of the steps are not made (decoding the latents at every step costs a VAE
         // pass): partial images are accepted and none is sent.
         if let Some(k) = num("partial_images")?
@@ -383,6 +392,8 @@ impl ImageJob {
         Ok(Self {
             model,
             prompt_missing: prompt.is_none(),
+            hires_fix,
+            clip_skip: integer("clip_skip")?,
             loras: loras::parse(get("loras"))?,
             prompt: prompt.unwrap_or_default(),
             layers: integer("layers")?,

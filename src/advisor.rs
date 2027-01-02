@@ -270,10 +270,14 @@ pub enum Cap {
     LanguageDetection,
     /// Answer a free-form question about a recording.
     AudioQuestionAnswering,
+    /// Upscale and refine the generated image with a second pass.
+    HiresFix,
+    /// Select a normalized CLIP hidden state for prompt conditioning.
+    ClipSkip,
 }
 
 impl Cap {
-    pub const ALL: [Cap; 37] = [
+    pub const ALL: [Cap; 39] = [
         Cap::Text,
         Cap::ImageInput,
         Cap::VideoInput,
@@ -311,6 +315,8 @@ impl Cap {
         Cap::VoiceActivityDetection,
         Cap::LanguageDetection,
         Cap::AudioQuestionAnswering,
+        Cap::HiresFix,
+        Cap::ClipSkip,
     ];
     pub fn as_str(self) -> &'static str {
         match self {
@@ -351,6 +357,8 @@ impl Cap {
             Cap::VoiceActivityDetection => "voice-activity-detection",
             Cap::LanguageDetection => "language-detection",
             Cap::AudioQuestionAnswering => "audio-question-answering",
+            Cap::HiresFix => "hires-fix",
+            Cap::ClipSkip => "clip-skip",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -518,7 +526,7 @@ pub(crate) const fn gigaam_caps(kind: crate::gigaam::Kind) -> &'static [Cap] {
 const EDIT: &[Cap] = &[ImageEdit];
 const JANUS: &[Cap] = &[TextToImage, ImageInput, Text];
 /// A Stable Diffusion 1.x checkpoint, and an SDXL one.
-const SD15: &[Cap] = &[TextToImage, ImageToImage, Inpainting];
+pub(crate) const SD15: &[Cap] = &[TextToImage, ImageToImage, Inpainting, HiresFix, ClipSkip];
 const SDXL: &[Cap] = &[TextToImage, ImageToImage, Inpainting, SizeConditioning];
 const PARAMS: &str = "bytes per token and layers from the parameter count";
 /// Mistral 5 Nano (measured on a DGX Spark and a Mac Studio M3 Ultra, see docs/mistral-5.md).
@@ -1484,14 +1492,14 @@ pub const CATALOG: &[Model] = &[
         Kind::Image,
         1.1,
         2.0,
-        &[TextToImage, ImageToImage, Inpainting],
+        SD15,
     ),
     Model::new(
         "stable-diffusion-v1-5/stable-diffusion-inpainting",
         Kind::Image,
         1.1,
         2.0,
-        &[Inpainting],
+        &[Inpainting, ClipSkip],
     ),
     // Community fine-tunes of SD 1.5, from diffusers conversions (docs/stable-diffusion.md,
     // "Community checkpoints"): the full-precision files, stored as bf16.
@@ -1507,8 +1515,8 @@ pub const CATALOG: &[Model] = &[
     Model::new("digiplay/Koji_v2.1_diffusers", Kind::Image, 1.1, 4.3, SD15)
         .family("Koji")
         .note("SD 1.5 anime fine-tune (Koji v2.1); prompts in danbooru tags"),
-    Model::new("timbrooks/instruct-pix2pix", Kind::Image, 1.1, 2.0, EDIT),
-    Model::new("vinesmsuic/magicbrush-jul7", Kind::Image, 1.1, 4.3, EDIT),
+    Model::new("timbrooks/instruct-pix2pix", Kind::Image, 1.1, 2.0, &[ImageEdit, ClipSkip]),
+    Model::new("vinesmsuic/magicbrush-jul7", Kind::Image, 1.1, 4.3, &[ImageEdit, ClipSkip]),
     Model::new("stabilityai/sd-turbo", Kind::Image, 1.3, 2.6, &[TextToImage, ImageToImage]).note("one step"),
     Model::new("deepseek-ai/JanusFlow-1.3B", Kind::Image, 2.0, 4.4, JANUS).note("384x384"),
     Model::new("deepseek-ai/Janus-Pro-1B", Kind::Image, 2.1, 4.2, JANUS).note("384x384"),

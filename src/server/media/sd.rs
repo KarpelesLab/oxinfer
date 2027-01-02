@@ -38,10 +38,21 @@ fn pair(key: &'static str, v: &Value) -> ApiResult<(usize, usize)> {
     Ok(parsed)
 }
 
+pub(super) fn hires_error(e: anyhow::Error) -> ApiError {
+    let message = e.to_string();
+    let key = ["hires_scale", "hires_steps", "hires_strength"]
+        .into_iter()
+        .find(|k| message.starts_with(k))
+        .unwrap_or("hires_fix");
+    ApiError::bad(message).param(key)
+}
+
 pub(super) struct Settings {
     pub params: sd::Params,
     pub strength: Option<f32>,
     pub image_guidance: Option<f32>,
+    clip_skip_supported: bool,
+    final_size: Option<(usize, usize)>,
     sizes: Option<(sd::xl::SizeCond, sd::xl::SizeCond)>,
 }
 
@@ -61,12 +72,29 @@ impl Settings {
                 .ok_or_else(|| ApiError::bad(format!("prompt_syntax must be {}", PromptSyntax::NAMES)).param("prompt_syntax"))?,
         };
         let ImageModel::Sd(sd) = model else {
+            if job.hires_fix.is_some() {
+                return Err(ApiError::bad("hires_fix requires SD 1.x text-to-image").param("hires_fix"));
+            }
+            if job.clip_skip.is_some() {
+                return Err(ApiError::bad("clip_skip requires SD 1.x").param("clip_skip"));
+            }
             if prompt_syntax.is_compel() {
                 return Err(ApiError::bad("compel prompts require Stable Diffusion 1.x, 2.x or XL").param("prompt_syntax"));
             }
             return Ok(None);
         };
         let pipe = sd.base();
+        let clip_skip = job.clip_skip.unwrap_or(1);
+        if job.clip_skip.is_some() && !(1..=pipe.clip_skip_max().unwrap_or(0)).contains(&clip_skip) {
+            return Err(ApiError::bad(match pipe.clip_skip_max() {
+                Some(max) => format!("clip_skip must be within 1..={max}"),
+                None => "clip_skip requires SD 1.x".to_owned(),
+            })
+            .param("clip_skip"));
+        }
+        if job.hires_fix.is_some() && (!job.images.is_empty() || !pipe.hires_supported()) {
+            return Err(ApiError::bad("hires_fix requires SD 1.x text-to-image without a starting image").param("hires_fix"));
+        }
         let sampler = match field("sampler") {
             None => pipe.default_sampler(),
             Some(v) => v
@@ -121,10 +149,17 @@ impl Settings {
             Some(image) => pipe.edit_size(image.width, image.height),
             None => (pipe.default_size(), pipe.default_size()),
         });
+        let multiple = pipe.size_multiple();
+        if [width, height]
+            .into_iter()
+            .any(|v| !(64..=4096).contains(&v) || !v.is_multiple_of(multiple))
+        {
+            return Err(ApiError::bad(format!("size must be 64..4096 and a multiple of {multiple} for this model")).param("size"));
+        }
         let size = |key: &'static str| field(key).map(|value| pair(key, value)).transpose();
         let params = sd::Params {
-            clip_skip: 1,
-            hires_fix: None,
+            clip_skip,
+            hires_fix: job.hires_fix,
             prompt: job.prompt.clone(),
             negative: job.negative.clone().unwrap_or_default(),
             steps,
@@ -145,6 +180,8 @@ impl Settings {
             .size_conditions(&params, width, height)
             .map_err(|e| ApiError::bad(e.to_string()))?;
         Ok(Some(Self {
+            clip_skip_supported: pipe.clip_skip_max().is_some(),
+            final_size: pipe.hires_size(&params).map_err(hires_error)?,
             params,
             sizes,
             strength,
@@ -157,6 +194,20 @@ impl Settings {
         item["prompt_syntax"] = json!(self.params.prompt_syntax.name());
         item["guidance"] = json!(self.params.guidance);
         item["requested_steps"] = json!(self.params.steps);
+        if self.clip_skip_supported {
+            item["clip_skip"] = json!(self.params.clip_skip);
+        }
+        if let (Some(h), Some((w, height))) = (self.params.hires_fix, self.final_size) {
+            item["hires_fix"] = json!(true);
+            item["hires_scale"] = json!(h.scale);
+            item["hires_strength"] = json!(h.strength);
+            item["hires_steps"] = json!(h.steps);
+            item["hires_denoise_steps"] = json!(h.denoise_steps());
+            item["base_width"] = json!(self.params.width);
+            item["base_height"] = json!(self.params.height);
+            item["width"] = json!(w);
+            item["height"] = json!(height);
+        }
         if let Some((positive, negative)) = self.sizes {
             item["original_size"] = json!(positive.original);
             item["crops_coords_top_left"] = json!(positive.crop);

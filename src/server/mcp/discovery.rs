@@ -237,6 +237,7 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             "systemone",
             "audio_out",
             "isolation",
+            "sd",
             "sources",
             "sample_rate",
             "segment",
@@ -280,6 +281,7 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
                 "capabilities",
                 "capabilities_source",
                 "isolation",
+                "sd",
                 "sources",
                 "sample_rate",
                 "segment",
@@ -742,14 +744,18 @@ fn public_catalog() -> &'static [Value] {
             .map(|m| {
                 let kind = web::catalog_kind(m);
                 let family = advisor::family_id(m);
-                json!({
+                let mut row = json!({
                     "model":m.repo,"family":family,"family_name":names[&family],"kind":m.kind.as_str(),
                     "actions":actions(kind,m.caps,None,false),
                     "server_kind":kind,"servable":kind.is_some(),"derivative":advisor::derivative(m),
                     "packaging":advisor::packaging(m),"params_b":m.params_b,"moe":m.moe,
                     "capabilities":m.caps.iter().map(|c|c.as_str()).collect::<Vec<_>>(),
                     "note":m.note,"download_gb":m.download_gb
-                })
+                });
+                if let Some(sd) = registry::SdKind::catalog(m) {
+                    row["sd"] = sd.describe();
+                }
+                row
             })
             .collect()
     })

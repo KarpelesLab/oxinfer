@@ -1373,6 +1373,9 @@ pub(super) fn catalog_for(
             m["cached"] = json!(cached);
             m["cache_bytes"] = json!(e.map(|e| e.bytes));
             let kind = catalog_kind(row.model);
+            if let Some(sd) = super::registry::SdKind::catalog(row.model) {
+                m["sd"] = sd.describe();
+            }
             m["servable"] = json!(kind.is_some());
             m["server_kind"] = json!(kind);
         }
