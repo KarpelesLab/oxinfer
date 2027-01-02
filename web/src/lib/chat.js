@@ -6,7 +6,7 @@
 //   session.reset()    starts a new conversation
 //
 // settings: { images: [{ url, kind: 'image' | 'audio' | 'video', name }], system, think,
-//             maxTokens, temperature, topP, noRepeatNgram, tools }
+//             maxTokens, temperature, topP, noRepeatNgram, tools, toolChoice }
 // hooks:    { onText(text, thinking), onTool(call) -> Promise<result text>, onNextReply(),
 //             onStage(text) }
 import { TOOL_SPECS, runTool } from './tools.js';
@@ -122,7 +122,10 @@ export class HttpChat {
 
   // Use the same history, generation prompt, thinking options and tools
   // when checking the context as when sending the next turn.
-  request(s, previous, turn) {
+  request(s, previous, turn, round = 0) {
+    // Force at most the first call of a turn. Follow-up requests must
+    // let the model stop calling tools and give an answer.
+    const first = !round && s.tools && s.toolChoice;
     return {
       model: this.model,
       messages: [...(s.system ? [{ role: 'system', content: s.system }] : []), ...(s.options?.caption ? [] : previous), ...turn],
@@ -132,6 +135,7 @@ export class HttpChat {
       ...(s.noRepeatNgram > 0 ? { no_repeat_ngram_size: s.noRepeatNgram } : {}),
       reasoning_effort: s.think ? 'medium' : 'none',
       ...s.options,
+      ...(first ? { tool_choice: first === 'required' ? first : { type: 'function', function: { name: first } } } : {}),
       tools: s.tools ? TOOL_SPECS.map(t => ({ type: 'function', function: t })) : undefined,
     };
   }
@@ -195,7 +199,7 @@ export class HttpChat {
         pending = true;
         this.ctl = new AbortController();
         const r = await this.api.chatStream(
-          this.request(s, previous, turn),
+          this.request(s, previous, turn, round),
           {
             progress: (p) => hooks.onStage?.(fmtStage(p)),
             delta: (d) => {

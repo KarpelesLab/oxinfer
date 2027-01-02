@@ -78,6 +78,7 @@ const stops = ref('');
 const format = ref('');
 const schema = ref('{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}');
 const useTools = ref(props.initialTools);
+const toolChoice = ref('');
 const systemText = ref(props.system);
 const restrictedChat = computed(() => props.audioChat || !!props.imageChat);
 const fullSampling = computed(() => !restrictedChat.value && !props.fermion);
@@ -154,6 +155,7 @@ watch(
     systemText.value = props.system;
     detail.value = false;
     imageTokens.value = '';
+    toolChoice.value = '';
     caption.value = false;
     attachmentError.value = '';
     dragDepth.value = 0;
@@ -239,6 +241,7 @@ function replySettings(options) {
     think: thinkingOn.value, maxTokens: maxTokens.value, temperature: temperature.value, topP: topP.value,
     textHistory: props.audioChat, noRepeatNgram: fullSampling.value ? noRepeatNgram.value : 0,
     tools: props.toolsAvailable && !restrictedChat.value && useTools.value,
+    toolChoice: props.native && toolChoice.value,
   };
 }
 
@@ -258,7 +261,7 @@ function resetCount() {
   countError.value = '';
   counting.value = false;
 }
-watch([() => props.session, countAvailable, draft, systemText, thinkingOn, effort, budget, history, useTools,
+watch([() => props.session, countAvailable, draft, systemText, thinkingOn, effort, budget, history, useTools, toolChoice,
   () => props.toolsAvailable, maxTokens, format, schema, () => messages.value.length], resetCount);
 onDeactivated(resetCount);
 onBeforeUnmount(resetCount);
@@ -341,7 +344,10 @@ async function submit(text, index = null) {
         },
         async onTool(c) {
           if (!current()) return 'Stopped';
-          if (!reply.text.trim() && !reply.thinking) messages.value.splice(messages.value.indexOf(reply), 1);
+          // A single reply may call multiple tools. Remove its empty
+          // placeholder once, keeping every call and its result.
+          const placeholder = messages.value.indexOf(reply);
+          if (placeholder >= 0 && !reply.text.trim() && !reply.thinking) messages.value.splice(placeholder, 1);
           messages.value.push({ role: 'tool', name: c.name, args: c.arguments, result: '', running: true });
           const m = messages.value[messages.value.length - 1];
           await scrollDown();
@@ -505,6 +511,7 @@ function resetSystem() {
   emit('reset-system');
 }
 function onToolsChange() {
+  toolChoice.value = '';
   emit('tools', useTools.value);
   if (!props.native) newConversation();
 }
@@ -570,6 +577,17 @@ defineExpose({ newConversation, send, draft, messages, useTools });
           <label v-if="native && !fermion && thinkingOn && effort === 'budget'" class="inline">Budget (1–100) <input type="number" class="num" min="1" max="100" v-model="budget" /></label>
           <label v-if="toolsAvailable" class="inline"><input v-model="useTools" type="checkbox" @change="onToolsChange" /> Let the model use tools</label>
           <p v-if="toolsAvailable" class="hint">It can read the date and time, and run JavaScript in a sandboxed worker of this page with no network or storage access.</p>
+          <template v-if="native && toolsAvailable && useTools">
+            <label class="block">First tool per turn
+              <select v-model="toolChoice" class="field">
+                <option value="">Automatic</option>
+                <option value="required">Require either tool</option>
+                <option value="get_datetime">Require date and time</option>
+                <option value="run_javascript">Require JavaScript</option>
+              </select>
+            </label>
+            <p v-if="toolChoice" class="hint">Each message starts with a tool call. After the first call the model can answer or use more tools.</p>
+          </template>
         </template>
         <label v-if="!audioChat || !caption" class="block">System prompt
           <textarea v-model="systemText" @input="editedSystem = true" class="sys" rows="7" spellcheck="false" aria-label="System prompt"></textarea>

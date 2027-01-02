@@ -9,7 +9,7 @@
     "build": "vite build",
     "build:native": "vite build --mode native",
     "preview": "vite preview",
-    "smoke:native": "node scripts/native.cjs && node scripts/navigation.cjs && node scripts/transcribe.cjs && node scripts/decisions.cjs && node scripts/compare.cjs && node scripts/cluster.cjs && node scripts/image.cjs && node scripts/search.cjs && node scripts/speech.cjs",
+    "smoke:native": "node scripts/native.cjs && node scripts/chat.cjs && node scripts/navigation.cjs && node scripts/transcribe.cjs && node scripts/decisions.cjs && node scripts/compare.cjs && node scripts/cluster.cjs && node scripts/image.cjs && node scripts/search.cjs && node scripts/speech.cjs",
     "smoke:chromium": "node scripts/chromium.cjs",
     "smoke": "node scripts/inventory.mjs && node scripts/load-options.mjs && node scripts/files.mjs && node scripts/timings.mjs && node scripts/browser.mjs && node scripts/connect.mjs && node scripts/downloads.mjs && node scripts/shards.mjs && node scripts/smoke.mjs"
   },

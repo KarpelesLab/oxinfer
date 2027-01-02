@@ -291,6 +291,12 @@ to the selected model's tokenizer. It can load the model. It shows the prompt
 length and, when the context limit is known, the remaining reply budget.
 You can apply that limit before sending. Editing the draft clears the count.
 
+For models with tools, **Let the model use tools** offers the current local
+date and time and the page's JavaScript worker. **First tool per turn** lets
+the model decide by default. Require either tool or choose one to call first
+on each message, edit or retry. The model can then answer or call another
+tool. Turning tools off or switching models resets that choice.
+
 For an attached image in Chat, Compare replies or Decisions, **Tokens per
 image** requests a visual token budget where the model supports one. Fewer
 tokens can speed up prompt processing at the cost of fine detail. Leave it
