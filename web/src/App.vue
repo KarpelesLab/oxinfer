@@ -438,11 +438,11 @@ onMounted(async () => {
         <SpeechView v-else-if="mode === 'speak'" @manage="setMode('models')" @busy="store.running.speech = $event" />
         <TranscribeView v-else-if="mode === 'transcribe'" @manage="setMode('models')" @busy="store.running.transcription = $event" />
         <VisionView v-else-if="mode === 'ocr'" key="ocr" kind="ocr" @manage="setMode('models')" @busy="store.running.ocr = $event" />
+        <VideoView v-else-if="mode === 'video'" @manage="setMode('models')" @busy="store.running.videoJobs = $event" />
       </KeepAlive>
       <ModelsView v-if="mode === 'models'" @use="setMode" @connect="setMode('connect', $event)" />
       <IsolateView v-else-if="mode === 'isolate'" @manage="setMode('models')" />
       <VoiceView v-else-if="mode === 'voice'" @manage="setMode('models')" />
-      <VideoView v-else-if="mode === 'video'" @manage="setMode('models')" />
       <DecisionView v-else-if="mode === 'decide'" @manage="setMode('models')" />
       <PerturbationView v-else-if="mode === 'perturb'" />
       <VisionView v-else-if="mode === 'depth'" :key="mode" :kind="mode" @manage="setMode('models')" />

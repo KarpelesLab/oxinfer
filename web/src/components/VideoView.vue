@@ -2,15 +2,18 @@
 import SettingsPanel from './SettingsPanel.vue';
 // Video jobs on the native backend. Use the pipeline advertised for the
 // selected ID so aliases and remote models get the same controls.
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, inject, onActivated, onDeactivated, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { store, fmtBytes, fmtSecs, modelsOf } from '../lib/native.js';
+import { currentJob, running, saveReplay, videoSeed } from '../lib/videoJobs.js';
+import { validSeed } from '../lib/seed.js';
+import CopyText from './CopyText.vue';
 import { readSse } from '../lib/api.js';
-import { appendMedia, mediaUrl, releaseUrl } from '../lib/files.js';
+import { appendMedia, expired, linkExpired, mediaUrl, releaseUrl } from '../lib/files.js';
 import MediaInput from './MediaInput.vue';
 import VideoOptions from './VideoOptions.vue';
 import ModelPicker from './ModelPicker.vue';
 
-const emit = defineEmits(['manage']);
+const emit = defineEmits(['manage', 'busy']);
 
 const model = computed({ get: () => store.chosen.video || '', set: (v) => (store.chosen.video = v) });
 const prompt = ref('');
@@ -31,11 +34,18 @@ const working = ref(false);
 const error = ref('');
 const jobs = ref([]);
 const selected = ref('');
+const visible = ref(false);
+const replays = shallowRef(new Map());
+const deleting = ref('');
 let timer = null;
-const watching = new Map(); // id -> AbortController
+let polling;
+const active = computed(() => working.value || jobs.value.some(running));
+watch(active, (value) => emit('busy', value));
 
 const job = computed(() => jobs.value.find((j) => j.id === selected.value));
 
+const jobSeed = computed(() => videoSeed(job.value));
+const replay = computed(() => replays.value.get(selected.value)?.form);
 const selectedModel = computed(() => modelsOf('video').find((m) => m.id === model.value));
 const pipeline = computed(() => selectedModel.value?.video_pipeline || 'h3');
 const caps = computed(() => selectedModel.value?.capabilities);
@@ -53,8 +63,9 @@ const validClips = computed(() =>
   Number.isInteger(segments.value) && segments.value >= 1 && (segments.value === 1 || frames.value > 13) &&
   totalFrames.value <= 1441,
 );
+const badSeed = computed(() => !joi.value && seed.value !== '' && !validSeed(seed.value));
 const ready = computed(() => {
-  if (!model.value || working.value) return false;
+  if (!model.value || working.value || badSeed.value) return false;
   if (joi.value) return !!first.value;
   if (refsOnly.value && !refs.value.length) return false;
   return !!prompt.value.trim() && (!longcat.value || (audio.value && validClips.value));
@@ -65,6 +76,14 @@ watch([model, pipeline], () => {
   seconds.value = magi.value ? '10' : '5';
   size.value = steps.value = '';
   error.value = '';
+});
+
+// An explicit handoff from Files can switch between two mutually
+// exclusive inputs while this page is cached.
+const incoming = inject('openingFile', null);
+watch(() => incoming?.value?.target, (target) => {
+  if (target === 'first') refs.value = [];
+  if (target === 'references') first.value = last.value = null;
 });
 
 const STAGE = {
@@ -93,38 +112,49 @@ function stageLine(j) {
   return s;
 }
 
+function stopPoll() {
+  polling?.abort();
+  polling = null;
+}
+
 async function refreshJobs() {
+  if (polling || (!visible.value && !active.value)) return;
+  polling = new AbortController();
+  const { signal } = polling;
   try {
-    const r = await store.api.get('v1/videos?limit=50');
-    // Keep the live copies of the jobs being followed.
+    const r = await store.api.get('v1/videos?limit=50', { signal });
+    if (signal.aborted) return;
     const live = new Map(jobs.value.map((j) => [j.id, j]));
-    jobs.value = r.data.map((j) => (watching.has(j.id) && live.get(j.id)?.progress >= j.progress ? live.get(j.id) : j));
-    for (const j of jobs.value) if (['queued', 'in_progress'].includes(j.status)) follow(j.id);
+    jobs.value = r.data.map((j) => currentJob(live.get(j.id), j));
     if (!job.value) selected.value = jobs.value[0]?.id || '';
+    const ids = new Set(jobs.value.map(j => j.id));
+    for (const id of replays.value.keys()) if (!ids.has(id)) replays.value.delete(id);
   } catch (e) {
-    error.value = e.message;
+    if (!signal.aborted) error.value = e.message;
+  } finally {
+    if (!signal.aborted) polling = null;
   }
 }
 
-/// Follows a job's events until it ends.
-async function follow(id) {
-  if (watching.has(id)) return;
+// Stream only the selected job. The list poll keeps the others current
+// without consuming one HTTP connection per queued request.
+watch(() => visible.value && running(job.value) ? job.value.id : '', async (id, _, cleanup) => {
+  if (!id) return;
   const ctl = new AbortController();
-  watching.set(id, ctl);
+  cleanup(() => ctl.abort());
   try {
     const r = await store.api.raw(`v1/videos/${encodeURIComponent(id)}/events`, { signal: ctl.signal });
     await readSse(r, (event, data) => {
+      if (ctl.signal.aborted) return false;
       if (event !== 'video') return;
       const v = JSON.parse(data);
       const i = jobs.value.findIndex((j) => j.id === id);
-      if (i >= 0) jobs.value[i] = v;
-      else jobs.value.unshift(v);
+      if (i >= 0 && v.id === id) jobs.value[i] = currentJob(jobs.value[i], v);
     });
   } catch {
-    /* closed */
+    // The list continues to refresh on disconnect.
   }
-  watching.delete(id);
-}
+});
 
 function form() {
   const f = new FormData();
@@ -149,16 +179,20 @@ function form() {
   return f;
 }
 
-async function generate() {
-  if (!ready.value) return;
+async function generate(saved) {
+  if (working.value || (!saved && !ready.value)) return;
   error.value = '';
   working.value = true;
   submission = new AbortController();
   try {
-    const r = await (await store.api.raw('v1/videos', { method: 'POST', body: form(), signal: submission.signal })).json();
-    jobs.value.unshift(r);
+    const body = saved || form();
+    const { signal } = submission;
+    const r = await (await store.api.raw('v1/videos', { method: 'POST', body, signal })).json();
+    if (signal.aborted) return;
+    stopPoll();
+    replays.value = saveReplay(replays.value, r, body);
+    jobs.value = [r, ...jobs.value.filter(j => j.id !== r.id)];
     selected.value = r.id;
-    follow(r.id);
   } catch (e) {
     if (e.name !== 'AbortError') error.value = e.message;
   }
@@ -177,7 +211,9 @@ async function cancel(j) {
 async function remove(j) {
   try {
     await store.api.raw(`v1/videos/${encodeURIComponent(j.id)}`, { method: 'DELETE' });
-    watching.get(j.id)?.abort();
+    stopPoll();
+    replays.value.delete(j.id);
+    deleting.value = '';
     jobs.value = jobs.value.filter((x) => x.id !== j.id);
     if (selected.value === j.id) selected.value = jobs.value[0]?.id || '';
   } catch (e) {
@@ -189,6 +225,7 @@ async function remove(j) {
 // has_audio describes the clip. Only variants.audio offers a separate WAV.
 // Fetch that file on demand and abort stale downloads on a selection change.
 const player = ref(null);
+const mediaElement = ref(null);
 const loadingPlayer = ref(false);
 const EXT = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/x-msvideo': 'avi', 'audio/wav': 'wav' };
 let playback;
@@ -208,7 +245,7 @@ async function openPlayer(j) {
     const blob = await content(j.id, audioOnly ? 'audio' : 'video', signal);
     if (signal.aborted) return;
     const ext = audioOnly ? 'wav' : (EXT[blob.type] || 'mp4');
-    player.value = { id: j.id, url: mediaUrl(blob), ext, audioOnly, bytes: blob.size, busy: false };
+    player.value = { id: j.id, file: blob.file_id ? blob : null, url: mediaUrl(blob), ext, audioOnly, bytes: blob.size, busy: false };
   } catch (e) {
     if (!signal.aborted) error.value = `The video could not be opened (${e.message}).`;
   } finally {
@@ -248,19 +285,30 @@ function closePlayer() {
   }
 }
 
-watch(() => job.value?.status === 'completed' ? job.value.id : '', (id) => {
+// Avoid creating another server file on every visit. A newly completed
+// job waits for this view to be visible before fetching its content.
+watch([() => job.value?.status === 'completed' ? job.value.id : '', visible], ([id, shown]) => {
+  const p = player.value;
+  if (p && id === p.id && (!p.file || (!expired(p.file) && !linkExpired(p.file)))) return;
   closePlayer();
-  if (id) openPlayer(job.value);
+  if (id && shown) openPlayer(job.value);
 });
 
-onMounted(() => {
+onActivated(() => {
+  visible.value = true;
   refreshJobs();
-  timer = setInterval(refreshJobs, 5000);
+  timer ??= setInterval(refreshJobs, 5000);
+});
+onDeactivated(() => {
+  mediaElement.value?.pause();
+  visible.value = false;
+  deleting.value = '';
+  if (!active.value) stopPoll();
 });
 onUnmounted(() => {
   submission?.abort();
   clearInterval(timer);
-  for (const c of watching.values()) c.abort();
+  stopPoll();
   closePlayer();
 });
 </script>
@@ -292,7 +340,10 @@ onUnmounted(() => {
             <option value="avi">AVI (Motion JPEG + PCM)</option>
           </select>
         </label>
-        <label v-if="!joi" class="inline">Seed <input v-model="seed" class="num" type="number" min="0" :placeholder="longcat ? '42' : 'random'" /></label>
+        <label v-if="!joi" class="block">Seed
+          <input v-model.trim="seed" class="field" type="text" inputmode="numeric" :aria-invalid="badSeed" :placeholder="longcat || magi ? '42' : 'Random'" />
+        </label>
+        <p v-if="badSeed" class="error" role="alert">Choose a whole number from 0 to 18446744073709551615 or leave the seed empty.</p>
         <template v-if="!avatar">
           <p v-if="pipeline === 'h3'" class="hint">MiniMax-H3 uses 24 fps, rounded up to 17 n + 5 frames, and sizes in multiples of 32. It works best at 5 to 15 seconds.</p>
           <MediaInput v-if="images && !refsOnly && !refs.length" v-model="first" accept="image" target="first" label="First frame" />
@@ -312,7 +363,7 @@ onUnmounted(() => {
         <h2>{{ joi ? 'Motion prompt (optional)' : 'Prompt' }}</h2>
         <textarea v-model="prompt" class="field big" rows="4" aria-label="Prompt" :placeholder="avatar ? 'The speaker smiles and nods gently…' : 'A red fox trots across a snowy clearing at dawn, its breath steaming…'"></textarea>
         <div>
-          <button type="button" class="primary" :disabled="!ready" data-testid="video-generate" @click="generate">{{ working ? 'Starting…' : 'Generate video' }}</button>
+          <button type="button" class="primary" :disabled="!ready" data-testid="video-generate" @click="generate()">{{ working ? 'Starting…' : 'Generate video' }}</button>
         </div>
         <p v-if="!model" class="hint">Select a video model or set one up in Models.</p>
         <button v-if="working" type="button" class="link" @click="submission?.abort()">Cancel upload</button>
@@ -320,7 +371,19 @@ onUnmounted(() => {
 
         <div v-if="job" class="job" data-testid="video-job">
           <p class="title"><strong>{{ job.prompt || job.model }}</strong></p>
-          <p class="hint">{{ job.model }} · {{ job.size || 'auto size' }} · {{ job.seconds }} s{{ job.frames ? ` (${job.frames} frames)` : '' }}</p>
+          <p class="hint">{{ job.model }}<template v-if="job.node"> on <span :title="job.node_id">{{ job.node }}</span></template>
+            · {{ job.size || 'auto size' }}<template v-if="job.seconds"> · {{ job.seconds }} s</template>
+            <template v-if="job.frames"> · {{ job.frames }} frames<template v-if="job.fps"> at {{ job.fps }} fps</template></template>
+            <template v-if="job.requested_steps"> · {{ job.requested_steps }} steps requested</template>
+            <template v-if="job.elapsed != null && !running(job)"> · {{ fmtSecs(job.elapsed) }} elapsed</template>
+          </p>
+          <div class="row-actions wrap replay">
+            <span v-if="jobSeed" class="hint">Seed {{ jobSeed }}</span>
+            <button v-if="jobSeed && !joi" type="button" class="link" @click="seed = jobSeed">Reuse seed</button>
+            <CopyText v-if="job.prompt" :text="job.prompt" label="Copy video prompt" caption="Copy prompt" />
+            <button v-if="replay && !running(job)" type="button" class="quiet" :disabled="working" @click="generate(replay)"
+              title="Submit the same inputs, settings and seed to this job’s model">Run again</button>
+          </div>
           <template v-if="['queued', 'in_progress'].includes(job.status)">
             <div class="bar" role="progressbar" :aria-valuenow="job.progress" aria-valuemin="0" aria-valuemax="100"><div class="fill" :style="{ width: `${job.progress}%` }"></div></div>
             <p class="status" role="status" data-testid="video-stage">{{ job.progress }}% · {{ stageLine(job) }}</p>
@@ -330,8 +393,8 @@ onUnmounted(() => {
           <template v-else>
             <p v-if="loadingPlayer" class="working" role="status">Opening the video…</p>
             <div v-if="player" class="player-box">
-              <audio v-if="player.audioOnly" :src="player.url" controls></audio>
-              <video v-else :src="player.url" controls playsinline class="screen" data-testid="video-player"></video>
+              <audio v-if="player.audioOnly" ref="mediaElement" :src="player.url" controls></audio>
+              <video v-else ref="mediaElement" :src="player.url" controls playsinline class="screen" data-testid="video-player"></video>
               <p class="hint">
                 <template v-if="!player.audioOnly">{{ job.has_audio ? 'With sound' : 'Silent' }} · </template> {{ (player.bytes / 1e6).toFixed(1) }} MB ·
                 <a :href="player.url" :download="'oxinfer-video.' + player.ext">Download {{ player.ext.toUpperCase() }}</a>
@@ -347,7 +410,12 @@ onUnmounted(() => {
             <li v-for="j in jobs" :key="j.id" :class="{ on: j.id === selected }">
               <button type="button" class="link" @click="selected = j.id">{{ j.prompt?.length > 70 ? `${j.prompt.slice(0, 70)}…` : j.prompt || j.model }}</button>
               <span class="hint"> · {{ j.status === 'in_progress' || j.status === 'queued' ? `${j.progress}%` : STAGE[j.status] }}</span>
-              <button type="button" class="link" @click="remove(j)">Delete</button>
+              <span v-if="deleting === j.id" class="row-actions wrap">
+                {{ running(j) ? 'Stop this job and delete it?' : 'Delete this job and its files?' }}
+                <button type="button" class="quiet" @click="remove(j)">Confirm deletion</button>
+                <button type="button" class="link" @click="deleting = ''">Keep</button>
+              </span>
+              <button v-else type="button" class="link" @click="deleting = j.id">Delete</button>
             </li>
           </ul>
         </template>
@@ -370,6 +438,8 @@ onUnmounted(() => {
   border-bottom: 1px solid var(--line);
   max-width: 72ch;
 }
+.title, .job, .list li { overflow-wrap: anywhere; }
+.replay { margin-block: 0.5rem; }
 .title {
   margin: 0 0 0.2rem;
 }

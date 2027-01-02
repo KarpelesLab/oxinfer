@@ -4,7 +4,9 @@ import { gzipSync } from 'node:zlib';
 import { isolate } from '../src/lib/audio.js';
 import { cosine, documentLimit, embedAudio, validCount } from '../src/lib/embeddings.js';
 import { depthAt, inspect } from '../src/lib/vision.js';
-import { HttpImage, WasmImage, imageFeatures, validImageSeed, wasmImageOptions } from '../src/lib/image.js';
+import { currentJob, saveReplay, videoSeed } from '../src/lib/videoJobs.js';
+import { validSeed } from '../src/lib/seed.js';
+import { HttpImage, WasmImage, imageFeatures, wasmImageOptions } from '../src/lib/image.js';
 import { HttpChat, WasmChat } from '../src/lib/chat.js';
 import { loadDiffusersFromUrl, loadFromFolder, loadLoras, loadModel, splitLoras } from '../src/lib/loader.js';
 import { serves, selectModelView, store, cachedCheckpoints, catalogFamilies, catalogFit, catalogVersion } from '../src/lib/native.js';
@@ -287,8 +289,8 @@ for (const stop of [true, false]) {
   const layered = imageFeatures({ capabilities: ['layer-decomposition'] });
   assert.ok(layered.layered && layered.requiresImage && !layered.mask);
   const exact = '18446744073709551615';
-  assert.ok(validImageSeed(exact) && validImageSeed('0'));
-  for (const bad of ['18446744073709551616', '-1', '1.5', '1e3', '']) assert.equal(validImageSeed(bad), false);
+  assert.ok(validSeed(exact) && validSeed('0'));
+  for (const bad of ['18446744073709551616', '-1', '1.5', '1e3', '']) assert.equal(validSeed(bad), false);
 
   const image = { url: 'data:image/png;base64,iVBORw0KGgo=' };
   let events;
@@ -465,3 +467,34 @@ assert.equal(catalogFamilies([{ kind: 'audio', model: 'inworld/voice-isolator' }
   assert.equal(await tracks.background.text(), 'b');
 }
 console.log('Browser loader, chat, vision, embedding and voice isolation checks passed');
+
+// Retain original inputs and options, independent of later edits. The
+// progress meter is not the original sampling schedule.
+{
+  const max = '18446744073709551615';
+  const job = { id: 'v1', seed_str: max, seed: Number(max), requested_steps: 8, steps: 7 };
+  const f = new FormData();
+  f.append('steps', '8');
+  f.append('references[]', 'file-one');
+  f.append('references[]', 'file-two');
+  assert.equal(videoSeed(job), max);
+  assert.equal(videoSeed({ seed: 0 }), '0');
+  assert.equal(videoSeed({ seed: Number(max) }), null);
+  assert.equal(saveReplay(new Map(), job, f, 10).size, 0);
+  assert.equal(saveReplay(new Map(), { seed: null }, f).size, 0);
+  let recent = saveReplay(new Map(), job, f);
+  f.set('steps', '42');
+  const saved = recent.get('v1').form;
+  assert.equal(saved.get('seed'), max);
+  assert.equal(saved.get('steps'), '8');
+  assert.deepEqual(saved.getAll('references[]'), ['file-one', 'file-two']);
+  for (let i = 2; i < 10; i++) recent = saveReplay(recent, { ...job, id: 'v' + i }, f);
+  assert.equal(recent.size, 8);
+  assert(!recent.has('v1'));
+  const done = { status: 'completed', progress: 100 };
+  const live = { status: 'in_progress', progress: 80 };
+  assert.equal(currentJob(done, live), done);
+  assert.equal(currentJob(live, { ...live, progress: 10 }), live);
+  assert.equal(currentJob(live, { status: 'queued', progress: 0 }), live);
+  assert.equal(currentJob(live, done), done);
+}

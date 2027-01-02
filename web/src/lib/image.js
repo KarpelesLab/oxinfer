@@ -128,10 +128,6 @@ export function imageFeatures(model) {
   return { edit, requiresImage, mask, requiresMask, layered, upscale, xl, loraIds, strength: !known || has('image-to-image') };
 }
 
-export function validImageSeed(seed) {
-  return /^\d{1,20}$/.test(seed) && BigInt(seed) <= 18446744073709551615n;
-}
-
 // seed_str remains exact after JSON.parse even for seeds above 2^53.
 // An explicit null marks an operation that used no seed (upscaling).
 function details(item, fallbackSeed) {

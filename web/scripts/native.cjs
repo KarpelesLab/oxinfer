@@ -45,6 +45,7 @@ async function smoke(page, url) {
   const downloads = [];
   const deleted = [];
   const videos = [];
+  let latestVideo;
   let supported = true;
   let holdImage, finishImage, holdAudio, finishAudio;
   let login = false, failVoices = true, holdTranscript, finishTranscript;
@@ -89,7 +90,7 @@ async function smoke(page, url) {
     }
     if (pathname === '/v1/audio/voices' && searchParams.get('model') === 'small') return send({ family: 'zonos3_small', data: [] });
     if (pathname === '/v1/audio/voices') return send({ family: 'drama', data: [{ id: '0', name: 'Speaker' }] });
-    if (pathname === '/v1/videos' && req.method() === 'GET') return send({ data: [] });
+    if (pathname === '/v1/videos' && req.method() === 'GET') return send({ data: latestVideo ? [latestVideo] : [] });
     if (pathname.endsWith('/events')) return route.fulfill(sse([]));
     if (pathname === '/v1/videos/' + video + '/content') {
       if (searchParams.get('file_mode') !== 'reference') errors.push('video mode');
@@ -141,7 +142,12 @@ async function smoke(page, url) {
       }
       case '/v1/videos':
         videos.push(body);
-        return send({ id: video, model: body.get('model'), status: 'completed', has_audio: false, variants: { video: true } });
+        latestVideo = {
+          id: video, model: body.get('model'), prompt: body.get('prompt'), status: 'completed', progress: 100,
+          seed_str: body.get('seed') || '18446744073709551615', seed: 18446744073709551615,
+          requested_steps: 8, steps: 7, node: 'worker', seconds: '5', has_audio: false, variants: { video: true },
+        };
+        return send(latestVideo);
       case '/v1/tokenize':
         if (body.count_only) return send({ count: 128, max_model_len: 400 });
         return send({ tokens: [1, 12], token_strs: ['Test', '.'], count: 2, max_model_len: 4096 });
@@ -619,6 +625,27 @@ async function smoke(page, url) {
   await button('Generate video').click();
   await page.getByTestId('video-player').waitFor();
   assert.equal(videos[0].get('audio_input'), 'file-2');
+  await page.getByText(/ltx on worker/).waitFor();
+  await button('Reuse seed').click();
+  assert.equal(await label('Seed').inputValue(), '18446744073709551615');
+  await label('Seed').fill('18446744073709551616');
+  assert(await button('Generate video').isDisabled());
+  await label('Seed').fill('1234');
+  await label('Prompt').fill('New draft');
+  await go('Tools', 'Files');
+  await go('Create', 'Video');
+  assert.equal(await label('Prompt').inputValue(), 'New draft');
+  await Promise.all([page.waitForRequest('**/v1/videos'), button('Run again').click()]);
+  await button('Generate video').waitFor();
+  const replay = videos.pop();
+  assert.equal(replay.get('seed'), '18446744073709551615');
+  assert.equal(replay.get('audio_input'), 'file-2');
+  assert.equal(replay.get('prompt'), 'A boat');
+  assert.equal(replay.has('steps'), false);
+  assert.equal(await label('Seed').inputValue(), '1234');
+  await button('Delete').click();
+  await button('Keep').click();
+  await label('Seed').fill('');
   await select('Video model', 'h3');
   await page.getByText('Frames and motion guidance').click();
   await label('Frame count').fill('124');
