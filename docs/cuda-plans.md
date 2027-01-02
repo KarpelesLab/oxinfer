@@ -883,16 +883,16 @@ prior kernels.
 
 For single and joined projections, the switch starts at 9 sessions
 for Q4_K and 12 for Q5_K and IQ4_XS. Here are aggregate tokens/s
-before and after this change alone, measured on one Spark with the
-same 16-step ABBA protocol as above. In separate checks across all
-four checkpoints above, the logits at all 864 positions matched
-the one-token steps exactly.
+before and after this change alone, measured on one Spark in ABBA
+order with 16 timed steps per width, or 96 for Llama. Separate
+checks on the same checkpoints matched the logits of one-token
+steps at all 864 positions.
 
-| Sessions | Qwen3.8-27B UD-Q4_K_M | Qwen3.8-27B UD-Q3_K_XL |
-|---:|---:|---:|
-| 9 | 91.5 → 93.8 | 100.4 → 100.9 |
-| 12 | 104.5 → 118.5 | 112.0 → 118.7 |
-| 16 | 113.2 → 140.6 | 116.8 → 132.9 |
+| Sessions | Qwen3.8-27B UD-Q4_K_M | Qwen3.8-27B UD-Q3_K_XL | Llama-3.2-1B-Instruct Q4_K_M | MiniCPM5-15B-A2.5B Q4_K_M |
+|---:|---:|---:|---:|---:|
+| 9 | 91.5 → 93.8 | 100.4 → 100.9 | 1,707.0 → 1,738.5 | 355.3 → 363.4 |
+| 12 | 104.5 → 118.5 | 112.0 → 118.7 | 1,996.9 → 2,091.8 | 395.1 → 410.2 |
+| 16 | 113.2 → 140.6 | 116.8 → 132.9 | 2,159.7 → 2,341.6 | 464.9 → 485.6 |
 
 ### Up to 32 sessions on dense GGUFs
 
@@ -910,6 +910,18 @@ buffer that the up projection then reads and replaces with the
 activated product. This also works at the previous 16-session limit.
 Remaining projections can process two groups of 16 in one plan.
 If the plan declines a step, smaller groups still apply.
+
+For the two checkpoints eligible for the new limit, aggregate
+tokens/s on the same Spark compare the previous 16-session plan
+with the new plan and gate kernels. Each cell averages two runs
+in ABBA order with 16 timed steps per width, or 96 for Llama.
+
+| Sessions | Qwen3.8-27B UD-Q4_K_M | Llama-3.2-1B-Instruct Q4_K_M |
+|---:|---:|---:|
+| 16 | 141.9 → 142.9 | 2,339.3 → 2,453.2 |
+| 17 | 90.1 → 132.4 | 1,666.0 → 2,128.4 |
+| 24 | 120.3 → 163.2 | 2,112.4 → 2,672.8 |
+| 32 | 142.6 → 186.1 | 2,355.4 → 3,022.2 |
 
 The three checkpoints had exactly matching logits in comparisons
 against one-token steps at 16, 17, 24, 32 and 33 sessions. The
