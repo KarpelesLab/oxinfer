@@ -5086,30 +5086,44 @@ extern "C" __global__ void __launch_bounds__(256, 2) mvj4t16_201(const PkJob* jo
 // its tile): a block whose share ends inside a tile it began adds, to 1024 outputs of the tile
 // (blockIdx.y), the parts of it that the next blocks took, summed in their order.
 extern "C" __global__ void __launch_bounds__(256) gemmhk_fix(GemmH p, const float* fix, u32 bm, u32 bn) {
-    u32 g = blockIdx.x, G = gridDim.x, nb = p.n_in / 32, ntm = (p.rows + bm - 1) / bm;
-    u64 k0, k1;
-    hk_range(p, g, G, bm, bn, k0, k1);
-    if (k1 <= k0 || k1 % nb == 0) return;
-    u64 tile = (k1 - 1) / nb, end = (tile + 1) * nb;
-    if (tile * nb < k0) return; // the block took this tile from a later step: not its owner
-    u32 m0 = (u32)(tile % ntm) * bm, n0 = (u32)(tile / ntm) * bn;
+    u32 g = blockIdx.x, G = gridDim.x, nb = p.n_in / 32;
+    // All three tile shapes have power-of-two dimensions.
+    u32 mb = __ffs(bm) - 1, lb = __ffs(bn) - 1, ntm = (p.rows + bm - 1) >> mb;
+    u64 tiles = (u64)((p.n_out + bn - 1) >> lb) * ntm;
+    // hk_range ends at step floor(tiles * (g + 1) * nb / G).
+    // Relative to the start of tile split/G this is floor(rem * nb / G).
+    // Keep g only if it took at least one step there and its own range
+    // began at or before step zero of that tile.
+    u64 split = tiles * (g + 1), rem = split % G;
+    if (rem * nb < G || (rem > tiles && (rem - tiles) * nb >= G)) return;
+    u32 tile = (u32)(split / G); // same tile index as gemmhk_body
+    u32 m0 = (tile % ntm) * bm, n0 = (tile / ntm) * bn;
     u32 i = blockIdx.y * 1024 + 4 * threadIdx.x; // 4 outputs of a row
+    u32 rr = m0 + (i >> lb), cc = n0 + (i & (bn - 1));
+    if (rr >= p.rows || cc >= p.n_out) return;
+    float* o = p.y + (u64)rr * p.ys + cc;
+    bool full = ((u64)o & 15) == 0 && cc + 3 < p.n_out;
+    float4 a;
+    if (full) a = *(const float4*)o;
     float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
-    for (u32 h = g + 1; h < G; h++) {
-        u64 h0, h1;
-        hk_range(p, h, G, bm, bn, h0, h1);
-        if (h0 >= end) break;
-        if (h1 <= h0) continue;
+    // Block h starts in this tile while its offset is less than G.
+    // Only a grid with more blocks than steps can have empty ranges.
+    for (u32 h = g + 1; h < G && rem < G; h++, rem += tiles) {
+        if (tiles * nb < G && (rem + tiles) * nb / G == rem * nb / G) continue;
         float4 f = *(const float4*)(fix + (u64)h * bm * bn + i);
         sum.x += f.x;
         sum.y += f.y;
         sum.z += f.z;
         sum.w += f.w;
-        if (h1 >= end) break;
     }
-    u32 rr = m0 + i / bn, cc = n0 + i % bn;
-    if (rr >= p.rows) return;
-    float* o = p.y + (u64)rr * p.ys + cc;
+    if (full) {
+        a.x += sum.x;
+        a.y += sum.y;
+        a.z += sum.z;
+        a.w += sum.w;
+        *(float4*)o = a;
+        return;
+    }
     const float v[4] = {sum.x, sum.y, sum.z, sum.w};
 #pragma unroll
     for (int e = 0; e < 4; e++)

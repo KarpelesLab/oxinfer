@@ -1087,6 +1087,32 @@ three 48-token greedy traces byte for byte. The CUDA test
 SiLU and GELU, and shuffled groups on either side of the 16- and
 32-row tile boundaries.
 
+## Combining partial Stream-K tiles
+
+CUDA's half-precision prompt and encoder GEMMs divide work among
+blocks. When several blocks own pieces of one tile, the second
+kernel adds the pieces in the original block order. It now uses the
+offset of each split within its tile to find the contributing blocks,
+skips out-of-range outputs early and reads and writes four aligned
+outputs together. Unaligned rows and partial output
+groups keep scalar accesses.
+
+On a DGX Spark running Cohere Transcribe 2 BF16, two Nsight Systems
+profiles each recorded 13,964 launches of `gemmhk_fix`. The mean time
+fell from 16.66 to 6.38 µs per launch. In a separate ABBA comparison
+with the decoder held fixed, median encoder times changed as follows.
+
+| Recording | Earlier | Current | Warm samples per build |
+|---:|---:|---:|---:|
+| 24 s | 78.2 ms | 74.0 ms | 10 |
+| 150 s | 433.7 ms | 404.2 ms | 6 |
+| 321 s | 924.8 ms | 863.8 ms | 6 |
+
+The token sequences and sums of chunk log probabilities matched.
+`stream_k_fixes_partial_tiles_in_block_order` checks the bits across
+all three tile shapes, including grids with empty blocks, output
+padding, and row and column tails.
+
 ## BF16 lookahead on GB10
 
 The native BF16 prompt GEMM fetches the next 32 input columns while

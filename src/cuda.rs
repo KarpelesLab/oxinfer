@@ -11301,6 +11301,72 @@ mod tests {
         }
     }
 
+    /// Feed the Stream-K tail pass synthetic partials. Mark every unused
+    /// slot with NaN so reading a whole tile or an empty block fails too.
+    #[test]
+    fn stream_k_fixes_partial_tiles_in_block_order() {
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        let k = be.gg_kernels(crate::ggml::GgmlType::BF16).unwrap();
+        let mut seed = 99;
+        // Include aligned and unaligned rows, partial tiles on both axes,
+        // more blocks than steps, and blocks owning several whole tiles.
+        for (bm, bn, rows, no, nb, blocks, stride, pad) in [
+            (128u32, 128u32, 70u32, 101u32, 7u32, 40u32, 101u32, 0usize),
+            (128, 128, 253, 133, 5, 17, 140, 1),
+            (256, 128, 288, 260, 32, 48, 260, 0),
+            (256, 128, 251, 249, 19, 21, 259, 2),
+            (512, 64, 535, 195, 9, 3, 200, 0),
+            (512, 64, 201, 397, 16, 7, 400, 0),
+        ] {
+            let mt = rows.div_ceil(bm);
+            let steps = mt * no.div_ceil(bn) * nb;
+            let mut fix = vec![f32::NAN; (blocks * bm * bn) as usize];
+            let mut got = vec![0.037f32; pad + (rows * stride) as usize + 4];
+            let mut tail = vec![0.0f32; got.len()];
+            for h in 0..blocks {
+                let lo = steps * h / blocks;
+                let hi = steps * (h + 1) / blocks;
+                if lo == hi || lo.is_multiple_of(nb) {
+                    continue;
+                }
+                let tile = lo / nb;
+                let (m, n) = (tile % mt * bm, tile / mt * bn);
+                for i in 0..bm.min(rows - m) {
+                    for j in 0..bn.min(no - n) {
+                        let a = rnd(&mut seed) * if h % 2 == 0 { 1e4 } else { 0.001 };
+                        fix[((h * bm + i) * bn + j) as usize] = a;
+                        tail[pad + ((m + i) * stride + n + j) as usize] += a;
+                    }
+                }
+            }
+            let y = be.upload_bytes(got.as_ptr().cast(), got.len() * 4).unwrap();
+            let f = be.upload_bytes(fix.as_ptr().cast(), fix.len() * 4).unwrap();
+            let p = GemmH {
+                y: y + 4 * pad as u64,
+                n_in: 32 * nb,
+                n_out: no,
+                rows,
+                ys: stride,
+                ..GemmH::default()
+            };
+            let mut args = [
+                &p as *const _ as *mut c_void,
+                &f as *const _ as *mut c_void,
+                &bm as *const _ as *mut c_void,
+                &bn as *const _ as *mut c_void,
+            ];
+            assert!(be.launch(k.gemmhk_fix, (blocks, bm * bn / 1024), 256, &mut args));
+            assert!(be.dtoh(&mut got, y));
+            mem_free(&be.cu, f);
+            mem_free(&be.cu, y);
+            assert!(
+                got.iter().zip(tail).all(|(&g, a)| g.to_bits() == (0.037 + a).to_bits()),
+                "{rows} × {no}"
+            );
+        }
+    }
+
     /// The ggml kernels (`inkling_cuda.cu` compiled per format): the matvec and the GEMM of every
     /// format with device kernels against the dequantized rows' products in f64.
     #[test]
