@@ -193,12 +193,32 @@ are a multiple of the attention window; here a shorter last window attends withi
 On the M3 Ultra (12 threads, `snac_24khz`, 15.6 s speech) searching each codebook in
 parallel and reusing the activation buffers reduced CPU encode / decode time from
 161 / 257 ms to 143 / 248 ms. With the bf16 decoder on Metal, times went from
-123 / 111 ms to 106 / 107 ms. The encoder uses f32 on CPU in both modes. These are
+123 / 111 ms to 106 / 107 ms. The encoder uses f32 in both modes. These are
 averages of two medians in reverse order after warm-up, excluding load and file I/O.
 Within each mode, the codes and sample bits matched the old build on 0.91, 4 and
 15.6 s inputs.
 
-Long clips on x86-64 (Threadripper 9970X, `snac_24khz`, `--device cpu --threads 16`, December
+Long clips now run in overlapping windows. Each window includes enough context for
+the convolutions and starts at a codebook and local attention boundary. Only the final
+window needs right padding. The decoder keeps the seed and absolute sample positions
+across windows. The CPU processes up to 524,288 samples at once. Metal can use up to
+four times as many to amortize GPU submissions. Under memory pressure the target
+shrinks to 131,072 samples. The returned codes and audio still grow with clip length.
+
+The same M3 Ultra on 116.7 s of speech, before and after windowing and buffer reuse,
+with peak process memory for the encode and decode run together:
+
+| Device and decoder | Encode (ms) | Decode (ms) | Peak RSS (GiB) |
+|---|---:|---:|---:|
+| CPU f32 | 1,135 → 1,052 | 2,043 → 1,867 | 10.58 → 2.13 |
+| Metal bf16 | 804 → 762 | 634 → 648 | 11.62 → 6.72 |
+
+The codes and decoded sample bits matched within each mode on 0.91, 4, 15.6,
+22.2, 66 and 116.7 s inputs. Smaller windows trade speed for memory on Metal.
+With simulated memory pressure on the 66 s clip, peak RSS dropped from 6.24 GiB
+to 0.68 GiB and encode / decode took 511 / 541 ms versus 447 / 382 ms.
+
+Before windowing, long clips on x86-64 (Threadripper 9970X, `snac_24khz`, `--device cpu --threads 16`, December
 2026, two runs alternated with the build before under the benchmark lock; the decode times are
 the whole command's, with the load and the WAV written): a 116.7 s clip decodes in 4.29 / 4.49
 s instead of 9.57 / 9.37 s and encodes in 3.02 / 2.71 s instead of 7.04 / 7.06 s, a 14.6 s one

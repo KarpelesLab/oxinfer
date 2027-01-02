@@ -23,7 +23,7 @@
 //! `lcm(vq_strides[0], attn_window_size)`, as the reference's `preprocess` does.
 //!
 //! Activations are `[time, channels]` row-major, so 1x1 convs and transposed convs are matmuls
-//! through the shared driver (`model::linear`: SIMD kernels, GPU prefill backend for bf16).
+//! through the shared driver (`model::linear`: SIMD kernels, GPU prefill backend where supported).
 //! Weights are kept in f32 (exact) or bf16 ([`SnacOptions::f32_weights`]).
 //!
 //! The noise of the noise blocks is drawn per (seed, layer, absolute time step) rather than from
@@ -37,6 +37,7 @@ use crate::quant::PageVec;
 use crate::safetensors::ModelFiles;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use std::ops::Range;
 use std::path::Path;
 
 fn d_true() -> bool {
@@ -92,6 +93,9 @@ impl SnacConfig {
         if cfg.vq_strides.is_empty() || cfg.decoder_rates.is_empty() {
             bail!("SNAC config without codebooks or decoder rates");
         }
+        if cfg.encoder_rates.contains(&0) || cfg.decoder_rates.contains(&0) {
+            bail!("SNAC encoder and decoder rates must be positive");
+        }
         // (Each codebook's rate divides the frames: 4 2 1 at 24 kHz.)
         if cfg.vq_strides.contains(&0) {
             bail!("SNAC config with a vq stride of 0 ({:?})", cfg.vq_strides);
@@ -108,6 +112,11 @@ impl SnacConfig {
     /// What [`Snac::encode`] pads its input to a multiple of: the hop times
     /// `lcm(vq_strides[0], attn_window_size)`.
     pub fn pad_multiple(&self) -> usize {
+        self.hop() * self.vq_strides[0] * self.frame_alignment()
+    }
+
+    /// Number of coarse frames in a whole number of local attention windows.
+    fn frame_alignment(&self) -> usize {
         let a = self.vq_strides[0];
         let b = self.attn_window_size.unwrap_or(1);
         let gcd = |mut x: usize, mut y: usize| {
@@ -116,8 +125,43 @@ impl SnacConfig {
             }
             x
         };
-        self.hop() * (a / gcd(a, b) * b)
+        b / gcd(a, b)
     }
+
+    /// Split only between both codebook and attention windows. Each pass
+    /// sees enough of its neighbours for the same convolution inputs and
+    /// rotary positions as a single pass. Keep equal lengths where possible
+    /// so the large scratch buffers can be reused, including on the last pass.
+    fn windows(&self, n: usize, spf: usize, context: usize, samples: usize) -> Option<impl Iterator<Item = Window>> {
+        let s0 = self.vq_strides[0];
+        let align = self.frame_alignment();
+        let limit = samples / spf / align * align;
+        let halo = context.max(crate::kernels::TN.div_ceil(s0)).next_multiple_of(align);
+        if n <= limit || limit <= 2 * halo || self.vq_strides.iter().any(|&s| !s0.is_multiple_of(s)) {
+            return None;
+        }
+        let count = (n - 2 * halo).div_ceil(limit - 2 * halo);
+        let step = (n - 2 * halo).div_ceil(count).next_multiple_of(align);
+        let width = step + 2 * halo;
+        // Decode may end with a partial attention window. Keep it partial.
+        let last = (n - width).next_multiple_of(align);
+        Some((0..count).map(move |i| {
+            let start = (i * step).min(last);
+            let first = if i == 0 { 0 } else { i * step + halo };
+            let end = if i + 1 == count { n } else { (i + 1) * step + halo };
+            Window {
+                read: start..(start + width).min(n),
+                keep: first - start..end - start,
+            }
+        }))
+    }
+}
+
+struct Window {
+    /// Coarse frames in the clip, including the context on either side.
+    read: Range<usize>,
+    /// Coarse frames to keep, relative to `read`.
+    keep: Range<usize>,
 }
 
 /// Whether `dir` holds a SNAC checkpoint (`config.json` with SNAC's fields).
@@ -211,6 +255,10 @@ fn seg_of(off: &[usize], ti: usize) -> usize {
 }
 
 impl Depthwise {
+    fn radius(&self) -> usize {
+        self.k / 2 * self.dilation
+    }
+
     fn forward(&self, x: &[f32], t: usize) -> Vec<f32> {
         self.forward_segs(x, &[0, t], None)
     }
@@ -413,21 +461,24 @@ impl Block {
         for_rows(&mut y, co, |row, out| {
             let sg = seg_of(&out_off, row);
             let (o, base, n) = (row - out_off[sg], off[sg], off[sg + 1] - off[sg]);
-            out.copy_from_slice(&self.up_bias);
+            // A kernel of 2*stride has two taps for each phase. At a
+            // clip boundary only the first or last input contributes.
             let q = o + p;
-            let i_hi = (q / s).min(n - 1);
-            let i_lo = (q + 1).saturating_sub(k).div_ceil(s);
-            for i in i_lo..=i_hi {
-                let tap = q - i * s;
-                if tap >= k {
-                    continue;
+            let i = q / s;
+            let hi = ((base + i) * k + q % s) * co;
+            if i == 0 || i == n {
+                let r = if i == 0 { hi } else { hi - s * co };
+                for ((v, &b), &a) in out.iter_mut().zip(&self.up_bias).zip(&taps[r..]) {
+                    *v = b + a;
                 }
-                let r = (base + i) * k * co + tap * co;
-                for (v, &a) in out.iter_mut().zip(&taps[r..r + co]) {
-                    *v += a;
+            } else {
+                let lo = hi - s * co;
+                for (((v, &b), &a), &d) in out.iter_mut().zip(&self.up_bias).zip(&taps[lo..]).zip(&taps[hi..]) {
+                    *v = b + a + d;
                 }
             }
         });
+        recycle(taps);
         if let Some(nm) = &self.noise
             && noise.iter().any(|n| *n != Noise::Off)
         {
@@ -440,8 +491,8 @@ impl Block {
                     *v += n * l;
                 }
             });
+            recycle(lin);
         }
-        recycle(taps);
         for r in &self.res {
             r.forward_segs(&mut y, &out_off);
         }
@@ -625,15 +676,19 @@ impl StridedConv {
     fn forward(&self, x: &[f32], t: usize) -> (Vec<f32>, usize) {
         let (s, k, p, ci) = (self.stride, self.kernel, self.pad, self.c_in);
         let t_out = (t + 2 * p - k) / s + 1;
-        let mut cols = vec![0f32; t_out * k * ci];
+        let mut cols = scratch(t_out * k * ci);
         for_rows(&mut cols, k * ci, |o, row| {
             // Valid taps form a contiguous run of channel rows.
             let left = p.saturating_sub(o * s);
             let start = (o * s).saturating_sub(p);
             let n = (k - left).min(t - start);
+            row[..left * ci].fill(0.);
             row[left * ci..(left + n) * ci].copy_from_slice(&x[start * ci..(start + n) * ci]);
+            row[(left + n) * ci..].fill(0.);
         });
-        (self.w.forward(&cols, t_out), t_out)
+        let y = self.w.forward(&cols, t_out);
+        recycle(cols);
+        (y, t_out)
     }
 }
 
@@ -777,12 +832,23 @@ impl Encoder {
         })
     }
 
+    /// Work back from a latent interval to its input, in samples.
+    fn context(&self) -> usize {
+        let mut r = self.conv_out.radius() + self.attn.as_ref().map_or(0, |a| a.window - 1);
+        for b in self.blocks.iter().rev() {
+            let d = &b.down;
+            r = r * d.stride + d.pad.max(d.kernel - d.stride - d.pad);
+            r += b.res.iter().map(|u| u.conv.radius()).sum::<usize>();
+        }
+        r + self.conv_in_k / 2
+    }
+
     /// The latent `[t, latent]` of `audio` (its length a multiple of the hop).
     fn latent(&self, audio: &[f32]) -> (Vec<f32>, usize) {
         let (c, k) = (self.conv_in_b.len(), self.conv_in_k);
         let half = (k - 1) / 2;
         let mut t = audio.len();
-        let mut x = vec![0f32; t * c];
+        let mut x = scratch(t * c);
         for_rows(&mut x, c, |ti, out| {
             out.copy_from_slice(&self.conv_in_b);
             for j in 0..k {
@@ -801,12 +867,16 @@ impl Encoder {
                 r.forward(&mut x, t);
             }
             b.snake.inplace(&mut x);
-            (x, t) = b.down.forward(&x, t);
+            let (out, steps) = b.down.forward(&x, t);
+            recycle(x);
+            (x, t) = (out, steps);
         }
         if let Some(a) = &self.attn {
             a.forward(&mut x, t);
         }
-        (self.conv_out.forward(&x, t), t)
+        let z = self.conv_out.forward(&x, t);
+        recycle(x);
+        (z, t)
     }
 }
 
@@ -1059,6 +1129,26 @@ impl Snac {
         self.encoder.is_some()
     }
 
+    /// The large Metal passes amortize a submission per projection. On
+    /// CPU the smaller windows are faster at 24 kHz. Ask about memory only
+    /// on long clips, never in the streaming decoder's short-window loop.
+    fn sample_limit(&self, samples: usize) -> usize {
+        if samples <= MIN_WINDOW {
+            return BATCH_SAMPLES;
+        }
+        let room = crate::platform::free_memory()
+            .into_iter()
+            .chain(crate::platform::process_available_memory())
+            .min();
+        let Some(free) = room else { return BATCH_SAMPLES };
+        if crate::platform::memory_pressure().is_some_and(|v| v >= 2) {
+            return MIN_WINDOW;
+        }
+        let metal = crate::gpu::active().is_some_and(|g| g.name() == "metal");
+        let channels = self.snake_out.alpha.len().max(self.cfg.encoder_dim);
+        window_limit(channels, metal, free.saturating_sub(crate::platform::memory_reserve()))
+    }
+
     /// Encodes mono samples at [`Snac::sample_rate`] (in [-1, 1]) to codes, as the reference's
     /// `SNAC.encode`: the input is right-padded with zeros to a multiple of
     /// [`SnacConfig::pad_multiple`], then codebook `i` holds `n * vq_strides[0] / vq_strides[i]`
@@ -1071,10 +1161,41 @@ impl Snac {
         if samples.is_empty() {
             return Ok(vec![Vec::new(); cfg.vq_strides.len()]);
         }
-        let m = cfg.pad_multiple();
-        let mut audio = samples.to_vec();
-        audio.resize(samples.len().div_ceil(m) * m, 0.0);
-        let (z, t) = enc.latent(&audio);
+        let len = samples.len().next_multiple_of(cfg.pad_multiple());
+        // Only copy the window that needs the right-hand padding.
+        let encode = |range: Range<usize>| {
+            if range.end <= samples.len() {
+                self.encode_chunk(enc, &samples[range])
+            } else {
+                let mut padded = Vec::with_capacity(range.len());
+                padded.extend_from_slice(&samples[range.start..]);
+                padded.resize(range.len(), 0.);
+                self.encode_chunk(enc, &padded)
+            }
+        };
+        let s0 = cfg.vq_strides[0];
+        let spf = cfg.hop() * s0;
+        let limit = self.sample_limit(len);
+        if len > limit
+            && !cfg.encoder_rates.contains(&1)
+            && let Some(windows) = cfg.windows(len / spf, spf, enc.context().div_ceil(spf), limit)
+        {
+            let mut out = vec![Vec::new(); cfg.vq_strides.len()];
+            for Window { read, keep } in windows {
+                let part = encode(read.start * spf..read.end * spf);
+                for ((dst, codes), &s) in out.iter_mut().zip(part).zip(&cfg.vq_strides) {
+                    let rate = s0 / s;
+                    dst.extend_from_slice(&codes[keep.start * rate..keep.end * rate]);
+                }
+            }
+            return Ok(out);
+        }
+        Ok(encode(0..len))
+    }
+
+    fn encode_chunk(&self, enc: &Encoder, audio: &[f32]) -> Vec<Vec<u32>> {
+        let cfg = &self.cfg;
+        let (z, t) = enc.latent(audio);
         let latent = cfg.latent_dim();
         let d = cfg.codebook_dim;
         let mut residual = z;
@@ -1112,7 +1233,7 @@ impl Snac {
             });
             codes.push(idx);
         }
-        Ok(codes)
+        codes
     }
 
     /// Decodes `n` coarse frames: `codes[i]` holds `n * vq_strides[0] / vq_strides[i]` codes of
@@ -1151,19 +1272,50 @@ impl Snac {
             }
         }
         let spf = self.samples_per_frame();
-        // A long clip's layers are hundreds of megabytes each (34 s: 820k steps of 64 to 512
-        // channels): kept and reused through the pass, where each was mapped, faulted in page
-        // by page and unmapped (a third of the threads' time in the kernel on a two-minute clip).
-        let _scratch = ScratchScope::open();
+        let total = jobs.iter().fold(0usize, |sum, job| sum.saturating_add(job.codes[0].len()));
+        let limit = self.sample_limit(total.saturating_mul(spf));
         // A clip of fewer latent steps than a GEMM tile is a pass of its own: alone its first
         // matmuls take the few-row kernels, whose bits (bf16 weights) are not the GEMM's.
         let small = |j: &DecodeJob| j.codes[0].len() * s0 < crate::kernels::TN;
         let mut out = Vec::with_capacity(jobs.len());
         let mut i = 0;
         while i < jobs.len() {
+            // Reuse scratch buffers between layers and overlapping windows
+            // without holding on to the sizes of every preceding clip.
+            let _scratch = ScratchScope::open();
             let mut samples = jobs[i].codes[0].len() * spf;
+            if samples > limit
+                && let Some(windows) = cfg.windows(jobs[i].codes[0].len(), spf, self.decode_context(), limit)
+            {
+                let job = jobs[i];
+                let mut audio = Vec::with_capacity(samples);
+                for Window { read, keep } in windows {
+                    let codes = job
+                        .codes
+                        .iter()
+                        .zip(&cfg.vq_strides)
+                        .map(|(c, &s)| {
+                            let rate = s0 / s;
+                            &c[read.start * rate..read.end * rate]
+                        })
+                        .collect::<Vec<_>>();
+                    let part = self.decode_group(&[DecodeJob {
+                        codes: &codes,
+                        frame0: job.frame0 + read.start,
+                        noise: job.noise,
+                    }]);
+                    audio.extend_from_slice(&part[0][keep.start * spf..keep.end * spf]);
+                }
+                out.push(audio);
+                i += 1;
+                continue;
+            }
             let mut j = i + 1;
-            while j < jobs.len() && !small(&jobs[i]) && !small(&jobs[j]) && samples + jobs[j].codes[0].len() * spf <= BATCH_SAMPLES {
+            while j < jobs.len()
+                && !small(&jobs[i])
+                && !small(&jobs[j])
+                && samples + jobs[j].codes[0].len() * spf <= limit.min(BATCH_SAMPLES)
+            {
                 samples += jobs[j].codes[0].len() * spf;
                 j += 1;
             }
@@ -1171,6 +1323,18 @@ impl Snac {
             i = j;
         }
         Ok(out)
+    }
+
+    /// Work back through the residual and transposed convolutions to the
+    /// number of coarse frames needed beyond each end of the output.
+    fn decode_context(&self) -> usize {
+        let mut r = self.conv_out_k / 2;
+        for b in self.blocks.iter().rev() {
+            r += b.res.iter().map(|u| u.conv.radius()).sum::<usize>();
+            r = (r + b.pad.max(b.kernel - 1 - b.pad)).div_ceil(b.stride);
+        }
+        r += self.attn.as_ref().map_or(0, |a| a.window - 1) + self.conv_in.radius();
+        r.div_ceil(self.cfg.vq_strides[0])
     }
 
     /// The validated clips `jobs` in one pass.
@@ -1260,9 +1424,23 @@ pub struct DecodeJob<'a> {
     pub noise: Noise,
 }
 
-/// Output samples [`Snac::decode_batch`] decodes in one pass (about 22 s at 24 kHz: the widest
-/// layer then holds 130 MB per activation); a longer clip is a pass of its own.
+/// Target samples per batch (about 22 s at 24 kHz). A single long clip
+/// uses overlapping windows, up to four times larger on Metal with enough
+/// memory. Low memory can reduce both the batch and window size.
 pub const BATCH_SAMPLES: usize = 1 << 19;
+const MIN_WINDOW: usize = BATCH_SAMPLES / 4;
+
+// A 24 kHz pass peaks near 4 KiB per sample. Estimate 20 full-rate
+// f32 activations (5 KiB with 64 channels). Use at most a quarter
+// of the headroom for these, down to the minimum useful window size.
+fn window_limit(channels: usize, metal: bool, headroom: u64) -> usize {
+    let mut limit = if metal { 4 * BATCH_SAMPLES } else { BATCH_SAMPLES };
+    let bytes = (channels as u64).saturating_mul(20 * size_of::<f32>() as u64);
+    while limit > MIN_WINDOW && (limit as u64).saturating_mul(bytes) > headroom / 4 {
+        limit /= 2;
+    }
+    limit
+}
 
 #[doc(hidden)]
 #[path = "snac_tiny.rs"]
@@ -1363,6 +1541,47 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn window_size_tracks_device_and_headroom() {
+        assert_eq!(window_limit(64, true, 64 << 30), BATCH_SAMPLES * 4);
+        assert_eq!(window_limit(64, true, 24 << 30), BATCH_SAMPLES * 2);
+        assert_eq!(window_limit(96, true, 24 << 30), BATCH_SAMPLES);
+        assert_eq!(window_limit(64, false, 64 << 30), BATCH_SAMPLES);
+        assert_eq!(window_limit(64, false, 6 << 30), BATCH_SAMPLES / 2);
+        assert_eq!(window_limit(64, false, 0), MIN_WINDOW);
+    }
+
+    // The last local attention window is partial on decode. Noise must
+    // keep its absolute position even when the clip itself is a window.
+    #[test]
+    fn windowed_codec_matches_full_pass() -> Result<()> {
+        crate::pool::init(3);
+        let dir = crate::testdir::TestDir::new("snac-windowed");
+        tiny::write_model(&dir, true);
+        let codec = Snac::load(&dir, &SnacOptions::default())?;
+        let frames = BATCH_SAMPLES / codec.samples_per_frame() + 3;
+        let mut pcm: Vec<_> = (0..frames * codec.samples_per_frame() - 17)
+            .map(|i| ((i * 93 % 137) as f32 - 68.) / 68.)
+            .collect();
+        let codes = codec.encode(&pcm)?;
+        pcm.resize(pcm.len().next_multiple_of(codec.cfg.pad_multiple()), 0.);
+        let enc = codec.encoder.as_ref().unwrap();
+        assert_eq!(codes, codec.encode_chunk(enc, &pcm));
+        assert!(codes[0].windows(2).any(|a| a[0] != a[1]));
+        let codes = codes.iter().enumerate().map(|(i, row)| &row[..frames << i]).collect::<Vec<_>>();
+        let job = DecodeJob {
+            codes: &codes,
+            frame0: 7,
+            noise: Noise::Seeded(17),
+        };
+        let expected = codec.decode_group(&[job]).pop().unwrap();
+        let got = codec.decode_at(job.codes, job.frame0, job.noise)?;
+        assert_eq!(got.len(), expected.len());
+        let mismatch = got.iter().zip(expected).position(|(x, y)| x.to_bits() != y.to_bits());
+        assert_eq!(mismatch, None);
+        Ok(())
+    }
+
     /// The rows compiled at the CPU's vector width give the bits of the plain loops.
     #[test]
     fn wide_rows_match_plain_loops() {
@@ -1432,6 +1651,26 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!((cfg44.hop(), cfg44.pad_multiple()), (384, 384 * 32));
+        for cfg in [cfg24, cfg44] {
+            let s0 = cfg.vq_strides[0];
+            let spf = cfg.hop() * s0;
+            let align = cfg.frame_alignment();
+            let limit = BATCH_SAMPLES / spf;
+            let context = 7;
+            for n in limit + 1..=4 * limit {
+                let mut start = 0;
+                for Window { read, keep } in cfg.windows(n, spf, context, BATCH_SAMPLES).unwrap() {
+                    assert!(read.len() <= limit && read.end <= n);
+                    assert!(read.start.is_multiple_of(align));
+                    assert!(read.end == n || read.end.is_multiple_of(align));
+                    assert!(read.start == 0 || keep.start >= context);
+                    assert!(read.end == n || read.len() - keep.end >= context);
+                    assert_eq!(read.start + keep.start, start);
+                    start += keep.len();
+                }
+                assert_eq!(start, n);
+            }
+        }
     }
 
     #[test]
