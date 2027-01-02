@@ -1,4 +1,4 @@
-# Vulkan generation on dense models
+# Vulkan generation
 
 With `--device vulkan`, discrete GPUs and the NVIDIA GB10 automatically try
 whole-token decode steps on supported resident dense models. Each step
@@ -9,6 +9,58 @@ uploads weights and builds the device cache.
 Set `OXINFER_VULKAN_PLAN=0` for individual matrix products or
 `OXINFER_VULKAN_PLAN=1` to try whole steps even on a short job or another
 device. See [Vulkan](platforms.md#vulkan) for eligibility, fallback and memory use.
+
+## Routed GGUF models
+
+With resident GGUF weights, discrete GPUs and the NVIDIA GB10 try to
+upload each layer's expert projections once. The CPU chooses experts.
+One Vulkan submission computes the selected gate and up products, the
+activation, down products and weighted sum. Longer prompts can group
+tokens by expert in tiles of 32 tokens and 64 output rows. Short or
+sparse batches use matrix-vector products instead.
+
+Each projection bank must fit in a single device buffer. A layer that
+doesn't fit keeps the host path. The CPU copy remains mapped. Inspect
+the expert submission count with `--profile`. See
+[platforms](platforms.md#vulkan) for limits and overrides.
+
+On a shared RTX 5080 with ten host threads, MiniCPM5-15B-A2.5B Q4_K_M
+gave the following median tokens/s with and without resident experts.
+Both runs used the previous minimum of 2,097,152 elements for individual
+matrix-vector products to isolate the effect of expert residency.
+Each configuration ran twice, in opposite order, with three repetitions
+at each length and 48 greedy decode steps.
+
+| Prompt tokens | Prompt off | Prompt on | Decode off | Decode on |
+|---:|---:|---:|---:|---:|
+| 16 | 72 | 219 | 28.2 | 73.9 |
+| 32 | 121 | 316 | 31.1 | 72.4 |
+| 128 | 245 | 585 | 29.3 | 67.7 |
+| 512 | 349 | 709 | 26.2 | 57.4 |
+
+The new discrete GPU minimum of 524,288 elements keeps smaller
+projections on the device too. In a separate run with 1,536 fixed input
+tokens and a CPU f32 reference at every 16th token, this improved both
+speed and agreement. The host path used one activation plane. Results
+are repeatable within a setting but can differ across settings.
+
+| Expert banks | Minimum elements | Decode tokens/s | Mean KL divergence | Top token matches |
+|---|---:|---:|---:|---:|
+| Off | 2,097,152 | 29.6 | 0.006209 | 92/96 |
+| On | 2,097,152 | 47.1 | 0.006727 | 89/96 |
+| On | 524,288 | 55.8 | 0.000233 | 94/96 |
+
+To measure throughput and compare distributions on a local file, run
+
+```sh
+for banks in 0 1 1 0; do
+  OXINFER_VULKAN_MOE=$banks OXINFER_VULKAN_GEMV_MIN=2097152 \
+    PASS_PROMPT=1 PASS_DEVICE=vulkan PASS_CHUNK=512 PASS_DECODE=48 \
+    cargo run --profile ci --features gpu --example pass_bench -- "$MODEL" 10 16,32,128,512 3
+done
+OXINFER_ACT_PLANES=1 cargo run --profile ci --features gpu --example decode_kl -- \
+  "$MODEL" tools/bench/corpus.txt 1536 --step 16 --device vulkan --gpu-prompt
+```
 
 ## GGUF shader specialization
 
