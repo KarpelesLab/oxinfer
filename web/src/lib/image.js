@@ -133,7 +133,7 @@ export function imageFeatures(model) {
 function details(item, fallbackSeed) {
   const seed = item.seed_str ?? (item.seed === undefined ? fallbackSeed : Number.isSafeInteger(item.seed) ? String(item.seed) : null);
   return {
-    seed, node: item.node, nodeId: item.node_id, steps: item.steps, stepUnit: item.step_unit,
+    seed, batchSeed: item.batch_seed, node: item.node, nodeId: item.node_id, steps: item.steps, stepUnit: item.step_unit,
     requestedSteps: item.requested_steps, elapsed: item.elapsed_seconds, generation: item.generation_seconds,
     caption: item.caption, loras: item.loras, sampler: item.sampler, promptSyntax: item.prompt_syntax,
     guidance: item.guidance, imageGuidance: item.image_guidance, strength: item.strength,

@@ -35,8 +35,10 @@ async function smoke(page, url) {
         }));
         return route.fulfill({ contentType: 'text/event-stream', body: rows.map(r => 'data: ' + JSON.stringify(r) + '\n\n').join('') });
       }
-      const reply = { type: 'image_edit.completed', b64_json: source, seed: 24 };
-      return route.fulfill({ contentType: 'text/event-stream', body: 'data: ' + JSON.stringify(reply) + '\n\n' });
+      const rows = Array.from({ length: Number(edits.at(-1).get('n') || 1) }, (_, i) => ({
+        type: 'image_edit.completed', image_index: i, b64_json: source, seed: i + 24,
+      }));
+      return route.fulfill({ contentType: 'text/event-stream', body: rows.map(r => 'data: ' + JSON.stringify(r) + '\n\n').join('') });
     }
     errors.push(pathname);
     return route.fulfill({ json: {} });
@@ -118,13 +120,31 @@ async function smoke(page, url) {
   assert.deepEqual(Buffer.from(await edits[0].get('mask').arrayBuffer()), Buffer.from(urlBefore.split(',')[1], 'base64'));
   await button('Remove mask').click();
   assert(await button('Edit').isDisabled());
+  await page.getByLabel('Image description').fill('Keep my draft');
+  await Promise.all([page.waitForResponse('**/v1/images/edits'), button('Run again').click()]);
+  assert.equal(edits[1].get('prompt'), 'test');
+  assert.equal(edits[1].get('seed'), edits[0].get('seed'));
+  assert.deepEqual(Buffer.from(await edits[1].get('mask').arrayBuffer()), Buffer.from(urlBefore.split(',')[1], 'base64'));
+  assert.equal(await page.getByLabel('Image description').inputValue(), 'Keep my draft');
+  assert.equal(await button('Remove mask').count(), 0);
+  // Byte-identical batch members can have different seeds and positions.
+  await button('Draw mask').click();
+  await layer.tap();
+  await button('Apply mask').click();
+  await dialog.waitFor({ state: 'hidden' });
+  await button('Refine mask').waitFor();
+  await page.getByLabel('Image count').fill('2');
+  await button('Edit').click();
+  await button('Image 2').click();
+  assert.equal(await button('Image 1').getAttribute('aria-pressed'), 'false');
+  await page.getByText('Seed 25', { exact: true }).waitFor();
   // A decomposition can be adjusted and re-used locally without inference.
   await page.locator('aside select').first().selectOption('layers');
   await page.getByLabel('Layers', { exact: true }).fill('2');
   await button('Separate layers').click();
   const panel = page.getByRole('region', { name: 'Image layers' });
   await panel.waitFor();
-  assert.equal(edits[1].get('layers'), '2');
+  assert.equal(edits[3].get('layers'), '2');
   const order = () => panel.locator('.layers img').evaluateAll(images => images.map(im => im.alt));
   assert.deepEqual(await order(), ['Layer 0', 'Layer 1']);
   await button('Move layer 0 forward').click();
@@ -153,7 +173,7 @@ async function smoke(page, url) {
   assert.deepEqual(await order(), ['Layer 0', 'Layer 1']);
   assert(await visible(0).isChecked());
   assert.equal(await opacity(1).inputValue(), '100');
-  assert.equal(edits.length, 2);
+  assert.equal(edits.length, 4);
   await page.setViewportSize({ width: 340, height: 720 });
   assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   assert.deepEqual(errors, []);

@@ -13,7 +13,7 @@ import { validSeed as validImageSeed } from '../lib/seed.js';
 import { HttpImage, WasmImage, imageFeatures, imageSize, sizeFields, wasmImageOptions } from '../lib/image.js';
 import { store, modelsOf } from '../lib/native.js';
 import { expired, linkExpired } from '../lib/files.js';
-import { addImageResult, initialLayout, refreshImageLinks, resultFile } from '../lib/imageHistory.js';
+import { addImageResult, imageReplay, initialLayout, refreshImageLinks, resultFile } from '../lib/imageHistory.js';
 import CopyText from './CopyText.vue';
 import ImageOptions from './ImageOptions.vue';
 import SdxlSizeHints from './SdxlSizeHints.vue';
@@ -89,17 +89,36 @@ const randomSeed = ref(params.get('seed') === null);
 const step = reactive({ i: 0, n: 0 });
 const result = ref(null);
 const recent = ref([]);
-const comparing = ref(null);
+const comparisonId = ref('');
 const split = ref(50);
-const compareOptions = computed(() => result.value?.url ? recent.value.filter(item =>
-  item !== result.value && item.url && item.width === result.value.width && item.height === result.value.height) : []);
+const compareOptions = computed(() => {
+  const selected = result.value;
+  if (!selected?.url) return [];
+  const sameSize = recent.value.filter(item => item !== selected && item.url
+    && item.width === selected.width && item.height === selected.height);
+  for (const [i, image] of selected.batch?.entries() || []) {
+    if (i !== (selected.batchIndex ?? 0)) sameSize.push({ ...image, id: selected.id + '.' + (i + 1), model: selected.model, parent: selected });
+  }
+  return sameSize;
+});
+const comparing = computed(() => compareOptions.value.find(item => String(item.id) === comparisonId.value));
+const selectedLabel = computed(() => {
+  const item = result.value;
+  if (!item?.batch) return item?.id;
+  return item.id + '.' + (1 + (item.batchIndex ?? 0));
+});
+function selectBatch(i) {
+  const entry = result.value;
+  if (comparisonId.value === entry.id + '.' + (i + 1)) comparisonId.value = '';
+  Object.assign(entry, entry.batch[i], { batchIndex: i });
+}
 const resultError = ref('');
 let serial = 0;
 const links = new AbortController();
 onBeforeUnmount(() => links.abort());
 onActivated(() => {
   if (result.value) renew(result.value);
-  if (comparing.value) renew(comparing.value);
+  if (comparing.value && !comparing.value.parent) renew(comparing.value);
 });
 
 async function renew(entry) {
@@ -114,7 +133,7 @@ async function renew(entry) {
 
 function showResult(item) {
   result.value = item;
-  comparing.value = null;
+  comparisonId.value = '';
   resultError.value = '';
   if (item?.layers && !item.layout) item.layout = initialLayout(item.layers);
   if (item) renew(item);
@@ -126,8 +145,8 @@ function dismissResult() {
 function compareWith(e) {
   resultError.value = '';
   split.value = 50;
-  comparing.value = compareOptions.value.find(item => item.id === Number(e.target.value)) || null;
-  if (comparing.value) renew(comparing.value);
+  comparisonId.value = e.target.value;
+  if (comparing.value) renew(comparing.value.parent || comparing.value);
 }
 
 async function checkDownload(event, url) {
@@ -499,10 +518,25 @@ const runSteps = computed(() =>
   props.native || !(editing.value && usesStrength.value && strength.value < 1) ? steps.value : Math.max(steps.value, Math.ceil(1 / strength.value - 1e-4)),
 );
 
-async function generate() {
-  if (!ready.value) return;
+async function generate(previous = null) {
   const active = session.value;
-  if (masked.value) {
+  const source = current.value?.source;
+  if (previous) {
+    if (!active || busy.value || reading.value || previous !== result.value || previous.model !== nativeModel.value) return;
+    if (previous.source && source !== previous.source) {
+      error.value = 'The model source changed. Review the settings and submit a new request.';
+      return;
+    }
+    if (previous.replay.expires && previous.replay.expires * 1000 <= Date.now()) {
+      error.value = 'An input file expired. Choose the input again before generating.';
+      return;
+    }
+    if (previous.replay.request.loras?.some(l => !features.value.loraIds.includes(l.id))) {
+      error.value = 'This model no longer offers all the original LoRAs.';
+      return;
+    }
+  } else if (!ready.value) return;
+  if (!previous && masked.value) {
     const { width, height } = inputImg.value;
     if (width !== 2 * height || height < 64 || height > 2048 || height % 16) {
       error.value = 'Use a 2:1 panorama with a height of 64 to 2048 pixels, divisible by 16.';
@@ -515,9 +549,9 @@ async function generate() {
   }
   error.value = '';
   phase.value = 'generating';
-  if (randomSeed.value) seed.value = String(Math.floor(Math.random() * 2 ** 31));
+  if (!previous && randomSeed.value) seed.value = String(Math.floor(Math.random() * 2 ** 31));
   const requestedSeed = props.native ? seed.value : Number(seed.value);
-  const description = features.value.upscale ? '' : promptText.value;
+  const description = previous ? previous.description : features.value.upscale ? '' : promptText.value;
   Object.assign(step, { i: 0, n: props.native ? 0 : runSteps.value });
   nativeStage.value = null;
   if (!props.native) {
@@ -530,38 +564,40 @@ async function generate() {
     // panorama size even though the request uses the image edits endpoint.
     const custom = props.native && !world.value && size.value === -1;
     const height = world.value && !masked.value ? worldHeight.value : editing.value ? 0 : custom ? customHeight.value : size.value;
+    const input = previous?.replay.request ?? {
+      prompt: description,
+      layers: layered.value ? layerCount.value : null,
+      resolution: resolution.value,
+      scale: features.value.upscale ? scale.value : null,
+      negative: negative.value,
+      steps: props.native && steps.value === '' ? null : runSteps.value,
+      guidance: props.native && guidance.value === '' ? null : guidance.value,
+      seed: features.value.upscale ? null : requestedSeed,
+      n: layered.value || features.value.upscale ? 1 : count.value,
+      options: options.value,
+      loras: loras.value,
+      control: type.value ? control.value : null,
+      extraControls: type.value === 'controlnet' ? extraControls.value : [],
+      controlScale: type.value === 'controlnet' ? controlScale.value : null,
+      controlStart: type.value === 'controlnet' ? controlStart.value : null,
+      controlEnd: type.value === 'controlnet' ? controlEnd.value : null,
+      controlMask: type.value === 'controlnet' ? controlMask.value : null,
+      references: extraSources.value ? references.value : [],
+      width: world.value ? 2 * height : custom ? customWidth.value : height,
+      height,
+      trueCfg: world.value ? trueCfg.value : null,
+      image: editing.value ? inputImg.value : null,
+      mask: usesMask.value ? maskImg.value : null,
+      strength: world.value ? 1 : usesStrength.value && !references.value.length ? strength.value : null,
+      ...(!props.native && {
+        sampler: sampler.value,
+        promptSyntax: promptSyntax.value,
+        imageGuidance: usesImageGuidance.value ? imageGuidance.value : undefined,
+      }),
+    };
+    const replay = props.native ? previous?.replay || imageReplay(input) : null;
     const img = await active.generate(
-      {
-        prompt: description,
-        layers: layered.value ? layerCount.value : null,
-        resolution: resolution.value,
-        scale: features.value.upscale ? scale.value : null,
-        negative: negative.value,
-        steps: props.native && steps.value === '' ? null : runSteps.value,
-        guidance: props.native && guidance.value === '' ? null : guidance.value,
-        seed: features.value.upscale ? null : requestedSeed,
-        n: layered.value || features.value.upscale ? 1 : count.value,
-        options: options.value,
-        loras: loras.value,
-        control: type.value ? control.value : null,
-        extraControls: type.value === 'controlnet' ? extraControls.value : [],
-        controlScale: type.value === 'controlnet' ? controlScale.value : null,
-        controlStart: type.value === 'controlnet' ? controlStart.value : null,
-        controlEnd: type.value === 'controlnet' ? controlEnd.value : null,
-        controlMask: type.value === 'controlnet' ? controlMask.value : null,
-        references: extraSources.value ? references.value : [],
-        width: world.value ? 2 * height : custom ? customWidth.value : height,
-        height,
-        trueCfg: world.value ? trueCfg.value : null,
-        image: editing.value ? inputImg.value : null,
-        mask: usesMask.value ? maskImg.value : null,
-        strength: world.value ? 1 : usesStrength.value && !references.value.length ? strength.value : null,
-        ...(!props.native && {
-          sampler: sampler.value,
-          promptSyntax: promptSyntax.value,
-          imageGuidance: usesImageGuidance.value ? imageGuidance.value : undefined,
-        }),
-      },
+      replay?.request || input,
       (i, n) => {
         nativeStage.value = null;
         Object.assign(step, { i, n });
@@ -571,7 +607,7 @@ async function generate() {
     const secs = (performance.now() - t0) / 1e3;
     if (session.value !== active) return;
     if (props.native) {
-      recent.value = addImageResult(recent.value, { ...img, id: ++serial, model: nativeModel.value, secs, description });
+      recent.value = addImageResult(recent.value, { ...img, id: ++serial, model: nativeModel.value, source, secs, description, replay });
       showResult(recent.value[0]);
     } else {
       draw(img);
@@ -868,8 +904,8 @@ onMounted(async () => {
 
     <section class="canvas-pane" aria-label="Image">
       <div class="stage">
-        <div v-if="native && recent.length > 1" class="history">
-          <label>Recent results
+        <div v-if="native && (recent.length > 1 || compareOptions.length)" class="history">
+          <label v-if="recent.length > 1">Recent results
             <select class="field" aria-label="Recent results" :disabled="busy" :value="result.id"
               @change="showResult(recent.find(item => item.id === Number($event.target.value)))">
               <option v-for="item in recent" :key="item.id" :value="item.id">
@@ -885,7 +921,7 @@ onMounted(async () => {
               </option>
             </select>
           </label>
-          <button type="button" class="link" :disabled="busy" @click="comparing = null; recent = [result]">Keep only this result</button>
+          <button v-if="recent.length > 1" type="button" class="link" :disabled="busy" @click="comparisonId = ''; recent = [result]">Keep only this result</button>
         </div>
         <p v-if="resultError" role="alert" class="error">{{ resultError }}</p>
         <canvas v-if="!native" v-show="result" ref="canvas" class="picture" :aria-label="result ? `Generated image: ${result.description}` : ''"></canvas>
@@ -901,8 +937,8 @@ onMounted(async () => {
           <div v-if="comparing" class="wipe">
             <span>#{{ comparing.id }}</span>
             <input v-model.number="split" type="range" min="0" max="100" aria-label="Image comparison"
-              :aria-valuetext="`${split}% of result ${comparing.id}, ${100 - split}% of result ${result.id}`" />
-            <span>#{{ result.id }}</span>
+              :aria-valuetext="`${split}% of result ${comparing.id}, ${100 - split}% of result ${selectedLabel}`" />
+            <span>#{{ selectedLabel }}</span>
           </div>
         </template>
         <ImageLayers v-else-if="result?.layers" :key="result.id" :entry="result" v-model:layout="result.layout"
@@ -918,8 +954,12 @@ onMounted(async () => {
         <p v-if="phase === 'generating'" class="working" role="status">
           {{ native ? nativeLine : step.i < step.n ? `Denoising, step ${step.i + 1} of ${step.n}…` : 'Decoding the image…' }}
         </p>
-        <div v-if="result?.batch" class="row-actions wrap">
-          <button v-for="(item, i) in result.batch" :key="i" type="button" class="quiet" :disabled="busy || reading" :aria-pressed="item.url === result.url" @click="Object.assign(result, item)">Image {{ i + 1 }}</button>
+        <div v-if="result?.batch" class="batch" role="group" aria-label="Image batch">
+          <button v-for="(item, i) in result.batch" :key="i" type="button" class="quiet" :disabled="busy || reading"
+            :aria-pressed="i === (result.batchIndex ?? 0)" :title="item.seed == null ? '' : 'Seed ' + item.seed" @click="selectBatch(i)">
+            <img :src="item.url" class="checker" loading="lazy" alt="" />
+            Image {{ i + 1 }}
+          </button>
         </div>
         <div v-if="result && phase !== 'generating'" class="meta">
           <span>{{ result.width }} × {{ result.height }}</span>
@@ -939,7 +979,7 @@ onMounted(async () => {
           <span v-if="result.generation != null">{{ result.generation.toFixed(2) }} s generating</span>
           <span v-if="result.elapsed != null">{{ result.elapsed.toFixed(2) }} s on server</span>
           <span v-else>{{ result.secs.toFixed(1) }} s</span>
-          <span v-if="result.seed != null">Seed {{ result.seed }}</span>
+          <span v-if="result.seed != null">{{ result.batchSeed && result.batch ? 'Batch seed' : 'Seed' }} {{ result.seed }}</span>
           <span v-for="lora in result.loras" :key="lora.id">LoRA {{ lora.id }} × {{ lora.scale }}</span>
           <button v-if="native && result.loras?.length && result.loras.every(l => features.loraIds.includes(l.id))"
             type="button" class="link" :disabled="busy" @click="loras = result.loras.map(({ id, scale }) => ({ id, scale }))">Reuse LoRAs</button>
@@ -947,6 +987,9 @@ onMounted(async () => {
           <button v-if="!native" class="link" type="button" @click="save">Save as PNG</button>
           <template v-else>
             <span v-if="result.model && result.model !== nativeModel" class="hint">Made with {{ result.model }}</span>
+            <button v-if="result.replay && result.model === nativeModel" type="button" class="quiet"
+              :disabled="busy || reading" title="Submit the original inputs, settings and seed. Your draft stays unchanged."
+              @click="generate(result)">{{ result.batch ? 'Run batch again' : 'Run again' }}</button>
             <button type="button" class="link" :disabled="busy" @click="dismissResult">Dismiss result</button>
             <a v-if="result.url" class="link" :href="result.url" @click="checkDownload($event, result.url)" :download="`oxinfer-${result.seed ?? 'image'}.png`">Save as PNG</a>
             <OpenWith v-if="result.url" :file="resultFile(result, result.url)" :png="result.url" name="oxinfer.png" from="image" :disabled="busy" />
@@ -956,13 +999,14 @@ onMounted(async () => {
         <details v-if="native && result?.description && !busy" class="more result-prompt">
           <summary>Original prompt</summary>
           <p>{{ result.description }}</p>
+          <p v-if="result.replay?.request.negative"><strong>Leave out</strong> · {{ result.replay.request.negative }}</p>
           <div class="actions">
             <CopyText label="Copy original prompt" :text="result.description" />
             <button v-if="!features.upscale" type="button" class="link" @click="promptText = result.description">Reuse prompt</button>
           </div>
         </details>
       </div>
-      <form class="composer" @submit.prevent="generate">
+      <form class="composer" @submit.prevent="generate()">
         <textarea
           v-if="!features.upscale"
           v-model="promptText"
@@ -1115,6 +1159,10 @@ button:disabled {
   overflow-wrap: anywhere;
   padding: 1.5rem clamp(1rem, 4vw, 3rem);
 }
+.batch { display: flex; flex-wrap: wrap; gap: .45rem; margin-top: .75rem; }
+.batch button { display: grid; gap: .25rem; justify-items: center; font-size: .86rem; padding: .3rem; margin: 0; }
+.batch button[aria-pressed=true] { outline: 2px solid var(--verdigris); }
+.batch img { object-fit: contain; width: 4.75rem; height: 3.5rem; }
 .history, .wipe { display: flex; gap: .6rem; font-size: .88rem; align-items: baseline; }
 .history { margin-bottom: 1rem; flex-wrap: wrap; align-items: end; }
 .history label { min-width: 0; flex: 1 1 12rem; max-width: 23rem; }

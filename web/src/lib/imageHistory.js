@@ -1,5 +1,34 @@
 import { expired, linkExpired } from './files.js';
 
+// Snapshot the submitted options, including ordered adapters, before the
+// user can edit them. Keep only the media representation used by HttpImage.
+// An immutable Blob can be shared. A temporary file needs no signed URL.
+export function imageReplay(input) {
+  let bytes = 0;
+  let expires = 0;
+  function copy(value) {
+    if (value == null) return value;
+    if (typeof value === 'string') {
+      bytes += value.length * 2;
+      return value;
+    }
+    if (typeof value !== 'object') return value;
+    if (value.file_id) {
+      if (value.expires_at) expires = Math.min(expires || Infinity, Number(value.expires_at));
+      return { file_id: copy(value.file_id), name: copy(value.name), expires_at: value.expires_at };
+    }
+    if (value instanceof Blob) {
+      bytes += value.size;
+      return value;
+    }
+    if (value.original instanceof Blob) return copy(value.original);
+    if (Array.isArray(value)) return value.map(copy);
+    return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, copy(child)]));
+  }
+  const request = copy(input);
+  return { request, bytes, expires };
+}
+
 // Entries are kept only in the active tab. The current output is always
 // visible, even when a single inline batch exceeds the history budget.
 export function addImageResult(previous, entry, limit = 32 * 1024 * 1024) {
@@ -11,7 +40,13 @@ export function addImageResult(previous, entry, limit = 32 * 1024 * 1024) {
     total += urls.reduce((sum, url) => sum + url.length, 0);
     total += item.description.length * 2;
     if (recent.length && (recent.length >= 12 || total > limit)) break;
-    recent.push(item);
+    if (item.replay && total + item.replay.bytes > limit) {
+      // Retain the visible output even if its source media is too large.
+      recent.push({ ...item, replay: null });
+    } else {
+      total += item.replay?.bytes || 0;
+      recent.push(item);
+    }
   }
   return recent;
 }

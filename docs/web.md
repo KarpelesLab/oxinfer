@@ -374,18 +374,28 @@ copies a single block without its fences.
 
 In the native web app, **Recent results** keeps up to twelve runs in the
 current tab. A batch or set of layers counts as one run. Older runs are
-dropped when the encoded images and prompt history exceed 32 MiB. The
+dropped when the encoded images, prompts and replay inputs exceed 32 MiB. The
 latest result is always retained. Reloading or signing in again clears
 the history. **Dismiss result** and **Keep only this result** leave
 temporary server files in Files until deletion or expiry.
 
 Select a result and choose another of the same dimensions in **Compare
 with**. Move the slider to reveal the comparison on the left and the
-selected result on the right. The active model and draft stay unchanged.
+selected result on the right. Select a thumbnail to see an image in a batch.
+You can compare two images from that batch too. For example, #3.2 means the
+second image of run 3. The active model and draft stay unchanged.
 **Original prompt** lets you copy the prompt or reuse it. You can also
 reuse the selected seed, apply the LoRA mix when those adapters are
 available, or start a new edit with **Use as input**. A server file keeps
 its ID when its download link is renewed.
+
+**Run again** submits the same prompt, input images, mask, options and seed to
+the same model without changing the draft. **Run batch again** repeats the
+whole batch, even when one image is selected. Some pipelines use one seed for
+the entire batch. Replay is available while the inputs fit in the history
+budget and the same model is selected. Temporary files must still be valid.
+An updated model, a different device or a different server version can change
+the result even with the same settings.
 
 ### Combining image layers
 

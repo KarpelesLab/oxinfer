@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { HttpApi } from '../src/lib/api.js';
 import { LARGE_MEDIA, appendMedia, signedUrl } from '../src/lib/files.js';
-import { addImageResult, refreshImageLinks, resultFile } from '../src/lib/imageHistory.js';
+import { addImageResult, imageReplay, refreshImageLinks, resultFile } from '../src/lib/imageHistory.js';
 
 {
   const old = { id: 1, description: '', url: 'old' };
@@ -15,6 +15,26 @@ import { addImageResult, refreshImageLinks, resultFile } from '../src/lib/imageH
   for (let id = 1; id <= 20; id++) entries = addImageResult(entries, { ...old, id });
   assert.equal(entries.length, 12);
   assert.equal(entries.at(-1).id, 9);
+  const upload = new Blob(['123456'], { type: 'image/png' });
+  const settings = { sampler: 'lcm', target_size: [640, 480] };
+  const loras = [{ id: 'tone', scale: 0.55 }];
+  const replay = imageReplay({
+    options: settings, loras, prompt: 'draw', seed: '18446744073709551615',
+    image: { url: 'data:old', original: upload },
+    mask: { file_id: 'file-mask', download_url: 'unused?signature=skip', expires_at: 99 },
+    references: [upload, { file_id: 'file-ref', expires_at: 12 }],
+  });
+  settings.target_size[0] = 128;
+  loras[0].scale = 0;
+  assert.equal(replay.request.options.target_size[0], 640);
+  assert.equal(replay.request.loras[0].scale, 0.55);
+  assert.equal(replay.request.seed, '18446744073709551615');
+  assert.equal(replay.request.image, upload);
+  assert.equal(replay.request.references[0], upload);
+  assert.equal(replay.expires, 12);
+  assert.doesNotMatch(JSON.stringify(replay), /signature|data:old/);
+  assert.equal(addImageResult([], { ...old, replay }, replay.bytes + 2)[0].replay, null);
+  assert.equal(addImageResult([], { ...old, replay }, replay.bytes + 3)[0].replay, replay);
   const asset = { file_id: 'file-A', download_url: 'raw', url_expires_at: 1 };
   batch.files = [asset];
   const lookup = async id => ({ file_id: id, download_url: 'fresh', url_expires_at: 9e9 });
