@@ -11,7 +11,15 @@ impl MetalCohere {
         let [a, b] = sub.stages.as_slice() else { return None };
         let ch = sub.conv_bias.len();
         let valid = sub.features.len() / 128;
-        if be.mma().is_none()
+        // At most 256 channels. Even with the lowest supported limit
+        // (128 threads), a thread takes at most two.
+        let limit = [self.p.sub_first, self.p.sub_next, self.p.sub_flat]
+            .map(|k| be.max_threads(k))
+            .into_iter()
+            .min()?;
+        let threads = super::guard::fit(ch, 32, limit);
+        if limit < 128
+            || be.mma().is_none()
             || sub.mels != 128
             || sub.kernel != 3
             || !(64..=256).contains(&ch)
@@ -75,8 +83,8 @@ impl MetalCohere {
                 e.buf(w, 0, 1);
                 e.buf(xh, 0, 2);
                 e.buf(rs, 0, 3);
-                e.bytes(&(size as u32), 4);
-                e.dispatch((rows, 1), ch);
+                e.bytes(&[size as u32, ch as u32], 4);
+                e.dispatch((rows, 1), threads);
                 e.barrier();
                 gemm_nb(e, be, l, xh, rs, rows, (dst, 0));
                 e.barrier();

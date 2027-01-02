@@ -1,28 +1,28 @@
 // ---- Cohere Transcribe 2 encoder passes (metal_cohere.rs, crate::gpu::cohere) ----
 // Row kernels around the half GEMMs (x_half's scaled half rows: a power-of-two scale per row, its
 // inverse in `rs`). Activations are f32 rows of the positions, `rows` of them padded to the GEMM
-// tile; rows from `n` on are kept at zero where a kernel writes them. 256 threads per row.
+// tile; rows from `n` on are kept at zero where a kernel writes them. Up to 256 threads per row.
 inline float ca_row_scale(float m, thread float& inv) {
     int e = 0;
     if (m > 0.f && isfinite(m)) { frexp(m, e); e = clamp(14 - e, -100, 100); }
     inv = ldexp(1.0f, -e);
     return ldexp(1.0f, e);
 }
-inline float ca_tg_sum(float v, uint sg, uint lane, threadgroup float* red) {
+inline float ca_tg_sum(float v, uint sg, uint lane, uint nt, threadgroup float* red) {
     v = simd_sum(v);
     if (lane == 0) red[sg] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float s = 0.f;
-    for (uint i = 0; i < 8; i++) s += red[i];
+    for (uint i = 0; i < nt / 32; i++) s += red[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return s;
 }
-inline float ca_tg_max(float v, uint sg, uint lane, threadgroup float* red) {
+inline float ca_tg_max(float v, uint sg, uint lane, uint nt, threadgroup float* red) {
     v = simd_max(v);
     if (lane == 0) red[sg] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float s = 0.f;
-    for (uint i = 0; i < 8; i++) s = max(s, red[i]);
+    for (uint i = 0; i < nt / 32; i++) s = max(s, red[i]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return s;
 }
@@ -30,13 +30,13 @@ inline float ca_amax4(float4 v) { v = abs(v); return max(max(v.x, v.y), max(v.z,
 inline float4 ca_silu4(float4 v) { return v / (1.0f + exp(-v)); }
 
 // ---- FastConformer subsampling. Each threadgroup processes a time-frequency
-// point with one thread per channel (two to eight SIMD groups). Store scaled
+// point with one or two channels per thread (two to eight SIMD groups). Store scaled
 // half rows for the pointwise GEMMs, including zeros up to the tile boundary.
-inline float ca_sub_scale(float m, device float* rs, uint r, uint c, uint ch, threadgroup float* red) {
+inline float ca_sub_scale(float m, device float* rs, uint r, uint c, uint nt, threadgroup float* red) {
     m = simd_max(m);
     if (c % 32 == 0) red[c / 32] = m;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = 0; i < ch / 32; i++) m = max(m, red[i]);
+    for (uint i = 0; i < nt / 32; i++) m = max(m, red[i]);
     float inv, scale = ca_row_scale(m, inv);
     if (c == 0) rs[r] = inv;
     return scale;
@@ -48,80 +48,102 @@ inline float ca_sub_silu(float v) { return v / (1.f + exp(-v)); }
 // for 32 seconds. Filters are channel last, followed by each filter's bias.
 kernel void ca_sub_first(device const float* mel [[buffer(0)]], device const float* w [[buffer(1)]],
                          device half* xh [[buffer(2)]], device float* rs [[buffer(3)]],
-                         constant int& valid [[buffer(4)]],
-                         uint r [[threadgroup_position_in_grid]], uint c [[thread_index_in_threadgroup]],
-                         uint ch [[threads_per_threadgroup]]) {
+                         constant int2& shape [[buffer(4)]],
+                         uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint nt [[threads_per_threadgroup]]) {
+    const uint ch = shape.y;
+    const int valid = shape.x;
     threadgroup float red[8];
     const int t = int(r / 32), f = int(r % 32);
-    float a = 0.f;
-    if (4 * t < valid) {
-        float taps[9];
-        for (int i = 0; i < 9; i++) taps[i] = w[i * ch + c];
-        a = w[19 * ch + c];
-        for (int j = 0; j < 9; j++) {
-            int ti = 2 * t + j / 3 - 1, fi = 2 * f + j % 3 - 1;
-            if (ti < 0 || 2 * ti >= valid || fi < 0 || fi >= 64) continue;
-            float v = w[9 * ch + c];
-            for (int k = 0; k < 9; k++) {
-                int tm = 2 * ti + k / 3 - 1, fm = 2 * fi + k % 3 - 1;
-                if (tm >= 0 && tm < valid && fm >= 0 && fm < 128) v += mel[tm * 128 + fm] * taps[k];
+    float row[2], m = 0.f;
+    for (uint c = tid, u = 0; c < ch; c += nt, u++) {
+        float a = 0.f;
+        if (4 * t < valid) {
+            float taps[9];
+            for (int i = 0; i < 9; i++) taps[i] = w[i * ch + c];
+            a = w[19 * ch + c];
+            for (int j = 0; j < 9; j++) {
+                int ti = 2 * t + j / 3 - 1, fi = 2 * f + j % 3 - 1;
+                if (ti < 0 || 2 * ti >= valid || fi < 0 || fi >= 64) continue;
+                float v = w[9 * ch + c];
+                for (int k = 0; k < 9; k++) {
+                    int tm = 2 * ti + k / 3 - 1, fm = 2 * fi + k % 3 - 1;
+                    if (tm >= 0 && tm < valid && fm >= 0 && fm < 128) v += mel[tm * 128 + fm] * taps[k];
+                }
+                a += w[(10 + j) * ch + c] * ca_sub_silu(v);
             }
-            a += w[(10 + j) * ch + c] * ca_sub_silu(v);
         }
+        row[u] = a;
+        m = max(m, abs(a));
     }
-    xh[r * ch + c] = half(a * ca_sub_scale(abs(a), rs, r, c, ch, red));
+    float scale = ca_sub_scale(m, rs, r, tid, nt, red);
+    for (uint c = tid, u = 0; c < ch; c += nt, u++) xh[r * ch + c] = half(row[u] * scale);
 }
 
 // Bias and activate the first pointwise projection while reading the second
 // depthwise convolution's input window. GEMM already undid the row scaling.
 kernel void ca_sub_next(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
                         device half* xh [[buffer(2)]], device float* rs [[buffer(3)]],
-                        constant int& len [[buffer(4)]],
-                        uint r [[threadgroup_position_in_grid]], uint c [[thread_index_in_threadgroup]],
-                        uint ch [[threads_per_threadgroup]]) {
+                        constant int2& shape [[buffer(4)]],
+                        uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint nt [[threads_per_threadgroup]]) {
+    const uint ch = shape.y;
+    const int len = shape.x;
     threadgroup float red[8];
     const int t = int(r / 16), f = int(r % 16);
-    float a = 0.f;
-    if (2 * t < len) {
-        a = w[29 * ch + c];
-        for (int j = 0; j < 9; j++) {
-            int ti = 2 * t + j / 3 - 1, fi = 2 * f + j % 3 - 1;
-            if (ti >= 0 && ti < len && fi >= 0 && fi < 32) {
-                float v = x[(ti * 32 + fi) * ch + c] + w[30 * ch + c];
-                a += w[(20 + j) * ch + c] * ca_sub_silu(v);
+    float row[2], m = 0.f;
+    for (uint c = tid, u = 0; c < ch; c += nt, u++) {
+        float a = 0.f;
+        if (2 * t < len) {
+            a = w[29 * ch + c];
+            for (int j = 0; j < 9; j++) {
+                int ti = 2 * t + j / 3 - 1, fi = 2 * f + j % 3 - 1;
+                if (ti >= 0 && ti < len && fi >= 0 && fi < 32) {
+                    float v = x[(ti * 32 + fi) * ch + c] + w[30 * ch + c];
+                    a += w[(20 + j) * ch + c] * ca_sub_silu(v);
+                }
             }
         }
+        row[u] = a;
+        m = max(m, abs(a));
     }
-    xh[r * ch + c] = half(a * ca_sub_scale(abs(a), rs, r, c, ch, red));
+    float scale = ca_sub_scale(m, rs, r, tid, nt, red);
+    for (uint c = tid, u = 0; c < ch; c += nt, u++) xh[r * ch + c] = half(row[u] * scale);
 }
 
-// One thread per channel. Gather all sixteen frequencies, then write them
+// Gather all sixteen frequencies for each channel, then write them
 // together for the output projection from channel-major rows.
 kernel void ca_sub_flat(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
                         device half4* xh [[buffer(2)]], device float* rs [[buffer(3)]],
-                        constant uint& n [[buffer(4)]],
-                        uint t [[threadgroup_position_in_grid]], uint c [[thread_index_in_threadgroup]],
-                        uint ch [[threads_per_threadgroup]]) {
+                        constant uint2& shape [[buffer(4)]],
+                        uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint nt [[threads_per_threadgroup]]) {
+    const uint ch = shape.y;
+    const uint n = shape.x;
     threadgroup float red[8];
-    float4 row[4];
+    float4 row[2][4];
     float m = 0.f;
-    for (uint i = 0; i < 4; i++) {
-        float4 v = 0.f;
-        if (t < n) {
-            for (uint j = 0; j < 4; j++) v[j] = x[(t * 16 + 4 * i + j) * ch + c];
-            v = ca_silu4(v + w[31 * ch + c]);
+    for (uint c = tid, u = 0; c < ch; c += nt, u++) {
+        for (uint i = 0; i < 4; i++) {
+            float4 v = 0.f;
+            if (t < n) {
+                for (uint j = 0; j < 4; j++) v[j] = x[(t * 16 + 4 * i + j) * ch + c];
+                v = ca_silu4(v + w[31 * ch + c]);
+            }
+            row[u][i] = v;
+            m = max(m, ca_amax4(v));
         }
-        row[i] = v;
-        m = max(m, ca_amax4(v));
     }
-    float s = ca_sub_scale(m, rs, t, c, ch, red);
-    for (uint i = 0; i < 4; i++) xh[(t * ch + c) * 4 + i] = half4(row[i] * s);
+    float s = ca_sub_scale(m, rs, t, tid, nt, red);
+    for (uint c = tid, u = 0; c < ch; c += nt, u++) {
+        for (uint i = 0; i < 4; i++) xh[(t * ch + c) * 4 + i] = half4(row[u][i] * s);
+    }
 }
 
 kernel void ca_sub_bias(device float4* x [[buffer(0)]], device const float4* bias [[buffer(1)]],
                         constant uint& d4 [[buffer(2)]], uint t [[threadgroup_position_in_grid]],
-                        uint c [[thread_index_in_threadgroup]]) {
-    for (uint i = c; i < d4; i += 256) x[t * d4 + i] += bias[i];
+                        uint c [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+    for (uint i = c; i < d4; i += nt) x[t * d4 + i] += bias[i];
 }
 
 // x[r] += scale * (y[r] + b) (with `has_y`), then with `norm` x[r]'s RMSNorm (weight w) into
@@ -132,22 +154,23 @@ kernel void ca_res_norm(device float* x [[buffer(0)]], device const float* y [[b
                         device half* xh [[buffer(4)]], device float* rs [[buffer(5)]], device float* out [[buffer(6)]],
                         constant CohRN& p [[buffer(7)]],
                         uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                        uint nt [[threads_per_threadgroup]]) {
     threadgroup float red[8];
     uint d4 = p.d / 4;
     device float4* xr = (device float4*)(x + (ulong)r * p.d);
     if (r >= p.n) {
         if (p.norm == 0) return;
         if (p.to_f32 != 0) {
-            for (uint c = tid; c < d4; c += 256) ((device float4*)(out + (ulong)r * p.d))[c] = float4(0.f);
+            for (uint c = tid; c < d4; c += nt) ((device float4*)(out + (ulong)r * p.d))[c] = float4(0.f);
         } else {
-            for (uint c = tid; c < d4; c += 256) ((device half4*)(xh + (ulong)r * p.d))[c] = half4(0.f);
+            for (uint c = tid; c < d4; c += nt) ((device half4*)(xh + (ulong)r * p.d))[c] = half4(0.f);
             if (tid == 0) rs[r] = 1.f;
         }
         return;
     }
     float ss = 0.f;
-    for (uint c = tid; c < d4; c += 256) {
+    for (uint c = tid; c < d4; c += nt) {
         float4 v = xr[c];
         if (p.has_y != 0) {
             v += p.scale * (((device const float4*)(y + (ulong)r * p.d))[c] + ((device const float4*)b)[c]);
@@ -156,19 +179,19 @@ kernel void ca_res_norm(device float* x [[buffer(0)]], device const float* y [[b
         ss += dot(v, v);
     }
     if (p.norm == 0) return;
-    float inv = 1.0f / sqrt(ca_tg_sum(ss, sg, lane, red) / float(p.d) + p.eps);
+    float inv = 1.0f / sqrt(ca_tg_sum(ss, sg, lane, nt, red) / float(p.d) + p.eps);
     device const float4* w4 = (device const float4*)w;
     if (p.to_f32 != 0) {
         device float4* o = (device float4*)(out + (ulong)r * p.d);
-        for (uint c = tid; c < d4; c += 256) o[c] = xr[c] * inv * w4[c];
+        for (uint c = tid; c < d4; c += nt) o[c] = xr[c] * inv * w4[c];
         return;
     }
     float mx = 0.f;
-    for (uint c = tid; c < d4; c += 256) mx = max(mx, ca_amax4(xr[c] * inv * w4[c]));
-    mx = ca_tg_max(mx, sg, lane, red);
+    for (uint c = tid; c < d4; c += nt) mx = max(mx, ca_amax4(xr[c] * inv * w4[c]));
+    mx = ca_tg_max(mx, sg, lane, nt, red);
     float sinv, s = ca_row_scale(mx, sinv);
     device half4* o = (device half4*)(xh + (ulong)r * p.d);
-    for (uint c = tid; c < d4; c += 256) o[c] = half4(xr[c] * inv * w4[c] * s);
+    for (uint c = tid; c < d4; c += nt) o[c] = half4(xr[c] * inv * w4[c] * s);
     if (tid == 0) rs[r] = sinv;
 }
 
@@ -178,12 +201,13 @@ kernel void ca_glu_half(device const float* g [[buffer(0)]], device const float*
                         device const float* gb [[buffer(2)]], device const float* ub [[buffer(3)]],
                         device half* xh [[buffer(4)]], device float* rs [[buffer(5)]], constant CohGL& p [[buffer(6)]],
                         uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                        uint nt [[threads_per_threadgroup]]) {
     threadgroup float red[8];
     uint n4 = p.n / 4;
     device half4* o = (device half4*)(xh + (ulong)r * p.n);
     if (r >= p.rows_valid) {
-        for (uint c = tid; c < n4; c += 256) o[c] = half4(0.f);
+        for (uint c = tid; c < n4; c += nt) o[c] = half4(0.f);
         if (tid == 0) rs[r] = 1.f;
         return;
     }
@@ -192,59 +216,56 @@ kernel void ca_glu_half(device const float* g [[buffer(0)]], device const float*
     device const float4* gb4 = (device const float4*)gb;
     device const float4* ub4 = (device const float4*)ub;
     float mx = 0.f;
-    for (uint c = tid; c < n4; c += 256) mx = max(mx, ca_amax4(ca_silu4(g4[c] + gb4[c]) * (u4[c] + ub4[c])));
-    mx = ca_tg_max(mx, sg, lane, red);
+    for (uint c = tid; c < n4; c += nt) mx = max(mx, ca_amax4(ca_silu4(g4[c] + gb4[c]) * (u4[c] + ub4[c])));
+    mx = ca_tg_max(mx, sg, lane, nt, red);
     float inv, s = ca_row_scale(mx, inv);
-    for (uint c = tid; c < n4; c += 256) o[c] = half4(ca_silu4(g4[c] + gb4[c]) * (u4[c] + ub4[c]) * s);
+    for (uint c = tid; c < n4; c += nt) o[c] = half4(ca_silu4(g4[c] + gb4[c]) * (u4[c] + ub4[c]) * s);
     if (tid == 0) rs[r] = inv;
 }
 
 // Threadgroup (row, head, j): j = 0 the query (+ bias, RMSNorm of the head, rotate-half RoPE,
 // times `scale`), 1 the key (the same without the scale), 2 the value (+ bias), in place.
-// cos / sin: `[n][hd / 2]` of the rows' positions. hd threads (hd <= 256, even).
+// cos / sin: `[n][hd / 2]` of the rows' positions. Up to hd threads per head.
 struct CohQK { uint d; uint hd; uint n; float eps; float scale; uint has_bias; uint _p0; uint _p1; };
 kernel void ca_qk(device float* q [[buffer(0)]], device float* k [[buffer(1)]], device float* v [[buffer(2)]],
                   device const float* qb [[buffer(3)]], device const float* kb [[buffer(4)]], device const float* vb [[buffer(5)]],
                   device const float* qn [[buffer(6)]], device const float* kn [[buffer(7)]],
                   device const float* cs [[buffer(8)]], device const float* sn [[buffer(9)]], constant CohQK& p [[buffer(10)]],
                   uint3 g [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]],
-                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                  uint3 size [[threads_per_threadgroup]]) {
+    const uint nt = size.x;
     threadgroup float red[8];
     threadgroup float hv[256];
     uint r = g.x, h = g.y, j = g.z;
     if (r >= p.n) return;
     device float* m = j == 0 ? q : (j == 1 ? k : v);
     device const float* bias = j == 0 ? qb : (j == 1 ? kb : vb);
-    ulong at = (ulong)r * p.d + h * p.hd + i;
-    float x = m[at];
-    if (p.has_bias != 0) x += bias[h * p.hd + i];
-    if (j == 2) {
-        m[at] = x;
-        return;
+    ulong at = (ulong)r * p.d + h * p.hd;
+    float ss = 0.f;
+    for (uint c = i; c < p.hd; c += nt) {
+        float x = m[at + c];
+        if (p.has_bias != 0) x += bias[h * p.hd + c];
+        if (j == 2) m[at + c] = x;
+        else {
+            hv[c] = x;
+            ss += x * x;
+        }
     }
-    // (hd threads: fewer than 8 SIMD-groups leave their slots of `red` unwritten.)
-    if (i == 0) for (uint z = 0; z < 8; z++) red[z] = 0.f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float s = simd_sum(x * x);
-    if (lane == 0) red[sg] = s;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tot = 0.f;
-    for (uint z = 0; z < 8; z++) tot += red[z];
-    float inv = 1.0f / sqrt(tot / float(p.hd) + p.eps);
-    float xn = x * inv * (j == 0 ? qn[i] : kn[i]);
-    hv[i] = xn;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (j == 2) return;
+    // The reduction's barrier publishes both rotary partners, even if a
+    // single lane had to handle two columns on a smaller device.
+    float inv = 1.0f / sqrt(ca_tg_sum(ss, sg, lane, nt, red) / float(p.hd) + p.eps);
+    device const float* norm = j == 0 ? qn : kn;
     uint half_d = p.hd / 2;
-    float out;
-    if (i < half_d) {
-        float c = cs[(ulong)r * half_d + i], sv = sn[(ulong)r * half_d + i];
-        out = xn * c - hv[i + half_d] * sv;
-    } else {
-        uint t = i - half_d;
-        float c = cs[(ulong)r * half_d + t], sv = sn[(ulong)r * half_d + t];
-        out = xn * c + hv[t] * sv;
+    for (uint c = i; c < p.hd; c += nt) {
+        uint t = c < half_d ? c : c - half_d;
+        uint other = c < half_d ? t + half_d : t;
+        float co = cs[(ulong)r * half_d + t], sv = sn[(ulong)r * half_d + t];
+        float a = hv[c] * inv * norm[c], b = hv[other] * inv * norm[other];
+        float out = c < half_d ? a * co - b * sv : a * co + b * sv;
+        m[at + c] = j == 0 ? out * p.scale : out;
     }
-    m[at] = j == 0 ? out * p.scale : out;
 }
 
 // Unmasked attention over the n positions, f32. A threadgroup takes CA_QPS query rows of a head
@@ -355,18 +376,19 @@ kernel void ca_conv_half(device const float* a [[buffer(0)]], device const float
                          device const float* bns [[buffer(4)]], device const float* bnh [[buffer(5)]],
                          device half* xh [[buffer(6)]], device float* rs [[buffer(7)]], constant CohCV& p [[buffer(8)]],
                          uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                         uint nt [[threads_per_threadgroup]]) {
     threadgroup float red[8];
     threadgroup float row[2048];
     device half* o = xh + (ulong)r * p.d;
     if (r >= p.n) {
-        for (uint c = tid; c < p.d; c += 256) o[c] = half(0.f);
+        for (uint c = tid; c < p.d; c += nt) o[c] = half(0.f);
         if (tid == 0) rs[r] = 1.f;
         return;
     }
     int pad = int(p.kc - 1) / 2;
     float mx = 0.f;
-    for (uint c = tid; c < p.d; c += 256) {
+    for (uint c = tid; c < p.d; c += nt) {
         float s = p.has_dwb != 0 ? dwb[c] : 0.f;
         float ba = b1[c], bg = b1[p.d + c];
         for (uint j = 0; j < p.kc; j++) {
@@ -381,9 +403,9 @@ kernel void ca_conv_half(device const float* a [[buffer(0)]], device const float
         row[c] = y;
         mx = max(mx, abs(y));
     }
-    mx = ca_tg_max(mx, sg, lane, red);
+    mx = ca_tg_max(mx, sg, lane, nt, red);
     float inv, sc = ca_row_scale(mx, inv);
-    for (uint c = tid; c < p.d; c += 256) o[c] = half(row[c] * sc);
+    for (uint c = tid; c < p.d; c += nt) o[c] = half(row[c] * sc);
     if (tid == 0) rs[r] = inv;
 }
 

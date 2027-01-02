@@ -325,6 +325,18 @@ All five comparisons retained the transcript, tokens and word timings.
 Segment mean log probabilities differed by less than 0.00000001. These
 checks measure speed and consistency on repeated speech.
 
+### Metal devices with smaller threadgroups
+
+The encoder accepts 128 threads per group. Subsampling assigns up to two
+channels per thread. The row kernels and rotary transforms use the available
+threads and reduce over the active SIMD groups. On the same M3 Ultra,
+`OXINFER_METAL_THREADS_STRICT=1 OXINFER_METAL_MAX_THREADS=128` exercises
+this path. BF16 decoding with word timestamps on one locally synthesized
+clip per supported language retained all 493 tokens and 254 word timings
+compared with the build before the decoder and threadgroup changes. The
+order of sums can change log probabilities. This checks the dispatch limit
+on the M3 Ultra. Performance on other chips will vary.
+
 ### DGX Spark (GB10)
 
 One DGX Spark (GB10, sm_121, 20 Arm cores), December 9, the machine's cluster server idle; 321.3

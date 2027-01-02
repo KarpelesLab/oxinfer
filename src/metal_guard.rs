@@ -319,6 +319,11 @@ pub(crate) const FLAT: &[&str] = &[
 /// the same bits). One dispatched with more threads than its pipeline takes goes out with
 /// the largest multiple of 32 it takes, over the same grid.
 pub(crate) const ANY: &[&str] = &[
+    "ca_conv_half",
+    "ca_glu_half",
+    "ca_qk",
+    "ca_res_norm",
+    "ca_sub_bias",
     "d41_amax",
     "d41_amax_fin",
     "d41_collapse",
@@ -760,6 +765,12 @@ mod tests {
     fn kernels_that_take_any_threadgroup_get_smaller_ones() {
         assert_eq!(kind_of("dec_ew_t"), Kind::Flat);
         assert_eq!(kind_of("dec_rms_norm"), Kind::Any);
+        for k in ["ca_conv_half", "ca_glu_half", "ca_qk", "ca_res_norm", "ca_sub_bias"] {
+            assert_eq!(fitted(kind_of(k), (7, 5, 3), 256, 128, true), Some(((7, 5, 3), 128)));
+        }
+        // Subsampling chooses a common dispatch width for its three steps.
+        assert_eq!(kind_of("ca_sub_first"), Kind::Fixed);
+        assert_eq!(kind_of("cd_self"), Kind::Fixed);
         assert_eq!(kind_of("d41_embed_Q4_K"), Kind::Any);
         assert_eq!(kind_of("dec_gdn_rule"), Kind::Fixed);
         assert_eq!(kind_of("dec_rms_norm_x"), Kind::Fixed);
