@@ -3423,7 +3423,7 @@ pub(crate) fn matmul_quant_multi_post_at<M: QMat>(
     let rows_per_block = i8_job.map_or(rows_per_block, |(rows, ..)| rows);
     // The int8 GEMM of aarch64 Linux: jobs of its own size (see `i8gemm::job_rows`).
     #[cfg(target_arch = "aarch64")]
-    let rows_per_block = match i8gemm::job_rows() {
+    let rows_per_block = match i8gemm::job_rows(t, nthreads) {
         Some(rows) if gemm && i8_planes().is_some() && refs.iter().any(|j| j.m.i8_layout().is_some()) => rows,
         _ => rows_per_block,
     };

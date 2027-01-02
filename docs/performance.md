@@ -13121,6 +13121,35 @@ Where oxinfer is still behind or bound on this machine:
   Gemma (whose prompt attention was `attention_prefill` already and still is), and anything
   with the machine to itself.
 
+#### Balancing short ARM CPU prompts (January 2)
+
+On Linux ARM CPUs with i8mm and at least 16 threads, the default int8
+matrix multiply now assigns 24 output rows per job for 16–128 tokens.
+Smaller jobs shorten the wait for slower cores at the end of a matrix.
+Explicit `OXINFER_I8_JOB_ROWS` or `OXINFER_I8_ROWS` settings take precedence.
+
+Median prompt tokens/s on a DGX Spark with 20 CPU threads, comparing
+32 and 24 rows in four interleaved runs with four repetitions each.
+All prompt hashes matched for each model and length.
+
+| GGUF | 16 tokens | 32 tokens | 64 tokens | 128 tokens |
+|---|---:|---:|---:|---:|
+| Llama 3.2 1B Q4_K_M | 901 → 984 | 1,191 → 1,265 | 1,386 → 1,442 | 1,537 → 1,565 |
+| MiniCPM5 15B Q4_K_M | 196 → 201 | 278 → 285 | 351 → 361 | 446 → 451 |
+| Qwen3.8 27B UD-Q4_K_M | 38.2 → 41.1 | 55.2 → 58.2 | 69.2 → 72.0 | 79.0 → 79.7 |
+| Qwen3.8 27B UD-Q3_K_XL | 37.0 → 39.0 | 52.4 → 54.5 | 65.5 → 67.6 | 74.3 → 76.0 |
+
+The default stays at 32 for longer prompts and smaller pools. With
+24 rows, the 27B Q4 file fell from 80.8 to 77.3 tokens/s at 512 tokens,
+and from 51.4 to 47.7 at 32 tokens with ten threads.
+
+```sh
+for rows in 32 24 24 32; do
+  PASS_DEVICE=cpu PASS_PROMPT=1 OXINFER_I8_JOB_ROWS=$rows OXINFER_I8_ROWS=$rows \
+    cargo run --profile ci --example pass_bench -- "$MODEL" 20 16,32,64,128,256,512 4
+done
+```
+
 #### Routed CPU prompts on a DGX Spark (December 30)
 
 The CPU now gathers one row per routed token and expert. An expert that receives one
