@@ -89,10 +89,47 @@ pub fn mel_filters(n_mels: usize) -> Vec<f64> {
     out
 }
 
+// Precompute each small butterfly's exact complex coefficients. This
+// removes the division in the inner loop without changing tap order.
+type Twiddles<const N: usize> = Vec<[[(f64, f64); N]; N]>;
+enum Stage {
+    Two(Twiddles<2>),
+    Three(Twiddles<3>),
+    Four(Twiddles<4>),
+    Five(Twiddles<5>),
+    Other(usize),
+}
+
+fn butterfly<const N: usize>(tw: &[(f64, f64)], n: usize) -> Twiddles<N> {
+    let m = n / N;
+    let step = tw.len() / n;
+    (0..m)
+        .map(|k| std::array::from_fn(|q| std::array::from_fn(|r| tw[(r * (k + q * m) * step) % tw.len()])))
+        .collect()
+}
+
+#[inline(always)]
+fn combine<const N: usize>(out: &mut [(f64, f64)], factors: &Twiddles<N>) {
+    let m = factors.len();
+    for (k, table) in factors.iter().enumerate() {
+        let samples: [_; N] = std::array::from_fn(|r| out[r * m + k]);
+        for q in 0..N {
+            let (mut sr, mut si) = (0., 0.);
+            for (r, &(yr, yi)) in samples.iter().enumerate() {
+                let (wr, wi) = table[q][r];
+                sr += yr * wr - yi * wi;
+                si += yr * wi + yi * wr;
+            }
+            out[q * m + k] = (sr, si);
+        }
+    }
+}
+
 /// A mixed-radix complex FFT of one fixed size (recursive decimation in time).
 pub(crate) struct Fft {
     n: usize,
-    factors: Vec<usize>,
+    stages: Vec<Stage>,
+    scratch: usize,
     /// `exp(-2 pi i k / n)` for `k < n`.
     tw: Vec<(f64, f64)>,
 }
@@ -115,19 +152,38 @@ impl Fft {
             }
             p += 2;
         }
-        let tw = (0..n)
+        let tw: Vec<_> = (0..n)
             .map(|k| {
                 let a = -2.0 * std::f64::consts::PI * k as f64 / n as f64;
                 (a.cos(), a.sin())
             })
             .collect();
-        Self { n, factors, tw }
+        let mut scratch = 0;
+        let mut len = n;
+        let stages = factors
+            .into_iter()
+            .map(|p| {
+                let stage = match p {
+                    2 => Stage::Two(butterfly(&tw, len)),
+                    3 => Stage::Three(butterfly(&tw, len)),
+                    4 => Stage::Four(butterfly(&tw, len)),
+                    5 => Stage::Five(butterfly(&tw, len)),
+                    _ => {
+                        scratch = scratch.max(p);
+                        Stage::Other(p)
+                    }
+                };
+                len /= p;
+                stage
+            })
+            .collect();
+        Self { n, stages, scratch, tw }
     }
 
     /// `out = DFT(x)`, both of length `n`.
     pub(crate) fn run(&self, x: &[(f64, f64)], out: &mut [(f64, f64)]) {
         debug_assert_eq!(x.len(), self.n);
-        let mut scratch = vec![(0f64, 0f64); self.factors.iter().copied().max().unwrap_or(1)];
+        let mut scratch = vec![(0f64, 0f64); self.scratch];
         self.rec(x, 1, self.n, out, 0, &mut scratch);
     }
 
@@ -136,10 +192,30 @@ impl Fft {
             out[0] = x[0];
             return;
         }
-        let p = self.factors[fi];
+        let stage = &self.stages[fi];
+        let p = match stage {
+            Stage::Two(_) => 2,
+            Stage::Three(_) => 3,
+            Stage::Four(_) => 4,
+            Stage::Five(_) => 5,
+            Stage::Other(p) => *p,
+        };
         let m = n / p;
-        for r in 0..p {
-            self.rec(&x[r * stride..], stride * p, m, &mut out[r * m..(r + 1) * m], fi + 1, scratch);
+        if m == 1 {
+            for r in 0..p {
+                out[r] = x[r * stride];
+            }
+        } else {
+            for r in 0..p {
+                self.rec(&x[r * stride..], stride * p, m, &mut out[r * m..(r + 1) * m], fi + 1, scratch);
+            }
+        }
+        match stage {
+            Stage::Two(c) => return combine(out, c),
+            Stage::Three(c) => return combine(out, c),
+            Stage::Four(c) => return combine(out, c),
+            Stage::Five(c) => return combine(out, c),
+            Stage::Other(_) => {}
         }
         // X[k + q m] = sum_r W_n^(r (k + q m)) Y_r[k]
         let step = self.n / n;
@@ -175,7 +251,19 @@ pub fn log_mel(pcm: &[f32], n_mels: usize) -> Features {
     let n = x.len();
     // torch.stft(center=True) gives n / hop + 1 frames; the extractor drops the last.
     let frames = n / HOP;
-    let filters = mel_filters(n_mels);
+    // Each frequency bin contributes to at most two triangles. Build
+    // the short lists once and sum in the same order as the dense table.
+    let weights = mel_filters(n_mels);
+    let bands: Vec<Vec<_>> = (0..n_mels)
+        .map(|m| {
+            (0..BINS)
+                .filter_map(|b| {
+                    let w = weights[b * n_mels + m];
+                    (w != 0.).then_some((b, w))
+                })
+                .collect()
+        })
+        .collect();
     let window: Vec<f64> = (0..N_FFT)
         .map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / N_FFT as f64).cos())
         .collect();
@@ -213,10 +301,10 @@ pub fn log_mel(pcm: &[f32], n_mels: usize) -> Features {
             }
             // SAFETY: each task writes its own frame rows.
             let row = unsafe { std::slice::from_raw_parts_mut(dp.get().add(t * n_mels), n_mels) };
-            for (m, r) in row.iter_mut().enumerate() {
+            for (band, r) in bands.iter().zip(row) {
                 let mut s = 0f64;
-                for b in 0..BINS {
-                    s += filters[b * n_mels + m] * power[b];
+                for &(b, w) in band {
+                    s += w * power[b];
                 }
                 *r = s.max(1e-10).log10() as f32;
             }
@@ -245,7 +333,7 @@ mod tests {
 
     #[test]
     fn fft_matches_direct_dft() {
-        for n in [400usize, 12, 7, 64] {
+        for n in [1usize, 12, 7, 11, 28, 64, 320, 400, 512, 1024] {
             let x: Vec<(f64, f64)> = (0..n).map(|i| (((i * 7919) % 13) as f64 - 6.0, ((i * 31) % 5) as f64)).collect();
             let mut y = vec![(0.0, 0.0); n];
             Fft::new(n).run(&x, &mut y);
