@@ -2024,6 +2024,44 @@ after each, in chunks of up to 512 prompt tokens. Kernel tests also
 compared nine tile lengths between one and 64 rows, including both
 gate layouts and weighted down projections.
 
+The grouped prompt path also handles IQ2_XXS, IQ2_XS, IQ3_XXS,
+IQ4_NL, IQ2_S and NVFP4. IQ2_XS, IQ2_S and NVFP4 can unpack
+signed bytes for the matrix fragments and skip a second 16-row
+product when the first one covers the expert's tokens.
+
+These are prompt and decode tokens/s on the same type of Spark,
+with unsloth's UD-IQ3_XXS GGUF and the original NVFP4 checkpoint.
+Each run used the median of five passes after a warmup. The second
+run reversed build order.
+
+| Inkling-2-Mini | Tokens | Earlier | Grouped |
+|---|---:|---:|---:|
+| UD-IQ3_XXS | pp32 | 157.8 / 162.8 | 180.6 / 180.6 |
+| UD-IQ3_XXS | pp64 | 275.8 / 278.3 | 308.7 / 306.6 |
+| UD-IQ3_XXS | pp192 | 569.0 / 588.4 | 650.5 / 652.1 |
+| UD-IQ3_XXS | pp512 | 867.8 / 886.0 | 952.2 / 949.8 |
+| UD-IQ3_XXS | pp1024 | 971.8 / 977.5 | 1029.1 / 1027.4 |
+| UD-IQ3_XXS | tg16 | 45.5 / 45.7 | 45.4 / 45.4 |
+| NVFP4 | pp32 | 168.2 / 167.5 | 163.6 / 165.8 |
+| NVFP4 | pp64 | 288.4 / 292.6 | 292.0 / 293.7 |
+| NVFP4 | pp192 | 628.3 / 625.0 | 624.7 / 644.6 |
+| NVFP4 | pp512 | 958.9 / 958.4 | 989.9 / 986.4 |
+| NVFP4 | pp1024 | 1046.3 / 1049.6 | 1087.9 / 1108.8 |
+| NVFP4 | tg16 | 34.7 / 34.5 | 34.3 / 34.5 |
+
+The grouped path improved mean IQ3_XXS prompt rates by 5.5–12.7%.
+On NVFP4 the benefit was clearer at 512 and 1,024 tokens (3.1% and
+4.8%). At 32 tokens it cost 1.9%.
+
+For both checkpoints all logits matched bit for bit in the same
+67- and 777-token prompt checks. The 16-step greedy runs also
+produced the same tokens and logit digest.
+
+```sh
+INKLING2_BENCH_SUM=1 target/ci/examples/inkling2_bench "$MODEL" \
+    -p 32,64,192,512,1024 -n 16 -r 5
+```
+
 #### Grouped expert decode on GB10
 
 For batches of 2 to 16 sessions, the Q4_K gate kernel and the Q5_0
