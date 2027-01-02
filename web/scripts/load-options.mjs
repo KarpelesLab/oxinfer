@@ -49,3 +49,41 @@ assert.deepEqual(request({ projector: 'file', projector_path: 'example/vision/mm
 assert.deepEqual(request({ projector: 'none', projector_path: 'hidden' }), { mmproj: 'none' });
 assert.ok(buildLoadOptions('', {}, 'threads=4').error);
 console.log('Load defaults, streaming, vision, speculative decoding, prompt reuse and validation passed.');
+
+const { newAdapters, supportsAdapters } = await import('../src/lib/adapters.js');
+const paths = [
+  { path: '/models/line,ink.safetensors', scale: -0.5 },
+  { path: 'C:\\models\\paper.safetensors', scale: 1 },
+];
+const sd = { ...newAdapters('image'), fixed: paths, cache: '2', clip: '0', megabytes: '256',
+  named: [{ id: 'a', key: 1, path: '/a' }, { id: 'b', key: 2, path: '/b' }],
+  warm: [{ layers: [{ adapter: 2, scale: 0.25 }, { adapter: 1, scale: -1 }] }] };
+function parsed(config, extra = '') {
+  const { options, error } = buildLoadOptions('', {}, extra, config);
+  assert.equal(error, '');
+  return options;
+}
+assert.deepEqual(parsed(sd, 'device=cpu'), [
+  'lora=/models/line,ink.safetensors:-0.5', 'lora.a=/a', 'lora.b=/b', 'lora_cache=2', 'clip_cache=0',
+  'lora_cache_mb=256', 'lora_warm=b:0.25+a:-1', 'device=cpu', 'lora=C:\\models\\paper.safetensors:1',
+]);
+assert.deepEqual(parsed({ ...sd, target: 'chat', merge: true }), [
+  'lora=/models/line,ink.safetensors:-0.5', 'lora_merge=on', 'lora=C:\\models\\paper.safetensors:1',
+]);
+assert.deepEqual(parsed(null, 'lora=a,lora=b:0.8,lora=c'), ['lora=a', 'lora=b:0.8', 'lora=c']);
+assert.deepEqual({ ...parsed({ ...newAdapters('image'), explicitKind: true }) }, { kind: 'image' });
+assert.ok(buildLoadOptions('', {}, 'lora.a=x,lora.a=y').error);
+assert.ok(buildLoadOptions('', {}, 'lora.a=x', sd).error);
+for (const update of [
+  { cache: '0' }, { cache: '17' }, { megabytes: '0' }, { clip: '17' }, { clip: '0.1' }, { megabytes: '17592186044416' },
+  { named: [sd.named[0], sd.named[0]] }, { named: [{ key: 1, path: 'x', id: '.bad' }] },
+  { named: [{ key: 1, path: '', id: 'ok' }] }, { fixed: [{ path: 'x', scale: Infinity }] },
+  { warm: [...sd.warm, ...sd.warm] }, { warm: [{ layers: [{ adapter: 3, scale: 1 }] }] },
+  { warm: [{ layers: [{ adapter: 1, scale: 1 }, { adapter: 1, scale: 0.5 }] }] },
+  ...[-4.1, 0, 1e-50, 4.1, NaN].map(scale => ({ warm: [{ layers: [{ adapter: 1, scale }] }] })),
+]) assert.ok(buildLoadOptions('', {}, '', { ...sd, ...update }).error);
+assert.ok(supportsAdapters({ kind: 'image', capabilities: ['size-conditioning'] }));
+assert.ok(!supportsAdapters({ kind: 'image', capabilities: ['image-edit', 'inpainting'] }));
+assert.ok(!supportsAdapters({ kind: 'image', capabilities: ['inpainting', 'control'] }));
+assert.ok(!supportsAdapters({ kind: 'image', model: 'tencent/HunyuanWorld-1.0', capabilities: ['inpainting'] }));
+console.log('Ordered language and SD adapters, warm mix constraints, aliases and cache limits passed.');

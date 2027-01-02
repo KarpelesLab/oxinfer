@@ -1,3 +1,5 @@
+import { adapterOptions } from './adapters.js';
+
 // Keep untouched controls absent. The selected server and model decide the
 // defaults, including a cluster member with different hardware.
 const whole = {
@@ -56,11 +58,26 @@ export function chatControls(fields) {
   return options;
 }
 
-export function buildLoadOptions(base, fields, extra) {
+export function buildLoadOptions(base, fields, extra, adapters) {
   const options = Object.create(null);
   const fail = error => ({ options, error });
   if (base) options.quant = base;
   const controls = new Set();
+  const repeated = [];
+  function add(key, value) {
+    // /api/web/models/load and both cluster operations accept an
+    // ordered list. An object would silently lose all but the last LoRA.
+    if (Object.hasOwn(options, key) && ['lora', 'lora_warm'].includes(key)) repeated.push([key, value]);
+    else options[key] = value;
+  }
+  try {
+    for (const [key, value] of adapterOptions(adapters)) {
+      controls.add(key);
+      add(key, value);
+    }
+  } catch (e) {
+    return fail(e.message);
+  }
   if (fields.speculation === 'file' && (!fields.draft_source?.trim() || ['auto', 'none'].includes(fields.draft_source.trim()))) {
     return fail('Enter a draft checkpoint path or repository.');
   }
@@ -94,8 +111,10 @@ export function buildLoadOptions(base, fields, extra) {
     const key = name.trim();
     if (!key || !rest.length) return fail('Enter each model option as KEY=VALUE.');
     if (['threads', 'efficiency_threads', 'qos'].includes(key)) return fail('Set ' + key + ' when starting the server. It applies to every model.');
-    if (controls.has(normalize(key))) return fail('Set ' + key + ' in one place. Clear the matching performance field or remove the extra option.');
-    options[key] = rest.join('=').trim();
+    if (controls.has(normalize(key))) return fail('Set ' + key + ' in one place. Clear the matching setup field or remove the extra option.');
+    if (key.startsWith('lora.') && Object.hasOwn(options, key)) return fail('Duplicate adapter ID ' + key.slice(5) + '.');
+    add(key, rest.join('=').trim());
   }
+  if (repeated.length) return { options: [...Object.entries(options), ...repeated].map(([key, value]) => key + '=' + value), error: '' };
   return { options, error: '' };
 }

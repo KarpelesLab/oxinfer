@@ -8,6 +8,8 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { cacheJobFraction, cacheJobRunning, verificationLine, store, refresh, fmtBytes, fmtSecs, loadLine, loadModel, clusterModel } from '../lib/native.js';
 
 import ChatLoadSettings from './ChatLoadSettings.vue';
+import AdapterSettings from './AdapterSettings.vue';
+import { newAdapters, supportsAdapters } from '../lib/adapters.js';
 import { buildLoadOptions } from '../lib/loadOptions.js';
 
 const props = defineProps({
@@ -67,11 +69,14 @@ async function compareFiles() {
 const variants = computed(() => props.model?.variants || []);
 // Start with the precision chosen in Compare, otherwise the recommendation.
 const chosen = computed(() => variants.value[variant.value]);
-const guessChat = computed(() => !props.model || props.model.kind === 'chat');
+const allowAdapters = supportsAdapters(props.model);
+const adapters = ref(newAdapters(allowAdapters ? props.model?.kind || '' : ''));
+const guessChat = computed(() => props.model ? props.model.kind === 'chat' : adapters.value.target !== 'image');
 const tuning = ref({});
 const parsed = computed(() => {
-  const selected = /--quant (\S+)/.exec(chosen.value?.args || '')?.[1] || (!props.model && quant.value);
-  return buildLoadOptions(selected, guessChat.value ? tuning.value : {}, extra.value);
+  const selected = /--quant (\S+)/.exec(chosen.value?.args || '')?.[1] || (!props.model && guessChat.value && quant.value);
+  return buildLoadOptions(selected, guessChat.value ? tuning.value : {}, extra.value,
+    { ...adapters.value, explicitKind: !props.model });
 });
 const options = computed(() => parsed.value.options);
 const locating = ref(false);
@@ -458,6 +463,7 @@ onUnmounted(() => { watching?.abort(); cancelPlacement(); });
           </select>
         </label>
         <ChatLoadSettings v-if="guessChat" v-model="tuning" :defaults="remote ? undefined : store.status?.chat_defaults" />
+        <AdapterSettings v-if="allowAdapters" v-model="adapters" :choose="!model" />
         <details class="more">
           <summary>Name and options</summary>
           <label class="block">Name clients use (default: the spec) <input v-model="alias" class="field" type="text" :placeholder="spec" spellcheck="false" /></label>

@@ -641,6 +641,13 @@ decisions and leaves other allocations such as per-session context outside
 that budget. **Weight mapping and vision** can read mapped pages during load
 and select or disable the vision projector on compatible GGUF models.
 
+Under **Language LoRAs**, select **Add fixed adapter** for each compatible
+[PEFT directory or GGUF adapter](lora.md) on the server. Choose scales and
+reorder adapters before loading. By default the model applies them at
+runtime for every request. **Merge into the weights at load** reduces work
+during inference. Merging into quantized weights can change their precision.
+For a profile-specific adapter, see [Learning profiles](#learning-profiles).
+
 A loaded model joins the API's model list (`GET /v1/models`) under its name: what the GUI loads,
 other clients can use, and the memory budget unloads the least recently used idle models as
 `serve` does. A model loaded again with other options replaces the earlier one of that name.
@@ -786,10 +793,26 @@ model. **Cancel** or Escape discards changes since opening the editor.
 
 ### Stable Diffusion LoRAs
 
-For [Stable Diffusion](stable-diffusion.md) 1.x, 2.x or XL, an administrator can register
-optional adapters in **Models → Load → Name and options**. For example, enter
-`lora.ink=/models/ink.safetensors,lora.light=/models/light.safetensors` in **Model options**
-and load the model. The paths refer to files on the machine running inference.
+For [Stable Diffusion](stable-diffusion.md) 1.x, 2.x or XL, open **Stable
+Diffusion LoRAs and caches** in the model setup dialog. For a custom path
+under **Any other model**, open **LoRA adapters** and select the Stable
+Diffusion target. Paths refer to files on the machine running inference.
+
+- **Add fixed adapter** merges an adapter for all requests. Set each scale
+  and use **Move up** to change the order.
+- **Register adapter** gives callers an ID such as `ink` for a file such as
+  `/models/ink.safetensors`. A request can then select it at any scale
+  between −4 and 4. The equivalent **Model options** entry is
+  `lora.ink=/models/ink.safetensors`.
+- **Prepare a mix** does the CPU merge at load for a specific sequence of
+  IDs and scales. Choose **Add to mix** to combine adapters. Each mix counts
+  toward the cache limits and can be evicted.
+
+The server keeps one recent mix by default. Choose a mix cache count from 0
+to 16 and optionally set a size limit in MiB for changed matrices. Use zero
+to release mixes after each request. Device copies and active requests use
+extra memory. A separate CLIP cache can retain token IDs and embeddings in
+memory across callers. By default only the empty prompt is eligible.
 
 Under **Create → Image**, select that model and use **Add LoRA** to choose up to eight
 adapters. The server applies them in the order shown. Set each scale from −4 to 4
