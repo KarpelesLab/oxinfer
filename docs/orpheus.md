@@ -190,6 +190,14 @@ with rotary positions restarting in every window. Against `snac` 1.2.1 (float32,
 (max abs difference and SNR.) Encoding 5 s takes 0.08-0.15 s. The reference requires lengths that
 are a multiple of the attention window; here a shorter last window attends within itself.
 
+On the M3 Ultra (12 threads, `snac_24khz`, 15.6 s speech) searching each codebook in
+parallel and reusing the activation buffers reduced CPU encode / decode time from
+161 / 257 ms to 143 / 248 ms. With the bf16 decoder on Metal, times went from
+123 / 111 ms to 106 / 107 ms. The encoder uses f32 on CPU in both modes. These are
+averages of two medians in reverse order after warm-up, excluding load and file I/O.
+Within each mode, the codes and sample bits matched the old build on 0.91, 4 and
+15.6 s inputs.
+
 Long clips on x86-64 (Threadripper 9970X, `snac_24khz`, `--device cpu --threads 16`, December
 2026, two runs alternated with the build before under the benchmark lock; the decode times are
 the whole command's, with the load and the WAV written): a 116.7 s clip decodes in 4.29 / 4.49

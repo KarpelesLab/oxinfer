@@ -175,10 +175,15 @@ impl Mat {
         Ok(Self { w, b, n_out, n_in })
     }
 
-    /// `x` `[t, n_in]` -> `[t, n_out]` (bias added).
-    fn forward(&self, x: &[f32], t: usize) -> Vec<f32> {
+    fn project(&self, x: &[f32], t: usize) -> Vec<f32> {
         let mut y = scratch(t * self.n_out);
         linear(&self.w, self.n_out, self.n_in, x, t, &mut y);
+        y
+    }
+
+    /// `x` `[t, n_in]` -> `[t, n_out]` (bias added).
+    fn forward(&self, x: &[f32], t: usize) -> Vec<f32> {
+        let mut y = self.project(x, t);
         if let Some(b) = &self.b {
             for_rows(&mut y, self.n_out, |_, r| {
                 for (v, &bb) in r.iter_mut().zip(b) {
@@ -207,12 +212,12 @@ fn seg_of(off: &[usize], ti: usize) -> usize {
 
 impl Depthwise {
     fn forward(&self, x: &[f32], t: usize) -> Vec<f32> {
-        self.forward_segs(x, &[0, t])
+        self.forward_segs(x, &[0, t], None)
     }
 
     /// [`Depthwise::forward`] over clips laid end to end (rows `off[i]..off[i + 1]`), each
     /// padded on its own.
-    fn forward_segs(&self, x: &[f32], off: &[usize]) -> Vec<f32> {
+    fn forward_segs(&self, x: &[f32], off: &[usize], post: Option<&Snake>) -> Vec<f32> {
         let (c, k, d) = (self.c, self.k, self.dilation);
         let half = (k - 1) / 2 * d;
         let t = *off.last().unwrap();
@@ -229,6 +234,9 @@ impl Depthwise {
                 off[s] as isize,
                 off[s + 1] as isize,
             );
+            if let Some(snake) = post {
+                snake_rows(out, &snake.alpha, &snake.inv);
+            }
         });
         y
     }
@@ -270,6 +278,13 @@ impl Snake {
         let inv = alpha.iter().map(|&a| 1.0 / (a + 1e-9)).collect();
         Self { alpha, inv }
     }
+    /// Reuse the input when no residual needs it.
+    fn inplace(&self, x: &mut [f32]) {
+        let c = self.alpha.len();
+        let par = x.len() > c;
+        for_chunks(x, (8192 / c).max(1) * c, par, |_, block| snake_rows(block, &self.alpha, &self.inv));
+    }
+
     /// `y = snake(x)`.
     fn apply(&self, x: &[f32]) -> Vec<f32> {
         let c = self.alpha.len();
@@ -341,13 +356,22 @@ impl ResUnit {
     /// Over clips laid end to end (see [`Depthwise::forward_segs`]).
     fn forward_segs(&self, x: &mut [f32], off: &[usize]) {
         let a = self.snake1.apply(x);
-        let b = self.conv.forward_segs(&a, off);
+        let b = self.conv.forward_segs(&a, off, Some(&self.snake2));
         recycle(a);
-        let a = self.snake2.apply(&b);
+        let h = self.pw.project(&b, *off.last().unwrap());
         recycle(b);
-        let h = self.pw.forward(&a, *off.last().unwrap());
-        recycle(a);
-        crate::kernels::add_inplace(x, &h);
+        // Keep projection + bias in parentheses before the residual,
+        // without writing and rereading the intermediate biased rows.
+        let c = self.pw.n_out;
+        if let Some(bias) = &self.pw.b {
+            for_rows(x, c, |j, row| {
+                for ((v, &y), &b) in row.iter_mut().zip(&h[j * c..]).zip(bias) {
+                    *v += y + b;
+                }
+            });
+        } else {
+            crate::kernels::add_inplace(x, &h);
+        }
         recycle(h);
     }
 }
@@ -370,11 +394,11 @@ impl Block {
     /// Clips laid end to end, `x` rows `off[i]..off[i + 1]` (`[t, c_in]`) for clip `i`, to
     /// `[t_out, c_out]` and the clips' output offsets; `t0[i]` is the absolute index of clip
     /// `i`'s first step at this block's input rate and `noise[i]` its noise.
-    fn forward(&self, x: &[f32], off: &[usize], t0: &[usize], layer: usize, noise: &[Noise]) -> (Vec<f32>, Vec<usize>) {
+    fn forward(&self, mut x: Vec<f32>, off: &[usize], t0: &[usize], layer: usize, noise: &[Noise]) -> (Vec<f32>, Vec<usize>) {
         let t = *off.last().unwrap();
-        let h = self.snake.apply(x);
-        let taps = self.up.forward(&h, t); // [t, kernel * c_out]
-        recycle(h);
+        self.snake.inplace(&mut x);
+        let taps = self.up.forward(&x, t); // [t, kernel * c_out]
+        recycle(x);
         let (s, k, p, co) = (self.stride, self.kernel, self.pad, self.c_out);
         let mut out_off = Vec::with_capacity(off.len());
         out_off.push(0);
@@ -603,12 +627,11 @@ impl StridedConv {
         let t_out = (t + 2 * p - k) / s + 1;
         let mut cols = vec![0f32; t_out * k * ci];
         for_rows(&mut cols, k * ci, |o, row| {
-            for j in 0..k {
-                let src = (o * s + j) as isize - p as isize;
-                if src >= 0 && (src as usize) < t {
-                    row[j * ci..(j + 1) * ci].copy_from_slice(&x[src as usize * ci..(src as usize + 1) * ci]);
-                }
-            }
+            // Valid taps form a contiguous run of channel rows.
+            let left = p.saturating_sub(o * s);
+            let start = (o * s).saturating_sub(p);
+            let n = (k - left).min(t - start);
+            row[left * ci..(left + n) * ci].copy_from_slice(&x[start * ci..(start + n) * ci]);
         });
         (self.w.forward(&cols, t_out), t_out)
     }
@@ -777,8 +800,8 @@ impl Encoder {
             for r in &b.res {
                 r.forward(&mut x, t);
             }
-            let h = b.snake.apply(&x);
-            (x, t) = b.down.forward(&h, t);
+            b.snake.inplace(&mut x);
+            (x, t) = b.down.forward(&x, t);
         }
         if let Some(a) = &self.attn {
             a.forward(&mut x, t);
@@ -1175,8 +1198,9 @@ impl Snac {
                 }
             }
         });
-        let h = self.conv_in.forward_segs(&z, &off);
+        let h = self.conv_in.forward_segs(&z, &off, None);
         let mut x = self.proj_in.forward(&h, t);
+        recycle(h);
         if let Some(a) = &self.attn {
             let c = self.proj_in.n_out;
             for w in off.windows(2).filter(|w| w[1] > w[0]) {
@@ -1186,16 +1210,13 @@ impl Snac {
         let noise: Vec<Noise> = jobs.iter().map(|j| j.noise).collect();
         let mut t0: Vec<usize> = jobs.iter().map(|j| j.frame0 * s0).collect();
         for (l, b) in self.blocks.iter().enumerate() {
-            let (y, ny) = b.forward(&x, &off, &t0, l, &noise);
+            (x, off) = b.forward(x, &off, &t0, l, &noise);
             for v in t0.iter_mut() {
                 *v *= b.stride;
             }
-            recycle(std::mem::replace(&mut x, y));
-            off = ny;
         }
         let len = *off.last().unwrap();
-        let h = self.snake_out.apply(&x);
-        recycle(x);
+        self.snake_out.inplace(&mut x);
         let (c, k) = (self.snake_out.alpha.len(), self.conv_out_k);
         let half = (k - 1) / 2;
         let mut out = vec![0f32; len];
@@ -1211,7 +1232,7 @@ impl Snac {
                     if src < lo || src >= hi {
                         continue;
                     }
-                    let xs = &h[src as usize * c..(src as usize + 1) * c];
+                    let xs = &x[src as usize * c..(src as usize + 1) * c];
                     acc += xs
                         .iter()
                         .zip(&self.conv_out[tap * c..(tap + 1) * c])
@@ -1221,7 +1242,12 @@ impl Snac {
                 *o = acc.tanh();
             }
         });
-        off.windows(2).map(|w| out[w[0]..w[1]].to_vec()).collect()
+        recycle(x);
+        if jobs.len() == 1 {
+            vec![out]
+        } else {
+            off.windows(2).map(|w| out[w[0]..w[1]].to_vec()).collect()
+        }
     }
 }
 
