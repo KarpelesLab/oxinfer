@@ -1577,6 +1577,16 @@ pub fn is_chinese_or_japanese_script(text: &str) -> bool {
 /// Languages written without spaces between words.
 pub const NO_SPACE_LANGUAGES: [&str; 2] = ["ja", "zh"];
 
+/// Keep word alignment, segment deltas and the final transcript on the
+/// same spacing rule. When the language is automatic a live segment
+/// can only use the script of the text available at that point.
+pub(crate) fn no_space(language: Option<&str>, text: &str) -> bool {
+    match language {
+        Some(l) => NO_SPACE_LANGUAGES.contains(&l),
+        None => is_chinese_or_japanese_script(text),
+    }
+}
+
 /// How to transcribe one recording.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -2120,10 +2130,7 @@ impl CohereAsr {
                 if req.word_timestamps
                     && let Some(al) = &self.aligner
                 {
-                    let no_space = match req.language {
-                        Some(l) => NO_SPACE_LANGUAGES.contains(&l),
-                        None => is_chinese_or_japanese_script(&text),
-                    };
+                    let no_space = no_space(req.language, &text);
                     let (w, err) = al.align(&self.tok, &text, no_space, &enc, &feats)?;
                     words = w
                         .into_iter()
@@ -2154,11 +2161,7 @@ impl CohereAsr {
         }
         let texts: Vec<&str> = out.chunks.iter().map(|c| c.text.as_str()).filter(|t| !t.is_empty()).collect();
         let joined = texts.concat();
-        let no_space = match req.language {
-            Some(l) => NO_SPACE_LANGUAGES.contains(&l),
-            None => is_chinese_or_japanese_script(&joined),
-        };
-        out.text = if no_space { joined } else { texts.join(" ") };
+        out.text = if no_space(req.language, &joined) { joined } else { texts.join(" ") };
         Ok(out)
     }
 }

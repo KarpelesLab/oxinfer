@@ -1723,6 +1723,14 @@ pub(super) fn audio_embeddings(api: &Arc<Api>, body: &Value) -> ApiResult<Output
     )))
 }
 
+fn segment_delta(text: &str, first: bool, cohere: bool, language: Option<&str>) -> String {
+    if first || cohere && crate::cohere_asr::no_space(language.and_then(crate::whisper::language_code), text) {
+        text.to_owned()
+    } else {
+        format!(" {text}")
+    }
+}
+
 /// The streamed form of a transcription (`stream=true`, OpenAI's events): a
 /// `transcript.text.delta` per new piece of text, then `transcript.text.done` with the whole.
 /// A streaming GigaAM model (v4, multilingual v2) transcribes the audio as a stream at
@@ -1772,6 +1780,7 @@ fn stream_transcription(
             ApiError::bad("future_context_ms: only the streaming GigaAM models (v4, multilingual v2) take it").param("future_context_ms"),
         );
     }
+    let cohere = t.cohere().is_some();
     let mut first = true;
     let tr = t
         .transcribe_with(pcm, o, &mut |seg| {
@@ -1779,7 +1788,7 @@ fn stream_transcription(
             if text.is_empty() {
                 return Flow::Continue;
             }
-            let delta = if first { text.to_string() } else { format!(" {text}") };
+            let delta = segment_delta(text, first, cohere, o.language.as_deref());
             first = false;
             if send(json!({ "type": "transcript.text.delta", "delta": delta })) {
                 Flow::Continue
@@ -2265,6 +2274,16 @@ pub(super) fn speech(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cohere_stream_preserves_word_boundaries() {
+        assert_eq!(segment_delta("first", true, true, Some("en")), "first");
+        assert_eq!(segment_delta("again", false, true, Some("English")), " again");
+        assert_eq!(segment_delta("東京", false, true, None), "東京");
+        assert_eq!(segment_delta("Tokyo", false, true, Some("Japanese")), "Tokyo");
+        assert_eq!(segment_delta("北京", false, true, Some("zh")), "北京");
+        assert_eq!(segment_delta("東京", false, false, Some("ja")), " 東京");
+    }
 
     #[test]
     fn media_with_a_boundary_prefix_round_trips() {
