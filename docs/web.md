@@ -102,7 +102,7 @@ before that.
 - A group with a single page for this backend and this key shows as that page: the wasm site has
   Chat and Image and no second row, and a user key has Chat, Create, Audio and Tools.
 - Every page has its address, `?mode=NAME`, with the names the flat row of tabs had (`models`,
-  `chat`, `image`, `video`, `transcribe`, `speak`, `voice`, `isolate`, `files`, `embed`, `rerank`, `segment`, `depth`, `ocr`, `text`, `decide`, `perturb`, `connect`, `status`,
+  `chat`, `image`, `video`, `transcribe`, `speak`, `voice`, `isolate`, `files`, `compare`, `embed`, `rerank`, `segment`, `depth`, `ocr`, `text`, `decide`, `perturb`, `connect`, `status`,
   `cluster`, `keys`): the entries are links to them, and the address follows the page shown.
   Without `mode`, an admin lands on Chat when a chat model is loaded and on Models otherwise; a
   name that is not a page of this backend and key gives the same page.
@@ -130,6 +130,7 @@ before that.
 | **Rerank** | Score up to 128 passages with [Qwen3-Reranker](server.md#document-reranking) or a [text embedding model](embeddings.md#ranking-documents). Set the task instruction and token limit for cross-encoders or the prompt names, dimensions and score weights for embeddings. Limit the results and save the ranking as JSON. |
 | **Segment** | Find objects from a text description and save a combined mask or cutout. Select an inpainting model and choose *Edit selection* or *Edit background* to open the picture and corresponding mask in Image. Enter a description there to repaint the white areas. The page combines multiple objects or inverts a selection locally. A single temporary mask and its source can both travel by ID. |
 | **Depth** | Estimate [depth](depth.md) from a photo and save the color preview or 16-bit inverse depth PNG. Select *Include per-pixel distances* to measure distances on the preview and download float32 meters. Servers with `media` also accept video and return an MP4 preview, per-frame statistics or raw float32 depth. With `media`, choose *3D panorama* to export a 2:1 image as GLB, PLY, an offline HTML viewer or a radial float32 depth map. Supply masks to separate foreground and sky layers. An existing radial map lets you skip depth estimation. |
+| **Compare replies** | [Ask two chat models](#comparing-replies) the same question. Compare their answers, timings and cache reuse. |
 | **Text tools** | Inspect token IDs and their vocabulary spellings, apply a chat template, decode IDs or complete raw prompts. Set a suffix for fill-in-the-middle models. Completions support multiple inputs, multiple choices and token log probabilities. |
 | **Decisions** | Submit several typed questions with optional images and videos to [Clef-2](clef.md), or ask one choice, score or yes/no question with [JEV or GEV](decisions.md). Choose a strategy for more than 16 options. Image decisions require a compatible vision checkpoint. |
 | **Reports** | Inspect a saved JSON perturbation report in the browser. The file stays on this device. |
@@ -161,6 +162,27 @@ Each view has a model picker: the server's models of that kind, their state (loa
 with its progress, an error), *Load now* / *Unload*, and the downloaded models of that kind not
 loaded yet (with a precision for chat checkpoints). A kind is told from the files as the server
 does (`kind` option to override it).
+
+### Comparing replies
+
+Open **Tools → Compare replies** or choose *Compare* beside a text message
+in Chat. Choose two different models. A model can be on a cluster member.
+Edit your prompt, add an attachment of a type both models take, and adjust
+the shared temperature, reply length, system prompt and seed if needed.
+Both conversations start fresh. Sending an existing message for comparison
+leaves its chat history and tools behind.
+
+By default A runs first, then B. Choose *Run both at once* to issue two
+requests together. They can share a device, compete for its memory or run
+on different machines. Either can be stopped on its own. The page stays
+active as you use other tools. Times start after preparing a shared file
+and include queueing, model loading and the network. Different tokenizers
+can give the same answer different token counts.
+
+*Save comparison JSON* records the models, submitted prompt, settings,
+replies, reasoning and timing, omitting the attachment and its file
+reference. Check the contents before sharing. Copy an answer or open it
+as a draft in Chat or Speak without resubmitting it.
 
 ### Token probabilities
 

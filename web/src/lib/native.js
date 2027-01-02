@@ -457,7 +457,7 @@ export function loadLine(m) {
     case 'error':
       return `Could not load: ${l.error || 'unknown error'}`;
     default:
-      return 'Not loaded (loads on first use)';
+      return m.loaded ? 'Loaded' : 'Not loaded (loads on first use)';
   }
 }
 

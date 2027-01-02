@@ -6,7 +6,8 @@ import { mediaUrl, releaseUrl } from '../lib/files.js';
 // chat session (lib/chat.js): the wasm engine of this tab or a model of the native backend. The
 // model section of the side column comes from the parent (slot "model"), and more sections can
 // follow (slot "after").
-import { computed, markRaw, nextTick, onBeforeUnmount, onDeactivated, ref, shallowRef, watch } from 'vue';
+import { computed, inject, markRaw, nextTick, onBeforeUnmount, onDeactivated, ref, shallowRef, watch } from 'vue';
+import { modelsOf, store } from '../lib/native.js';
 import DraftInsert from './DraftInsert.vue';
 import TextActions from './TextActions.vue';
 import Reply from './Reply.vue';
@@ -37,6 +38,8 @@ const props = defineProps({
   initialTools: { type: Boolean, default: true },
 });
 const emit = defineEmits(['busy', 'error', 'reset-system', 'tools']);
+const openText = inject('openText');
+const compare = computed(() => props.native && modelsOf('chat').length > 1);
 
 const messages = ref([]); // { role: 'user' | 'model' | 'tool', text, thinking, media, name, args, result, running }
 const draft = ref(props.initialDraft);
@@ -625,6 +628,8 @@ defineExpose({ newConversation, send, draft, messages, useTools });
               <template v-if="m.role === 'user' && native && !generating && !edit">
                 <button v-if="!m.caption" type="button" class="link" @click="editTurn(i)">Edit</button>
                 <button v-if="i === lastUser" type="button" class="link" @click="submit(m.text, i)">Retry</button>
+                <button v-if="compare && m.text && !m.media?.length" type="button" class="link" :disabled="!!store.running.compare"
+                  title="Compare this message alone with two models" @click="openText('compare', m.text)">Compare</button>
               </template>
               <TextActions v-if="native && m.role === 'model' && (!generating || i !== messages.length - 1)" :text="m.text" reply />
               <CopyText v-if="m.text" :text="m.text" :label="m.role === 'user' ? 'Copy message' : 'Copy reply'" />

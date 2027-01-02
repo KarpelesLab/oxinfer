@@ -30,6 +30,7 @@ function deferred(loader) {
   });
 }
 const TextTools = deferred(() => import('./components/TextTools.vue'));
+const CompareReplies = deferred(() => import('./components/CompareReplies.vue'));
 const FilesView = deferred(() => import('./components/FilesView.vue'));
 const TranscribeView = deferred(() => import('./components/TranscribeView.vue'));
 const IsolateView = deferred(() => import('./components/IsolateView.vue'));
@@ -59,7 +60,7 @@ const auto = params.get('auto') === '1';
 const WASM_MODES = ['chat', 'image'];
 const NATIVE_MODES = ALL_MODES;
 // What a user key may do (the server refuses it the rest): the models that are downloaded.
-const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'isolate', 'video', 'embed', 'rerank', 'segment', 'computer-use', 'depth', 'ocr', 'decide', 'perturb', 'connect', 'files', 'text'].includes(m));
+const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'isolate', 'video', 'embed', 'rerank', 'segment', 'computer-use', 'depth', 'ocr', 'decide', 'perturb', 'connect', 'files', 'text', 'compare'].includes(m));
 const mode = ref(params.get('mode') || 'chat');
 // null while the backend is being detected.
 const backend = ref(null);
@@ -78,7 +79,7 @@ const hostLine = computed(() => {
   if (!native.value) return 'In this browser';
   const host = store.info?.hostname || serverAddress;
   const members = store.cluster?.members.length;
-  return [host, members ? members + ' nodes' : '', userKey.value ? 'User key' : ''].filter(Boolean).join(' · ');
+  return [host, members ? members + (members === 1 ? ' node' : ' nodes') : '', userKey.value ? 'User key' : ''].filter(Boolean).join(' · ');
 });
 function showMode(m, id = '') {
   openingFile.value = null;
@@ -263,7 +264,7 @@ provide('openFile', openFile);
 const openingText = shallowRef(null);
 provide('openingText', openingText);
 provide('openText', (target, text) => {
-  if (!text || !['chat', 'speak'].includes(target) || !modes.value.includes(target)) return;
+  if (!text || !['chat', 'speak', 'compare'].includes(target) || !modes.value.includes(target)) return;
   setMode(target);
   openingText.value = { target, text };
 });
@@ -479,6 +480,7 @@ onMounted(async () => {
             </details>
           </template>
         </ChatView>
+        <CompareReplies v-else-if="mode === 'compare'" @manage="setMode('models')" @busy="store.running.compare = $event" />
         <ImageStudio v-else-if="mode === 'image'" :device="device" :log="log" native @manage="setMode('models')" @busy="store.running.image = $event" />
         <SpeechView v-else-if="mode === 'speak'" @manage="setMode('models')" @busy="store.running.speech = $event" />
         <TranscribeView v-else-if="mode === 'transcribe'" @manage="setMode('models')" @busy="store.running.transcription = $event" />
