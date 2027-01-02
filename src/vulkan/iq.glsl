@@ -13,8 +13,10 @@ uvec2 grid8(uint idx) {
     return uvec2(w[a], w[a + 1u]);
 }
 
+// With no specialization, read the GGML type from the dispatch as usual.
+layout(constant_id=0) const uint weight_type = 0xffffffffu;
 void load_w(uint row, uint k0, uint lc, out float v8[8]) {
-    uint fmt = p.gk;
+    uint fmt = weight_type == 0xffffffffu ? p.gk : weight_type;
     uint block = k0 / 256u;
     uint g = (k0 / 32u) % 8u;
     uint lane = 4u * g + lc;

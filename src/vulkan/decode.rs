@@ -820,7 +820,7 @@ impl<'a> Plan<'a> {
             match op {
                 Command::Gemv { weight: w, y, .. } => {
                     unsafe {
-                        vk.vkCmdBindPipeline(st.cmd, BIND_POINT_COMPUTE, be.pipelines[w.fmt * 2 + 1]);
+                        vk.vkCmdBindPipeline(st.cmd, BIND_POINT_COMPUTE, be.projection(w, true));
                     }
                     for c in &w.chunks {
                         let push = Push {

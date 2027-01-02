@@ -37,7 +37,7 @@ use crate::gpu::{Backend, DeviceWeight, Job, WeightRef};
 use anyhow::{Result, anyhow, bail};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 const TILE: usize = 64;
@@ -237,6 +237,19 @@ pub struct PipelineLayoutCreateInfo {
     set_layouts: *const H,
     push_constant_range_count: u32,
     push_constant_ranges: *const PushConstantRange,
+}
+#[repr(C)]
+struct SpecializationMapEntry {
+    constant_id: u32,
+    offset: u32,
+    size: usize,
+}
+#[repr(C)]
+struct SpecializationInfo {
+    count: u32,
+    entries: *const SpecializationMapEntry,
+    size: usize,
+    data: *const c_void,
 }
 #[repr(C)]
 pub struct PipelineShaderStageCreateInfo {
@@ -759,6 +772,10 @@ pub struct VulkanBackend {
     modules: [H; SPIRV.len()],
     /// bf16, q8, q4, affine q4, GGUF, f16, GGUF IQ1–3.
     pipelines: [H; SPIRV.len()],
+    /// Compiled lazily for a GGUF type and operation (matrix or vector). A device
+    /// can decline a specialization and keep using the general shader for it.
+    specialized: [[OnceLock<Option<H>>; 2]; crate::ggml::GgmlType::MXFP4 as usize + 1],
+    specialize: bool,
     cmd_pool: H,
     /// Weights in device-local memory behind a staging buffer, activations copied up and down
     /// per batch; otherwise everything in host-visible memory the shaders use directly.
@@ -789,6 +806,9 @@ impl Drop for VulkanBackend {
             }
             for &p in &st.pools {
                 c.vk.vkDestroyDescriptorPool(c.dev, p, std::ptr::null());
+            }
+            for &p in self.specialized.iter().flatten().filter_map(|p| p.get().and_then(Option::as_ref)) {
+                c.vk.vkDestroyPipeline(c.dev, p, std::ptr::null());
             }
             for &p in &self.pipelines {
                 c.vk.vkDestroyPipeline(c.dev, p, std::ptr::null());
@@ -1064,6 +1084,14 @@ impl VulkanBackend {
             layout: 0,
             modules: [0; SPIRV.len()],
             pipelines: [0; SPIRV.len()],
+            specialized: std::array::from_fn(|_| Default::default()),
+            // The same startup tradeoff as a whole-step plan, with a separate override.
+            specialize: choose_steps(
+                dev_type,
+                &dev_name,
+                std::env::var("OXINFER_VULKAN_SPECIALIZE").ok().as_deref(),
+                limit,
+            ),
             cmd_pool: 0,
             staged: staged.unwrap_or(dev_type != DEVICE_TYPE_INTEGRATED && dev_type != DEVICE_TYPE_CPU),
             whole_steps: (limit.is_none() || crate::gpu::decode_enabled())
@@ -1137,7 +1165,7 @@ impl VulkanBackend {
         let (vk, dev) = (&self.core.vk, self.core.dev);
         let bytes = SPIRV[i];
         // Only retain valid handles for Drop if a driver fails during creation.
-        let (mut module, mut pipeline) = (0, 0);
+        let mut module = 0;
         // SPIR-V is a stream of little-endian words.
         let code: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         let minfo = ShaderModuleCreateInfo {
@@ -1152,6 +1180,26 @@ impl VulkanBackend {
             "vkCreateShaderModule",
         )?;
         self.modules[i] = module;
+        self.pipelines[i] = self.compile(module, None)?;
+        Ok(())
+    }
+
+    fn compile(&self, module: H, kind: Option<u32>) -> Result<H> {
+        let (vk, dev) = (&self.core.vk, self.core.dev);
+        let mut pipeline = 0;
+        // Vulkan consumes the map and its data during vkCreateComputePipelines.
+        let entry = SpecializationMapEntry {
+            constant_id: 0,
+            offset: 0,
+            size: size_of::<u32>(),
+        };
+        let value = kind.unwrap_or_default();
+        let spec = SpecializationInfo {
+            count: 1,
+            entries: &entry,
+            size: size_of::<u32>(),
+            data: (&raw const value).cast(),
+        };
         let cinfo = ComputePipelineCreateInfo {
             s_type: ST_COMPUTE_PIPELINE_CREATE_INFO,
             p_next: std::ptr::null(),
@@ -1163,7 +1211,11 @@ impl VulkanBackend {
                 stage: STAGE_COMPUTE,
                 module,
                 name: c"main".as_ptr(),
-                specialization_info: std::ptr::null(),
+                specialization_info: if kind.is_some() {
+                    (&raw const spec).cast()
+                } else {
+                    std::ptr::null()
+                },
             },
             layout: self.layout,
             base_pipeline: 0,
@@ -1173,8 +1225,21 @@ impl VulkanBackend {
             unsafe { vk.vkCreateComputePipelines(dev, 0, 1, &cinfo, std::ptr::null(), &mut pipeline) },
             "vkCreateComputePipelines",
         )?;
-        self.pipelines[i] = pipeline;
-        Ok(())
+        Ok(pipeline)
+    }
+
+    fn projection(&self, w: &VkWeight, gemv: bool) -> H {
+        let op = usize::from(gemv);
+        let index = w.fmt * 2 + op;
+        if self.specialize
+            && matches!(w.fmt, 4 | 6)
+            && let Some(pair) = self.specialized.get(w.gk as usize)
+        {
+            return pair[op]
+                .get_or_init(|| self.compile(self.modules[index], Some(w.gk)).ok())
+                .unwrap_or(self.pipelines[index]);
+        }
+        self.pipelines[index]
     }
 
     /// Starts recording the command buffer (which resets it).
@@ -1654,7 +1719,7 @@ impl VulkanBackend {
         let mut y_off = 0u64;
         for j in jobs.iter() {
             let dw = j.dev.downcast_ref::<Arc<VkWeight>>().unwrap();
-            unsafe { vk.vkCmdBindPipeline(st.cmd, BIND_POINT_COMPUTE, self.pipelines[dw.fmt * 2 + usize::from(gemv)]) };
+            unsafe { vk.vkCmdBindPipeline(st.cmd, BIND_POINT_COMPUTE, self.projection(dw, gemv)) };
             for c in &dw.chunks {
                 let push = Push {
                     n_out: dw.n_out as u32,
@@ -2341,6 +2406,49 @@ mod tests {
             let mut m = quantize_q4(&[0; 64 * 64], 64, 64);
             m.scales = qbuf(&[0; 64]);
             assert!(be.upload(&WeightRef::Q4(&m), 64, 64).is_none());
+        }
+    }
+
+    /// Each shader can be used with a push constant or a per-format pipeline. They
+    /// must agree for both operations, including a GGUF with an appended IQ grid.
+    #[test]
+    fn gguf_specialization_matches_general_pipeline() {
+        use crate::ggml::{GgmlType::*, GgufMatrix, random_blocks};
+        for mut be in backends() {
+            let mut seed = 47;
+            let (n, k) = (128, 768);
+            for kind in [Q4_K, Q6_K, Q8_0, IQ4_XS, IQ2_S, IQ3_S, MXFP4] {
+                let bytes = random_blocks(kind, n * k / kind.block_size(), &mut seed);
+                let m = GgufMatrix::from_bytes(kind, &bytes, n, k).unwrap();
+                let wr = WeightRef::Gguf(&m);
+                let dev = be.upload(&wr, n, k).unwrap();
+                for t in [1, 5, 64] {
+                    let x = input(t, k, &mut seed);
+                    let run = |be: &VulkanBackend| {
+                        let mut y = vec![f32::NAN; n * t];
+                        assert!(be.matmul(
+                            &x,
+                            t,
+                            k,
+                            &mut [Job {
+                                w: wref(&wr),
+                                dev: &dev,
+                                n_out: n,
+                                y: &mut y
+                            }]
+                        ));
+                        assert!(y.iter().all(|v| v.is_finite()));
+                        y.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+                    };
+                    be.specialize = false;
+                    let expected = run(&be);
+                    be.specialize = true;
+                    assert_eq!(run(&be), expected, "{kind} t={t}");
+                }
+                // Both kernels have been requested. A driver can decline a
+                // specialization, in which case its cached entry is None.
+                assert!(be.specialized[kind as usize].iter().all(|p| p.get().is_some()));
+            }
         }
     }
 

@@ -17,8 +17,10 @@ int iq4(uint a) {
 
 // See ggml::dequantize_row. Each group of eight shares its scales and bit
 // offsets. Keep the product separate from the additive bias as on the host.
+// With no specialization, read the GGML type from the dispatch as usual.
+layout(constant_id=0) const uint weight_type = 0xffffffffu;
 void load_w(uint row, uint k0, uint lc, out float v8[8]) {
-    uint fmt = p.gk;
+    uint fmt = weight_type == 0xffffffffu ? p.gk : weight_type;
     uint start = row * p.gpr;
     uint j = lc * 8u;
     uint block32 = k0 / 32u;

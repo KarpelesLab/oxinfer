@@ -10,6 +10,49 @@ Set `OXINFER_VULKAN_PLAN=0` for individual matrix products or
 `OXINFER_VULKAN_PLAN=1` to try whole steps even on a short job or another
 device. See [Vulkan](platforms.md#vulkan) for eligibility, fallback and memory use.
 
+## GGUF shader specialization
+
+On discrete GPUs and the NVIDIA GB10, oxinfer asks the Vulkan driver to
+compile each packed GGUF projection for its weight type on first use.
+It keeps one pipeline per format and operation (matrix or vector) across
+layers and sessions on that device. The driver can then remove branches for
+other weight formats. A failed specialization falls back to the original
+pipeline and is remembered for the life of the backend.
+
+First use can add compilation time. The automatic choice skips a single
+CLI reply capped at eight tokens or fewer. Set
+`OXINFER_VULKAN_SPECIALIZE=0` for the general shader, or `1` to try
+specialization on another GPU or a shorter job. This switch is independent
+of whole-token decoding.
+
+On a shared RTX 5080, Llama 3.2 1B Instruct Q4_K_M gave the following
+median rates in tokens/s. Each row compares the earlier binary with
+specialization enabled. Each process ran five repetitions after warm-up,
+including 64 greedy steps. The earlier binary ran twice and the new one
+four times, interleaved with two runs of the general shader.
+
+| Prompt tokens | Prompt before | Prompt specialized | Decode before | Decode specialized |
+|---:|---:|---:|---:|---:|
+| 16 | 508 | 591 | 253 | 296 |
+| 64 | 1,301 | 1,425 | 250 | 290 |
+| 128 | 1,432 | 1,613 | 253 | 289 |
+| 512 | 1,742 | 1,802 | 229 | 261 |
+| 2,048 | 1,427 | 1,460 | 178 | 193 |
+
+The prompt and logit hashes matched in all eight runs. A separate
+`device_matmul` sweep matched hashes for 20 packed formats at nine token
+counts and four matrix shapes. Median speedups by shape ranged from
+1.03× to 1.12×. Individual timings varied, including some slower cases.
+Only the RTX 5080 was measured for this change.
+
+```sh
+for opt in 0 1; do
+  OXINFER_VULKAN_SPECIALIZE=$opt PASS_PROMPT=1 PASS_DEVICE=vulkan \
+    PASS_CHUNK=512 PASS_DECODE=64 cargo run --profile ci --features gpu \
+    --example pass_bench -- "$MODEL" 10 16,64,128,512,2048 5
+done
+```
+
 ## Short replies
 
 For a single CLI reply capped at eight tokens or fewer, automatic selection
