@@ -1488,6 +1488,27 @@ UD-Q4_K_M. Separate tests compare the raw gate and up results, their
 activated products and the weighted down sums against the general
 kernels on generated matrices of each supported type.
 
+For prompts, the grouped FP16 kernel for these IQ experts can skip
+the second set of 32 rows when at most 32 tokens selected the expert.
+All warps still stage weights for the tile. On the same Qwen4 GGUF,
+`parity_bench` gave the following median prompt tokens/s over five
+passes after warming each length. The second run reversed build order
+and prompt lengths.
+
+| Tokens | Earlier | With empty rows skipped |
+|---:|---:|---:|
+| 64 | 538.6 / 539.8 | 545.4 / 548.9 |
+| 137 | 1029.4 / 1031.5 | 1041.2 / 1047.3 |
+| 256 | 1565.2 / 1558.7 | 1578.0 / 1597.2 |
+| 512 | 2138.8 / 2125.6 | 2136.8 / 2156.3 |
+| 1024 | 2525.6 / 2518.1 | 2518.1 / 2520.0 |
+| 2048 | 2809.9 / 2821.4 | 2808.0 / 2835.3 |
+
+The gain was 1.3–1.6% for 64 to 256 tokens on average. The changes
+at 1,024 and 2,048 tokens were within 0.3%. All 7,102 hidden rows
+in a separate check matched bit for bit, as did logits at the seven
+chunk boundaries and after 12 more decode steps.
+
 ## Single-plane Q8_0 and half tiles on GB10
 
 For 17 to 32 sessions a single-plane Q8_0 projection can use the

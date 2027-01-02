@@ -3170,6 +3170,12 @@ __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u3
             for (int c = 0; c < 4; c++) acc[a][b][c] = 0.f;
     u32 wm = (warp / WNW) * RPW, wn = (warp % WNW) * (BN / WNW);
     auto multiply = [&](u32 st) {
+        // An IQ expert often gets at most 32 tokens. All eight
+        // warps stage its weights, but only the first four have
+        // rows to multiply in such a tile.
+        if constexpr (IQ_PAIR && EPI == 0) {
+            if (wm >= p.rows) return;
+        }
 #pragma unroll
         for (int kk = 0; kk < 2; kk++) {
             u32 af[MT][4], bf[NT][2];

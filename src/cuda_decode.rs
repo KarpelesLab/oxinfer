@@ -949,10 +949,16 @@ fn gb10_iq_experts_match_half_gemm() {
     let xh = be.upload_bytes(x.as_ptr().cast(), x.len() * 2).unwrap();
     let list: Vec<u32> = (0..rows).map(|i| (i * 73 + 41) % rows).collect();
     let list = be.upload_bytes(list.as_ptr().cast(), list.len() * 4).unwrap();
-    let mut ts = vec![rows.div_ceil(64)];
-    for i in (0..rows).step_by(64) {
-        ts.extend([0, i, 64.min(rows - i)]);
+    // Include both sides of the 32-row boundary where the
+    // second warp group starts computing.
+    let counts = [1, 15, 16, 17, 31, 32, 33, 63, 64, 64, 64, 64, 49];
+    let mut ts = vec![counts.len() as u32];
+    let mut start = 0;
+    for n in counts {
+        ts.extend([0, start, n]);
+        start += n;
     }
+    assert_eq!(start, rows);
     let tiles = be.upload_bytes(ts.as_ptr().cast(), ts.len() * 4).unwrap();
     let init = vec![7f32; (rows * ys) as usize];
     let y = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
@@ -993,6 +999,7 @@ fn gb10_iq_experts_match_half_gemm() {
             };
             assert!(be.launch(k.gemmhm, grid, 256, &mut args![w, p]));
             let want = read();
+            let grid = (grid.0, ts[0]);
             assert!(be.launch(k.gemmhx, grid, 256, &mut args![tab, p, list, tiles, 1u32]));
             assert!(want == read(), "{kind} mode {mode}");
         }
