@@ -45,6 +45,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 |---|---|---|
 | `POST /mcp` (also `/v1/mcp`) | all | [Model Context Protocol](mcp.md) over Streamable HTTP, with model discovery, inference tools and administrator controls |
 | `POST /v1/files`, `GET` or `DELETE /v1/files/{id}`, `PUT` or `GET /v1/files/{id}/content` | all | [Temporary files](files.md) with signed transfers and reusable file IDs across cluster members |
+| `GET /v1/jobs`, `GET` or `DELETE /v1/jobs/{id}`, `POST /v1/jobs/{id}/cancel` | media | List, poll, delete or cancel [background media jobs](#background-media-jobs). [HTTPS callbacks](#https-job-callbacks) also work for video generation and background Responses. |
 | `GET /metrics` | admin | [Prometheus metrics](#prometheus-metrics) from this server, including batching and expert caches |
 | `GET /health` (also `/v1/health`, no key needed) | | `{"status": "ok", "degraded", "warnings"}`: `degraded` is true when the process runs slower than its hardware allows, and `warnings` says why (the GPU's matrix-unit kernels failed to compile, so everything runs on the slower kernels; a kernel's pipeline failed; the GPU backend failed to start and the CPU took over). The same pair is in `GET /api/web/activity`, each warning is printed to the server log as a `[WARNING: ...]` line when it happens, `gpu::warnings()` returns them in the library and `oxi_warnings()` in C |
 | `GET /v1/models`, `/v1/models/{id}` | all | The whitelist with `kind` and `loaded`. Detected image, video and audio pipelines and specialized models report [supported operations](mcp.md#discover-models-and-permissions) in `capabilities` even under a public alias. After a chat model first loads, `capabilities` includes `text` and, where supported, `image-input`, `tools` and `thinking`. See `modalities` for text and image input and `context_length` for the effective token limit when known |
@@ -580,6 +581,37 @@ Use a dedicated secret for this purpose. The header
 of the **exact request body bytes** with that secret. Compare it in
 constant time, check the timestamp and deduplicate by job ID. For an
 unsigned callback, verify the status on oxinfer before acting.
+
+This Python example checks a signed notification at a receiver. Pass the
+raw POST body as bytes and load the shared secret from the receiver's
+environment. Acknowledge accepted events promptly, including duplicates.
+
+```python
+import hmac
+import json
+import os
+import time
+
+def verify_event(body, headers):
+    secret = os.environ["OXINFER_WEBHOOK_SECRET"].encode("utf-8")
+    expected = "sha256=" + hmac.digest(secret, body, "sha256").hex()
+    if not hmac.compare_digest(headers.get("X-Oxinfer-Signature", ""), expected):
+        raise ValueError("Invalid signature")
+    event = json.loads(body)
+    if abs(time.time() - event["created_at"]) > 300:
+        raise ValueError("Event outside the five-minute window")
+    return event
+```
+
+The five-minute window is an example. Adjust it for clock skew and
+delivery delays. Match the event ID to a job you submitted and fetch
+the result from your configured server. If you missed a callback,
+poll that job directly. For media jobs you can also check
+
+```sh
+curl -sS "$OXINFER/v1/jobs?status=completed&callback_status=failed" \
+  -H "Authorization: Bearer $OXINFER_KEY"
+```
 
 Use an ASCII HTTPS URL up to 2,048 bytes with no credentials or fragment.
 By default only public destinations are eligible. The worker checks

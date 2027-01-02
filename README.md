@@ -7,8 +7,7 @@
 
 Local inference in pure Rust for language, vision, image, speech and embedding models: run
 Hugging Face checkpoints (safetensors, GGUF, MLX) on the CPU of any machine, on Metal, CUDA and
-Vulkan GPUs, or in a browser tab. Early days: the crate is at 0.0.x and the API and file formats
-may still change.
+Vulkan GPUs, or in a browser tab. The API and file formats may still change before 1.0.
 
 ## Get started
 
@@ -104,6 +103,7 @@ optional.
 | [Getting weights](docs/weights.md) | Hugging Face downloads, the mirror, GGUF files, MLX checkpoints |
 | [Temporary files](docs/files.md) | signed uploads, reusable media IDs and cluster downloads for agents and applications |
 | [OpenAI-compatible server](docs/server.md) | chat, embeddings, images, audio; structured outputs, forced tool calls, log probabilities |
+| [Background jobs and HTTPS callbacks](docs/server.md#https-job-callbacks) | Submit a video, media job or background Response, disconnect and receive an optionally signed notification when it finishes. |
 | [MCP server](docs/mcp.md) | search the catalog by task, find downloaded models across the cluster and run inference from OpenCode, Claude Code or Codex |
 | [Several machines](docs/cluster.md) | a cluster without a master (`--cluster`, `--join`: members authenticated from a shared secret, a measured map of their links, requests routed to the member that should run them, a model too large for one split between two), static peers (`--peer`), one model across two by hand (`split`), with the link's measurements |
 | [Inference over homomorphic encryption](docs/fhe.md) | experimental and off by default (the `fhe` cargo feature, `oxinfer serve --fhe`): a documented protocol and a CKKS prototype where the client encrypts the request and decrypts the answer, and the server computes without seeing either; two tiny models, research code, not audited |
