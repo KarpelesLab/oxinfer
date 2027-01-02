@@ -717,6 +717,15 @@ fn background_image_jobs_keep_owner_cancel_and_commit_batches() {
             assert!(!s.contains(text));
         }
     }
+    let latest = read("/v1/jobs?limit=1");
+    assert_eq!(latest["has_more"], true);
+    assert_eq!(latest["data"][0]["id"], queued["id"]);
+    assert!(latest["data"][0].get("result").is_none());
+    assert_eq!(read("/v1/jobs?status=cancelled")["data"].as_array().unwrap().len(), 1);
+    assert_eq!(read("/v1/jobs?endpoint=%2Fv1%2Fimages%2Fedits")["data"], json!([]));
+    for arg in ["limit=0", "limit=100", "status=bogus", "endpoint=bad"] {
+        call(&api, "GET", &format!("/v1/jobs?{arg}"), &user, &[], 400);
+    }
     let items = &finished["result"]["data"];
     assert_eq!(items.as_array().unwrap().len(), 2);
     for i in 0..2 {

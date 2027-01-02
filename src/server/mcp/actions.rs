@@ -312,6 +312,11 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
     let video_id = json!({"type":"string","pattern":"^video_[a-zA-Z0-9_-]+$"});
     let response_id = json!({"type":"string","pattern":"^resp_[a-zA-Z0-9_-]+$"});
     if has_files {
+        out.push(tool("oxinfer_media_jobs","List your recent background media jobs, newest first. Use oxinfer_media_job for one result. Only jobs submitted here are listed.",json!({
+            "endpoint":{"type":"string","description":"Optional API path, e.g. /v1/images/world."},
+            "status":{"enum":["queued","in_progress","completed","failed","cancelled"]},
+            "limit":{"type":"integer","minimum":1,"maximum":64}
+        }), &[],true));
         for (name, desc, read_only) in [
             (
                 "oxinfer_media_job",
@@ -636,6 +641,7 @@ fn lookup(name: &str, args: &Value) -> Result<(&'static str, String), String> {
             Some("content") => query(format!("/v1/videos/{}/content", video()?), args, &["variant", "file_mode"])?,
             _ => return Err("video action must be list, get or content".into()),
         },
+        "media_jobs" => query("/v1/jobs".into(), args, &["endpoint", "status", "limit"])?,
         "media_job" => format!("/v1/jobs/{}", job()?),
         "cancel_media_job" => return Ok(("POST", format!("/v1/jobs/{}/cancel", job()?))),
         "delete_media_job" => return Ok(("DELETE", format!("/v1/jobs/{}", job()?))),
@@ -665,6 +671,7 @@ pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value>
         name,
         "voices"
             | "video_jobs"
+            | "media_jobs"
             | "media_job"
             | "cancel_media_job"
             | "delete_media_job"

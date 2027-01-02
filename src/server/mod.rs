@@ -1721,6 +1721,9 @@ impl Api {
             }
             return Ok(Output::Full(metrics::response(self)));
         }
+        if path == "/v1/jobs" {
+            return files::jobs::list(self, req);
+        }
         if let Some(rest) = path.strip_prefix("/v1/jobs/") {
             return files::jobs::route(self, req, rest);
         }

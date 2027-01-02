@@ -509,6 +509,8 @@ Supported tools include `oxinfer_generate_image`, `oxinfer_edit_image`,
 `oxinfer_segment`, `oxinfer_depth`, `oxinfer_world`, `oxinfer_speech` and
 `oxinfer_isolate_audio`.
 Call `oxinfer_media_job` with that `id` on the same server to see progress.
+To find a lost ID, use `oxinfer_media_jobs`. Filter your recent jobs by
+`endpoint` or `status` and set `limit` to keep the list short.
 On completion, reuse the [file IDs in the result](server.md#background-media-jobs)
 in the next call. Keep signed
 download URLs private. Use `oxinfer_cancel_media_job` to stop generation

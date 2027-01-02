@@ -473,6 +473,11 @@ curl -sS "$OXINFER/v1/images/generations" -H "Authorization: Bearer $OXINFER_KEY
   -d '{"model":"paint","prompt":"A snowy forest","n":2,"async":true}'
 ```
 
+* `GET /v1/jobs` returns your most recent media jobs on this server, newest
+  first. Filter with `endpoint` (e.g. `/v1/images/world`), `status` or
+  `limit` (1–64, default 64). The response has `data` and `has_more`.
+  Entries omit outputs, signed URLs and error details. Use the returned
+  job ID to reconnect after a reload.
 * `GET /v1/jobs/{id}` reports `queued`, `in_progress`, `completed`,
   `failed` or `cancelled`, with `stage`, `step` and `steps` when available.
   Completed jobs return the usual reference response under `result`.
@@ -480,7 +485,8 @@ curl -sS "$OXINFER/v1/images/generations" -H "Authorization: Bearer $OXINFER_KEY
   `download_url`. Poll again for fresh URLs while the
   files exist. Keep signed URLs private. A failure has an `error`.
 * `POST /v1/jobs/{id}/cancel` requests cancellation. Check the terminal
-  status since a job can finish while cancellation is in flight.
+  status since a job can finish while cancellation is in flight. A pending
+  stop is marked with `cancel_requested: true`.
 * `DELETE /v1/jobs/{id}` forgets the finished job. Delete individual
   files through `/v1/files/{file_id}` to free their space early.
 

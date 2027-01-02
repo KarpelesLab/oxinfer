@@ -1200,6 +1200,10 @@ fn edit_a_generated_file_and_read_the_result_without_inline_media() {
     let submitted = call("oxinfer_edit_image", queued, &user);
     let job = &submitted["structuredContent"];
     assert_eq!(job["status"], "queued", "{submitted}");
+    assert_eq!(
+        call("oxinfer_media_jobs", json!({}), "boot")["structuredContent"]["data"],
+        json!([])
+    );
     let status = json!({"id":job["id"]});
     let done = notifications.next();
     assert_eq!(done["event"], "job.completed", "{done}");
@@ -1207,6 +1211,14 @@ fn edit_a_generated_file_and_read_the_result_without_inline_media() {
     for tool in ["oxinfer_image_job", "oxinfer_cancel_image_job", "oxinfer_delete_image_job"] {
         assert_eq!(call(tool, status.clone(), "boot")["structuredContent"]["http_status"], 404);
     }
+    let list = call(
+        "oxinfer_media_jobs",
+        json!({"endpoint":"/v1/images/edits","status":"completed","limit":2}),
+        &user,
+    );
+    let brief = &list["structuredContent"]["data"][0];
+    assert_eq!(brief["id"], job["id"], "{list}");
+    assert!(brief.get("result").is_none() && !list.to_string().contains("download_url"));
     let poll = call("oxinfer_image_job", status.clone(), &user);
     let result = &poll["structuredContent"]["result"];
     assert_eq!(result["data"][0]["loras"], args["loras"], "{poll}");

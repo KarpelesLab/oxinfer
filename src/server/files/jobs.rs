@@ -224,8 +224,7 @@ impl Job {
         state.status()
     }
 
-    fn describe(&self, api: &Api) -> Value {
-        let state = self.state();
+    fn summary(&self, state: &State) -> Value {
         let mut v = json!({"id":self.id,"object":"job","model":self.model,"endpoint":self.endpoint,"created_at":self.created,
             "status":state.status(),"status_url":format!("/v1/jobs/{}",self.id)});
         if let Some(task) = &state.task {
@@ -236,6 +235,15 @@ impl Job {
                 v["steps"] = total.into();
             }
         }
+        if state.cancelled && state.finished.is_none() {
+            v["cancel_requested"] = true.into();
+        }
+        v
+    }
+
+    fn describe(&self, api: &Api) -> Value {
+        let state = self.state();
+        let mut v = self.summary(&state);
         if let Some(error) = &state.error {
             v["error"] = error.clone();
         }
@@ -373,6 +381,58 @@ pub(super) fn start(
             ApiError::internal(e.into())
         })?;
     Ok(Output::Full(ApiResponse::json(202, &created)))
+}
+
+/// A compact index for reconnecting clients. No result, signed link,
+/// failure details or request content is copied into the list.
+pub(in crate::server) fn list(api: &Api, req: &ApiRequest) -> ApiResult<Output> {
+    let who = owner(api, req)?;
+    if !req.method.eq_ignore_ascii_case("GET") {
+        return Err(ApiError::new(405, "use GET to list jobs"));
+    }
+    let limit = req.query_param("limit").map_or(Ok(KEEP), |v| {
+        v.parse::<usize>()
+            .ok()
+            .filter(|n| (1..=KEEP).contains(n))
+            .ok_or_else(|| ApiError::bad(format!("limit must be between 1 and {KEEP}")).param("limit"))
+    })?;
+    let endpoint = req.query_param("endpoint");
+    if endpoint.as_deref().is_some_and(|p| !supported(p)) {
+        return Err(ApiError::bad("unknown media job endpoint").param("endpoint"));
+    }
+    let status = req.query_param("status");
+    if status
+        .as_deref()
+        .is_some_and(|s| !matches!(s, "queued" | "in_progress" | "completed" | "failed" | "cancelled"))
+    {
+        return Err(ApiError::bad("unknown media job status").param("status"));
+    }
+    let jobs: Vec<_> = api
+        .files
+        .jobs
+        .current()
+        .iter()
+        .rev()
+        .filter(|j| j.owner == who && endpoint.as_deref().is_none_or(|p| p == j.endpoint))
+        .cloned()
+        .collect();
+    let mut data = Vec::new();
+    let mut more = false;
+    for job in jobs {
+        let state = job.state();
+        if status.as_deref().is_some_and(|s| s != state.status()) {
+            continue;
+        }
+        if data.len() == limit {
+            more = true;
+            break;
+        }
+        data.push(job.summary(&state));
+    }
+    Ok(Output::Full(ApiResponse::json(
+        200,
+        &json!({"object":"list","data":data,"has_more":more}),
+    )))
 }
 
 pub(in crate::server) fn route(api: &Api, req: &ApiRequest, rest: &str) -> ApiResult<Output> {
