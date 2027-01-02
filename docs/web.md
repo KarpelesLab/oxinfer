@@ -132,7 +132,7 @@ before that.
 | **Rerank** | Score up to 128 passages with [Qwen3-Reranker](server.md#document-reranking) or a [text embedding model](embeddings.md#ranking-documents). Set the task instruction and token limit for cross-encoders or the prompt names, dimensions and score weights for embeddings. Limit the results and save the ranking as JSON. |
 | **Segment** | Find objects from a text description and save a combined mask, cutout or JSON with the selected bounding boxes, areas and scores. Select an inpainting model and choose *Edit selection* or *Edit background* to open the picture and corresponding mask in Image. Enter a description there to repaint the white areas. The page combines multiple objects or inverts a selection locally. A single temporary mask and its source can both travel by ID. |
 | **Depth** | Estimate [depth](depth.md) from a photo and save the color preview or 16-bit inverse depth PNG. Select *Include per-pixel distances* to measure distances on the preview and download float32 meters. Servers with `media` also accept video and return an MP4 preview, per-frame statistics or raw float32 depth. With `media`, choose *3D panorama* to export a 2:1 image as GLB, PLY, an offline HTML viewer or a radial float32 depth map. Supply masks to separate foreground and sky layers. An existing radial map lets you skip depth estimation. |
-| **Background replies** | [Run a text prompt in the background](#background-replies), track it by ID and continue a stored conversation. Requires response storage on this server. |
+| **Background replies** | [Run a prompt with attachments in the background](#background-replies), track it by ID and continue a stored conversation. Requires response storage on this server. |
 | **Compare replies** | [Ask two chat models](#comparing-replies) the same question. Compare their answers, timings and cache reuse. |
 | **Text tools** | Inspect token IDs and their vocabulary spellings, apply a chat template, decode IDs or complete raw prompts. Set a suffix for fill-in-the-middle models. Completions support multiple inputs, multiple choices and token log probabilities. |
 | **Decisions** | Submit several typed questions with optional images and videos to [Clef-2](clef.md), or ask one choice, score or yes/no question with [JEV or GEV](decisions.md). Choose a strategy for more than 16 options. Image decisions require a compatible vision checkpoint. |
@@ -176,7 +176,14 @@ cluster model, connect to the server that will run it.
 Open **Tools → Background replies** or choose **Draft background reply**
 beside a text draft in Chat. Chat sends only the draft to this page.
 Review the local model, instructions and settings before submitting.
-**Count tokens** includes earlier turns when following up. You can
+
+Under **Attachments**, choose UTF-8 text files or add images, audio
+and video on models that accept them. To reuse a temporary file, choose
+it here or use **Open with…** in Files. The server reads attachments in
+the listed order followed by your prompt. It stores a copy with the
+reply and each follow-up, even if you delete the temporary file. Large
+attachments can fill the store quickly. **Count tokens** includes
+attachments and earlier turns when the model can count them. You can
 request a one-time [HTTPS callback](server.md#https-job-callbacks).
 
 Choose **Run in background** and copy the response ID. The server keeps
@@ -411,7 +418,7 @@ the model decide by default. Require either tool or choose one to call first
 on each message, edit or retry. The model can then answer or call another
 tool. Turning tools off or switching models resets that choice.
 
-For an attached image in Chat, Compare replies or Decisions, **Tokens per
+For an attached image in Chat, Compare replies, Background replies or Decisions, **Tokens per
 image** requests a visual token budget where the model supports one. Fewer
 tokens can speed up prompt processing at the cost of fine detail. Leave it
 blank or use 0 for the model default. Gemma 4 accepts 70, 140, 280, 560 or

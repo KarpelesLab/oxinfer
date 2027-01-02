@@ -1,12 +1,14 @@
 <script setup>
 import CallbackStatus from './CallbackStatus.vue';
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import { modelsOf, store } from '../lib/native.js';
 import { callbackIssue, running, submissionError } from '../lib/jobs.js';
 import { responseId, useBackgroundJobs } from '../lib/backgroundJobs.js';
 import CopyText from './CopyText.vue';
 import DraftInsert from './DraftInsert.vue';
+import ImageTokens, { imageTokenIssue } from './ImageTokens.vue';
 import JobCallback from './JobCallback.vue';
+import MediaInput from './MediaInput.vue';
 import ResponseInputs from './ResponseInputs.vue';
 import Reply from './Reply.vue';
 import SettingsPanel from './SettingsPanel.vue';
@@ -22,6 +24,13 @@ const canThink = computed(() => current.value?.capabilities?.includes('thinking'
 const draft = ref(null);
 const result = ref(null);
 const input = ref('');
+const attachments = shallowRef([]);
+const caps = computed(() => current.value?.capabilities);
+const media = computed(() => ['text', ...['image', 'video', 'audio'].filter(k => !caps.value?.length || caps.value.includes(k + '-input'))]);
+const hasImage = computed(() => attachments.value.some(file => file.type.startsWith('image/')));
+const canCrop = computed(() => hasImage.value && /minicpm[-_ ]?o|gemma[-_ ]?3[-_ ]/i.test([current.value?.source, model.value].join(' ')));
+const detail = ref(false);
+const imageTokens = ref('');
 const instructions = ref('');
 const effort = ref('');
 const limit = ref(1024);
@@ -45,6 +54,9 @@ watch([model, previous], () => { callback.value = null; });
 watch(parent, p => { if (!p) previous.value = ''; });
 watch(active, busy => emit('busy', busy));
 const issue = computed(() => {
+  const unsupported = attachments.value.find(file => !media.value.includes(file.type.split('/')[0]));
+  if (unsupported) return 'Remove ' + unsupported.name + ' or choose a model that accepts this file type. Text files must use UTF-8.';
+  if (hasImage.value && imageTokenIssue(imageTokens.value)) return imageTokenIssue(imageTokens.value);
   if (!Number.isSafeInteger(limit.value) || limit.value < 1) return 'Set a positive token limit.';
   if (current.value?.context_length && limit.value >= current.value.context_length) return 'Leave room for input in the context.';
   if (temperature.value !== '' && (!Number.isFinite(temperature.value) || temperature.value < 0 || temperature.value > 2)) return 'Choose a temperature from 0 to 2.';
@@ -59,27 +71,51 @@ const request = computed(() => ({
   seed: seed.value === '' ? undefined : seed.value,
   reasoning: canThink.value && effort.value ? { effort: effort.value } : undefined,
   top_logprobs: inspect.value ? 3 : undefined,
+  max_soft_tokens: hasImage.value && imageTokens.value || undefined,
+  pan_and_scan: canCrop.value && detail.value || undefined,
   // Keep counting and submission on the addressed server. Counting
   // renders the same local prompt without creating a stored response.
   store: true,
 }));
-watch(request, () => { count.value = null; error.value = ''; });
+watch([request, attachments], () => { count.value = null; error.value = ''; });
+// Build identical ordered parts for token counting and generation. Avoid
+// keeping encoded media or original filenames in the tab's job history.
+async function withFiles(body, files) {
+  if (!files.length) return body;
+  const content = [];
+  for (const file of files) {
+    const kind = file.type.split('/')[0];
+    const type = kind === 'text' ? 'input_file' : 'input_' + kind;
+    const data = await store.api.files.dataUrl(file, signal);
+    if (data.startsWith('file-')) content.push({ type, file_id: data });
+    else if (kind === 'text') content.push({ type, file_data: data });
+    else if (kind === 'audio') content.push({ type: 'audio_url', audio_url: data });
+    else content.push({ type, [kind + '_url']: data });
+  }
+  content.push({ type: 'input_text', text: body.input });
+  return { ...body, input: [{ role: 'user', content }] };
+}
+
 async function submit(countOnly) {
   if (!ready.value || (!countOnly && (full.value || callbackIssue(callback.value)))) return;
-  const body = request.value;
+  const original = request.value;
+  const files = attachments.value;
+  const unchanged = () => original === request.value && files === attachments.value;
   const notify = !countOnly && callback.value?.trim();
   working.value = countOnly ? 'count' : 'start';
   error.value = '';
   try {
+    if (!countOnly) callback.value = null;
+    const body = await withFiles(original, files);
     if (countOnly) {
       const result = await store.api.post('v1/responses/input_tokens', body, { signal });
-      if (body === request.value) count.value = result.input_tokens;
+      if (unchanged()) count.value = result.input_tokens;
     } else {
-      callback.value = null;
       const data = await store.api.post('v1/responses', { ...body, background: true, callback_url: notify || undefined }, { signal });
-      remember(data, body.input);
+      remember(data, original.input);
       reveal();
-      if (body === request.value) {
+      if (unchanged()) {
+        attachments.value = [];
         input.value = '';
         previous.value = '';
       }
@@ -114,7 +150,8 @@ function fromChat(text) {
 }
 function reuseText(text) {
   if (working.value) return;
-  if ((input.value || previous.value) && !window.confirm('Replace your current draft and start a new conversation?')) return;
+  if ((input.value || previous.value || attachments.value.length) && !window.confirm('Replace your current draft, remove attachments and start a new conversation?')) return;
+  attachments.value = [];
   previous.value = '';
   input.value = text;
   nextTick(() => draft.value?.focus());
@@ -177,7 +214,7 @@ const statuses = { queued: 'Queued', in_progress: 'Writing', completed: 'Complet
           <p class="hint">The server keeps working after you close this tab. <strong>Copy the response ID first</strong> to return with the same server and key.</p>
           <details>
             <summary>How storage works</summary>
-            <p class="hint">The server stores prompts and replies in memory. A restart clears them. As space runs out the oldest finished replies expire first. Anyone sharing your key and an ID can read that reply. This tab keeps up to 32 jobs until reload.</p>
+            <p class="hint">The server stores prompts, attachments and replies in memory. A restart clears them. As space runs out the oldest finished replies expire first. Anyone sharing your key and an ID can read that reply. This tab keeps up to 32 jobs until reload.</p>
           </details>
         </section>
         <DraftInsert target="responses" :draft="input" @insert="fromChat" />
@@ -189,6 +226,15 @@ const statuses = { queued: 'Queued', in_progress: 'Writing', completed: 'Complet
         <label class="block">{{ previous ? 'Follow-up' : 'Prompt' }}
           <textarea v-model="input" ref="draft" rows="4" class="field" placeholder="Ask a question…" :disabled="working === 'start'" />
         </label>
+        <fieldset v-if="current || attachments.length" class="attachments" :disabled="!!working">
+          <MediaInput v-model="attachments" target="responses" label="Attachments (optional)" multiple :accept="media.join(',')" />
+          <p class="hint"><template v-if="caps?.length">Accepts {{ media.join(', ') }}.</template>
+            <template v-else>Media support will be checked when the model loads.</template>
+            Text files must use UTF-8.</p>
+          <p v-if="attachments.length" class="hint">The server keeps a copy of each attachment with this reply and its follow-ups, even after a temporary file expires.</p>
+          <ImageTokens v-if="hasImage" v-model="imageTokens" />
+          <label v-if="canCrop" class="inline"><input type="checkbox" v-model="detail" /> Include detail crops</label>
+        </fieldset>
         <JobCallback v-model="callback" :disabled="!!working" />
         <div class="row-actions wrap">
           <button type="button" class="primary" :disabled="!ready || full || !!callbackIssue(callback)" @click="submit(false)">
@@ -255,6 +301,7 @@ const statuses = { queued: 'Queued', in_progress: 'Writing', completed: 'Complet
 
 <style scoped>
 .stack { overflow-wrap: anywhere; }
+.attachments { border: 0; min-width: 0; margin: 0; padding: 0; }
 .block { min-width: 0; grid-template-columns: minmax(0, 1fr); }
 .field { min-width: 0; }
 textarea { resize: vertical; }

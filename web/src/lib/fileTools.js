@@ -5,7 +5,7 @@ import { imageFeatures } from './image.js';
 
 export function fileTools(models, type, features = {}) {
   const media = type.split('/')[0];
-  if (!['image', 'video', 'audio'].includes(media)) return [];
+  if (!['image', 'video', 'audio', 'text'].includes(media)) return [];
   const image = media === 'image', audio = media === 'audio', video = media === 'video';
   const choices = [];
   for (const model of models) {
@@ -15,7 +15,11 @@ export function fileTools(models, type, features = {}) {
       const add = (target = kind, name = label) => {
         choices.push({ key: target + ':' + model.id, model, kind, target, label: name });
       };
+      if (media === 'text' && kind !== 'responses') continue;
       switch (kind) {
+        case 'responses':
+          if (media === 'text' || has(media + '-input')) add();
+          break;
         case 'chat':
           if (model.kind === 'speech' ? audio : model.kind === 'image' ? image : has(media + '-input')) add();
           break;

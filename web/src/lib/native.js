@@ -152,7 +152,7 @@ export function viewKind(m) {
 const TOOLS = {
   chat: ['Chat', 'conversation questions', { 'image-input': 'images vision', 'audio-input': 'audio', 'video-input': 'video', tools: 'tools', thinking: 'reasoning' }],
   decision: ['Decisions', 'choices scores classify', { choice: 'choice', 'image-input': 'images', 'video-input': 'video' }],
-  responses: ['Background replies', 'response storage jobs tasks queue'],
+  responses: ['Background replies', 'response storage jobs tasks queue text files', { 'image-input': 'images vision', 'audio-input': 'audio', 'video-input': 'video' }],
   language: ['Text tools', 'tokenize detokenize tokens complete completion prompts'],
   voice: ['Voice chat', 'speech to speech recording', { 'voice-cloning': 'clone a voice', 'image-input': 'images vision' }],
   image: ['Images', 'image', {

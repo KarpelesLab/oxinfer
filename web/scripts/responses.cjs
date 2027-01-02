@@ -24,7 +24,11 @@ async function smoke(page, base) {
     const req = route.request();
     const { pathname } = new URL(req.url());
     const send = (json, status = 200) => route.fulfill({ json, status });
-    if (pathname === '/api/web/info') return send({ oxinfer: true });
+    if (pathname === '/api/web/info') return send({ oxinfer: true, features: { files: true } });
+    if (pathname === '/v1/files/file-report') return send({
+      file_id: 'file-report', filename: 'report.md', content_type: 'text/markdown', status: 'ready', bytes: 1000,
+      download_url: '/v1/files/file-report/content?signature=once',
+    });
     if (pathname === '/api/web/status') return send({ role, models, response_storage: enabled, cluster: 1, downloads: [] });
     if (pathname === '/api/web/update') return send({});
     if (pathname === '/v1/cluster/models') return send({ members: [], models: [remote] });
@@ -203,6 +207,61 @@ async function smoke(page, base) {
   assert.equal(await text('A saved question').count(), 0);
   await button('Use in chat').click();
   assert.equal(await label('Message').inputValue(), 'The answer');
+  // Text files also work on text-only models. No signed URL or file
+  // contents should reach the prompt summary or browser storage.
+  models.push({ ...local, id: 'Gemma-3-demo', capabilities: ['text', 'image-input', 'audio-input', 'video-input'] });
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await page.goto(base + '?mode=files');
+  await label('Find by file ID').fill('file-report');
+  await button('Find file').click();
+  await button('Open with…').click();
+  const destinations = page.getByRole('combobox', { name: 'Tool and model' });
+  assert.deepEqual(await destinations.locator('option').evaluateAll(rows => rows.map(row => row.value).sort()),
+    ['', 'responses:Gemma-3-demo', 'responses:local']);
+  await destinations.selectOption('responses:local');
+  await button('Open').click();
+  await button('Remove report.md').waitFor();
+  await label('Prompt').fill('Describe the evidence');
+  await button('Count tokens').click();
+  await text('23 input tokens').waitFor();
+  assert.deepEqual(counted.input, [{ role: 'user', content: [
+    { type: 'input_file', file_id: 'file-report' }, { type: 'input_text', text: 'Describe the evidence' },
+  ] }]);
+  const attachments = label('Attachments (optional)');
+  const media = (name, mimeType) => ({ name, mimeType, buffer: Buffer.from('hello') });
+  await attachments.setInputFiles([media('pic.png', 'image/png'), media('recording.wav', 'audio/wav')]);
+  await page.getByText(/Remove pic.png or choose a model/).waitFor();
+  assert(await submit.isDisabled());
+  assert(await button('Count tokens').isDisabled());
+  assert.equal(await text('23 input tokens').count(), 0);
+  await label('Local language model').selectOption('Gemma-3-demo');
+  await attachments.setInputFiles([media('clip.mp4', 'video/mp4'), media('notes.txt', 'text/plain')]);
+  await label('Tokens per image').fill('-1');
+  assert(await submit.isDisabled());
+  await label('Tokens per image').fill('140');
+  await label('Include detail crops').check();
+  await button('Count tokens').click();
+  await text('23 input tokens').waitFor();
+  assert.equal(counted.pan_and_scan, true);
+  assert.equal(counted.max_soft_tokens, 140);
+  assert.deepEqual(counted.input[0].content, [
+    { type: 'input_file', file_id: 'file-report' },
+    { type: 'input_image', image_url: 'data:image/png;base64,aGVsbG8=' },
+    { type: 'audio_url', audio_url: 'data:audio/wav;base64,aGVsbG8=' },
+    { type: 'input_video', video_url: 'data:video/mp4;base64,aGVsbG8=' },
+    { type: 'input_file', file_data: 'data:text/plain;base64,aGVsbG8=' },
+    { type: 'input_text', text: 'Describe the evidence' },
+  ]);
+  await page.setViewportSize({ width: 320, height: 864 });
+  assert(await page.locator('.pane').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await submit.click();
+  await text(id(4)).waitFor();
+  assert.deepEqual(started.at(-1), { ...counted, background: true });
+  assert.equal(await button('Remove pic.png').count(), 0);
+  assert.equal(await label('Tokens per image').count(), 0);
+  assert.doesNotMatch(await page.locator('article').innerText(), /report.md|signature=|file-report|aGVsbG8=|notes.txt/);
+  const saved = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, location.href, history.state]));
+  assert.doesNotMatch(saved, /report.md|signature=|file-report|aGVsbG8=|notes.txt/);
   assert.deepEqual(errors, []);
 }
 
@@ -213,7 +272,7 @@ async function main() {
   try {
     browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
     await smoke(await browser.newPage(), vite.resolvedUrls.local[0]);
-    console.log('Background replies, storage access, token counts, callbacks, continuation, cancellation and resume passed.');
+    console.log('Background replies, attachments, storage access, token counts, callbacks, continuation, cancellation and resume passed.');
   } finally {
     await browser?.close();
     await vite.close();
