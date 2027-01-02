@@ -99,7 +99,7 @@ impl View {
         me["memory"] = json!({"budget": api.models.budget(), "free": api.memory_free()});
         me["cache"] = json!({"free": space.map(|d| d.0), "total": space.map(|d| d.1)});
         if self == Self::Inventory {
-            me["disk"] = c.disk(api);
+            me["disk"] = (*c.disk(api)).clone();
             me["models"] = api
                 .models
                 .status()

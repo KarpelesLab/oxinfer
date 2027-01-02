@@ -624,7 +624,7 @@ pub(crate) struct Cluster {
     name: Option<String>,
     platform: OnceLock<crate::platform::Platform>,
     /// The models on disk, as last listed (the listing walks the cache).
-    disk: Mutex<Option<(Instant, Value)>>,
+    disk: Mutex<Option<(Instant, Arc<Value>)>>,
     /// The cache folders that are not whole models, as last listed with them.
     partial: Mutex<Value>,
     pub(crate) auto: auto::Auto,
@@ -3176,7 +3176,7 @@ impl Cluster {
     // ---- what the node says of itself and of the cluster --------------------------------------
 
     /// The models in this machine's cache (listed at most every half minute).
-    fn disk(&self, api: &Api) -> Value {
+    fn disk(&self, api: &Api) -> Arc<Value> {
         let mut d = lock(&self.disk);
         let fresh = if self.opts.fast {
             Duration::from_secs(1)
@@ -3230,7 +3230,7 @@ impl Cluster {
         out.truncate(512);
         partial.truncate(64);
         *lock(&self.partial) = Value::Array(partial);
-        let v = Value::Array(out);
+        let v = Arc::new(Value::Array(out));
         *d = Some((Instant::now(), v.clone()));
         v
     }
@@ -3252,40 +3252,16 @@ impl Cluster {
         self.stir();
     }
 
-    /// What this node adds to `GET /v1/cluster` for the other members: who it is, its device,
-    /// its load, the models on its disk.
-    pub fn advert(&self, api: &Api, node: &mut Value) {
+    /// Local request planning needs the same hardware, load, links and memory estimates
+    /// as other members. Keep these fields in one place. Only an actual announcement
+    /// advances the push sequence or collects addresses, downloads and transfer state.
+    fn placement_fields(&self, api: &Api, node: &mut Value) {
         let (backend, gpu) = self.backend();
         let dm = crate::gpu::active().and_then(|b| b.device_memory());
         let plat = self.platform();
-        let (id, port, addrs) = {
-            let st = lock(&self.st);
-            (
-                st.ident.node_id.clone(),
-                st.listening.as_ref().map(|l| l.addr.port()),
-                self.my_addrs(&st),
-            )
-        };
         let total = crate::platform::total_memory();
         let available = crate::platform::available_memory();
         node["version"] = json!(self.version);
-        node["node"] = json!({
-            "id": id,
-            "name": self.name,
-            "protocol": self.protocol.1,
-            "protocol_min": self.protocol.0,
-            "port": port,
-            "addrs": addrs,
-            "draining": self.auto.draining(),
-            "upgrade": self.auto.upgrade_json(self, api),
-        });
-        // For the members that tell one another of their changes: this one does, whether
-        // something is in motion here, and which of its states this is.
-        if self.pushes() {
-            node["node"]["push"] = json!(true);
-            node["node"]["moving"] = json!(self.busy(api));
-            node["node"]["seq"] = json!([self.born, self.seq.fetch_add(1, Ordering::Relaxed)]);
-        }
         node["device"] = json!({
             "backend": backend,
             "name": gpu.map(|g| g.name.clone()),
@@ -3316,10 +3292,55 @@ impl Cluster {
             .iter()
             .map(|(id, l)| json!({"id": id, "rtt_us": l.rtt_us, "bytes_per_sec": l.bps, "reverse": l.reverse}))
             .collect();
-        node["disk"] = self.disk(api);
-        node["partial"] = lock(&self.partial).clone();
         let space = crate::model_cache::disk_space(api.models.cache_dir());
         node["cache"] = json!({"free": space.map(|d| d.0), "total": space.map(|d| d.1)});
+    }
+
+    /// Include the cache rows for either spelling, in listing order (see [`place::arch_in`]).
+    pub(super) fn placement(&self, api: &Api, node: &mut Value, id: &str, source: &str) {
+        self.placement_fields(api, node);
+        node["node"] = json!({"name":self.name, "draining":self.auto.draining()});
+        node["disk"] = self
+            .disk(api)
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| matches!(row.get("model").and_then(Value::as_str), Some(m) if m == id || m == source))
+            .cloned()
+            .collect();
+    }
+
+    /// What this node adds to `GET /v1/cluster` for the other members: who it is, its device,
+    /// its load, the models on its disk.
+    pub fn advert(&self, api: &Api, node: &mut Value) {
+        self.placement_fields(api, node);
+        let (id, port, addrs) = {
+            let st = lock(&self.st);
+            (
+                st.ident.node_id.clone(),
+                st.listening.as_ref().map(|l| l.addr.port()),
+                self.my_addrs(&st),
+            )
+        };
+        node["node"] = json!({
+            "id": id,
+            "name": self.name,
+            "protocol": self.protocol.1,
+            "protocol_min": self.protocol.0,
+            "port": port,
+            "addrs": addrs,
+            "draining": self.auto.draining(),
+            "upgrade": self.auto.upgrade_json(self, api),
+        });
+        // For the members that tell one another of their changes: this one does, whether
+        // something is in motion here, and which of its states this is.
+        if self.pushes() {
+            node["node"]["push"] = json!(true);
+            node["node"]["moving"] = json!(self.busy(api));
+            node["node"]["seq"] = json!([self.born, self.seq.fetch_add(1, Ordering::Relaxed)]);
+        }
+        node["disk"] = (*self.disk(api)).clone();
+        node["partial"] = lock(&self.partial).clone();
         node["downloads"] = json!(super::web::downloads_brief(api));
         node["tails"] = self.auto.tails_json();
         // (The models loaded here as copies another member asked for: [`auto::replicas`].)

@@ -448,6 +448,76 @@ fn connect_to_an_address() {
     );
 }
 
+/// Local routing consumes the same placement information as a remote observer, including
+/// an unrelated model that could be unloaded and a repo advertised under a local alias.
+#[test]
+fn local_placement_keeps_residents_and_both_cache_names() {
+    use super::super::{ApiRequest, Output, peer};
+    let dir = tiny_chat("placement");
+    let m = dir.display();
+    let opts = format!("model=here={m},device=cpu; model=idle={m},device=cpu; model=cold={m},device=cpu");
+    let api = Api::new(options(&state_dir("local-info"), &opts, |o| o.cluster.fast = false)).unwrap();
+    let body = json!({"model":"idle","messages":[{"role":"user","content":"hi"}],"max_tokens":1});
+    let out = api.handle(&ApiRequest::new(
+        "POST",
+        "/v1/chat/completions",
+        Some("application/json"),
+        body.to_string().into_bytes(),
+    ));
+    assert!(matches!(&out, Output::Full(r) if r.status == 200), "{out:?}");
+    let c = &api.cluster;
+    let disk = json!([
+        {"model":"unrelated","arch":"other"},
+        {"model":"org/files:Q4_K_M","arch":"glimmer"},
+        {"model":"here","arch":"alias"},
+    ]);
+    *super::lock(&c.disk) = Some((Instant::now(), Arc::new(disk.clone())));
+    let seq = c.seq.load(Ordering::Relaxed);
+    let small = peer::placement_json(&api, "here", "org/files:Q4_K_M");
+    assert_eq!(seq, c.seq.load(Ordering::Relaxed));
+    assert_eq!(small["disk"], json!([disk[1], disk[2]]));
+    assert_eq!(small["models"].as_array().unwrap().len(), 2);
+    let full = peer::node_json(&api);
+    assert_eq!(full["disk"], disk);
+    let arch = |node| super::place::arch_in(node, "here", "org/files:Q4_K_M");
+    assert_eq!(arch(&small).as_deref(), Some("glimmer"));
+    assert_eq!(arch(&small), arch(&full));
+    let resident = |v: &Value| {
+        let n = super::place::Node::of("local", v, true);
+        (n.evictable, n.vram_idle, n.reserved, n.held, n.limit, n.requests, n.gpu_name)
+    };
+    assert!(resident(&full).0 > 0);
+    assert_eq!(resident(&small), resident(&full));
+}
+
+#[test]
+#[ignore = "local cluster state benchmark"]
+fn local_placement_bench() {
+    use super::super::peer;
+    let api = Api::new(options(&state_dir("info-bench"), "", |o| o.cluster.fast = false)).unwrap();
+    for files in [0, 50, 500] {
+        let disk = (0..files)
+            .map(|i| {
+                json!({"model":format!("repo/{i}"), "kind":"chat",
+            "arch":"qwen4", "bytes": 29_612_982_752u64, "capabilities":["text","image-input","tools"]})
+            })
+            .collect();
+        *super::lock(&api.cluster.disk) = Some((Instant::now(), Arc::new(disk)));
+        for full in [true, false, false, true] {
+            let start = Instant::now();
+            for _ in 0..500 {
+                let v = if full {
+                    peer::node_json(&api)
+                } else {
+                    peer::placement_json(&api, "chat", "repo/13")
+                };
+                std::hint::black_box(v);
+            }
+            eprintln!("{files} files, full={full}, {:.1} us", start.elapsed().as_secs_f64() * 2e3);
+        }
+    }
+}
+
 /// A request for a model goes to the member that has it; among members that would have to
 /// load it, to one whose memory it fits in.
 #[test]

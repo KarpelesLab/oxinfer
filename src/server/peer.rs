@@ -3104,28 +3104,18 @@ impl Peers {
         remote: &[Option<PeerModel>],
         cands: &mut [Cand],
     ) {
-        let mine = node_json(api);
         // Keep one immutable advert per member through every lookup in this plan.
         let snapshots: Vec<_> = list.iter().map(|p| p.snapshot()).collect();
-        let adverts = || std::iter::once(&mine).chain(snapshots.iter().filter_map(Option::as_deref));
-        let entry = mine
-            .get("models")
-            .and_then(Value::as_array)
-            .and_then(|rows| rows.iter().find(|m| m.get("id").and_then(Value::as_str) == Some(model)));
-        let mut me = place::Node::of(&api.cluster.node_id(), &mine, true).with_entry(entry, &mine, model);
         // (What the placement is told of the model: from the first machine that lists it.)
         let mut about: Option<About> = None;
         if let Some(m) = local {
-            me.hosts = true;
-            me.files = api.models.size_on_disk(&m.spec);
-            me.need = Some(api.models.need_of(&m.spec)).filter(|n| *n > 0);
             about = Some((
                 m.spec.source.clone(),
                 m.kind.map(|k| k.as_str().to_string()),
                 m.spec.options.clone(),
             ));
         }
-        let (mut at, mut nodes) = (vec![0usize], vec![me]);
+        let (mut at, mut nodes) = (vec![0usize], vec![place::Node::default()]);
         for (i, m) in remote.iter().enumerate() {
             let (Some(m), Some(raw)) = (m, snapshots[i].as_deref()) else {
                 continue;
@@ -3154,6 +3144,19 @@ impl Peers {
             nodes.push(n);
         }
         let Some((source, kind, options)) = about else { return };
+        let mine = placement_json(api, model, &source);
+        let adverts = || std::iter::once(&mine).chain(snapshots.iter().filter_map(Option::as_deref));
+        let entry = mine
+            .get("models")
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.iter().find(|m| m.get("id").and_then(Value::as_str) == Some(model)));
+        let mut me = place::Node::of(&api.cluster.node_id(), &mine, true).with_entry(entry, &mine, model);
+        if let Some(m) = local {
+            me.hosts = true;
+            me.files = api.models.size_on_disk(&m.spec);
+            me.need = Some(api.models.need_of(&m.spec)).filter(|n| *n > 0);
+        }
+        nodes[0] = me;
         let files = nodes.iter().filter_map(|n| n.files).max().unwrap_or(0);
         let need = nodes.iter().filter_map(|n| n.need).max().unwrap_or(0);
         let fetched = super::registry::auto_name(super::web::base_of(&source));
@@ -3226,7 +3229,7 @@ impl Peers {
         if need == 0 {
             return Vec::new();
         }
-        let mine = node_json(api);
+        let mine = placement_json(api, model, model);
         // Keep one immutable advert per member through every lookup in this plan.
         let snapshots: Vec<_> = list.iter().map(|p| p.snapshot()).collect();
         let adverts = || std::iter::once(&mine).chain(snapshots.iter().filter_map(Option::as_deref));
@@ -3725,6 +3728,55 @@ pub(super) fn describe_availability(api: &Api, m: &mut Value, s: &super::registr
     if let Some(worker) = api.cluster.auto.front_of(&s.spec.id) {
         m["split"] = json!({"worker": worker, "worker_name": api.cluster.name_of(&worker)});
     }
+}
+
+/// The subset of a local announcement read by [`place::Node`] and the model lookups.
+/// Other resident models contribute evictable memory and pending loads reserve memory.
+/// Skip the public catalog, profile scans, peer status and progress of unrelated work.
+pub(super) fn placement_json(api: &Api, model: &str, source: &str) -> Value {
+    let requests = api.activity.requests();
+    let mut entries = Vec::new();
+    for s in api.models.status() {
+        let id = &s.spec.id;
+        let (state, _) = super::web::load_state(api, &s);
+        let loading = matches!(state, "queued" | "waiting" | "downloading" | "loading");
+        if id != model && !s.loaded && !loading {
+            continue;
+        }
+        let mut row = json!({
+            "id":id, "loaded":s.loaded, "state":state, "memory":s.bytes, "vram":s.vram,
+            "idle_secs":s.idle_secs.round() as u64,
+            "requests":requests.iter().filter(|r| r.peer.is_none() && r.model.as_deref().is_some_and(|m| m == id || learn::base_model(m) == id)).count(),
+        });
+        if loading {
+            row["need"] = json!(
+                api.models
+                    .size_on_disk(&s.spec)
+                    .map(|bytes| api.models.need_with_size(&s.spec, || bytes))
+            );
+        }
+        if id == model {
+            row["arch"] = json!(s.details.as_ref().and_then(|d| d.model_type.as_deref()));
+            if let Some(worker) = api.cluster.auto.front_of(id) {
+                row["split"] = json!({"worker":worker});
+            }
+            if let Some(c) = api
+                .models
+                .path_of(&s.spec)
+                .as_deref()
+                .and_then(super::cluster::place::layer_work_cached)
+            {
+                row["layer_work"] = super::cluster::place::layer_work_json(&c);
+            }
+        }
+        entries.push(row);
+    }
+    let mut node = json!({
+        "memory":{"budget":api.models.budget(), "free":api.memory_free(), "held":api.models.held(), "limit":api.models.limit},
+        "models":entries,
+    });
+    api.cluster.placement(api, &mut node, model, source);
+    node
 }
 
 /// `GET /v1/cluster`: what this machine tells the servers that name it as a peer.

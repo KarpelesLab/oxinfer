@@ -577,7 +577,7 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str, here: bool
     // of the download), or split between two members of one version that have its files, over
     // the link between those two. This member becomes the front when the best of them is a
     // split with it in front; any other is the plan's to route to.
-    let mine = peer::node_json(api);
+    let mine = peer::placement_json(api, &model, &spec.source);
     let mut me = place::Node::of(&c.node_id(), &mine, true).with_entry(model_entry(&mine, &model), &mine, &model);
     me.hosts = true;
     me.files = Some(size);
@@ -1197,7 +1197,7 @@ fn placement_of(
     probe_paths: bool,
 ) -> (place::Model, Vec<place::Node>) {
     let id = &m.spec.id;
-    let mine = peer::node_json(api);
+    let mine = peer::placement_json(api, id, &m.spec.source);
     let mut me = place::Node::of(&c.node_id(), &mine, true).with_entry(model_entry(&mine, id), &mine, id);
     me.hosts = true;
     me.files = api.models.size_on_disk(&m.spec);
