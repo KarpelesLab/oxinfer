@@ -5254,10 +5254,10 @@ impl Engine {
             Lm::Longcat { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
             Lm::Kimi { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
             Lm::Mistral5 { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
-            Lm::Ergo { .. } => bail!("reading logits is not supported for Amazon Ergo"),
+            Lm::Ergo { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
             Lm::Nemotron { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
             Lm::Inkling2 { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
-            Lm::UnlimitedOcr { .. } => bail!("reading logits is not supported for Unlimited-OCR"),
+            Lm::UnlimitedOcr { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
             Lm::Ripple { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
             Lm::Raon { model, .. } => crate::intervene::last_logits(*model, ids, chunk, iv.as_ref()),
             Lm::DeepSeek4Dspark { dec } => crate::intervene::last_logits(dec.model(), ids, chunk, iv.as_ref()),
@@ -7612,7 +7612,7 @@ pub fn save_quantized(src: &Path, out: &Path, files: &ModelFiles, quant: Quant) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -7844,6 +7844,18 @@ mod tests {
         o.set("device", "cpu").unwrap();
         o.prompt_cache = None;
         o
+    }
+
+    /// Match each row to a fresh decoder session, including a repeated prompt.
+    pub(crate) fn check_decoder_logits(dir: &Path, config: &serde_json::Value, model: &impl generate::TextLm) {
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        let tok = crate::inkling::tiny::byte_tokenizer(&[], 256);
+        std::fs::write(dir.join("tokenizer.json"), tok.to_string()).unwrap();
+        let mut e = Engine::load(dir.to_str().unwrap(), &cpu_options()).unwrap();
+        let ids = [vec![48, 49, 50], vec![51], vec![48, 49, 50]];
+        let want = ids.each_ref().map(|p| model.forward(&mut model.new_session(), p));
+        assert_eq!(e.next_logits_ids(&ids).unwrap(), want);
+        assert_eq!(e.next_logits(&["012".into(), "3".into(), "012".into()]).unwrap(), want);
     }
 
     #[test]

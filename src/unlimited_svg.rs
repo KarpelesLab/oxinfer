@@ -269,7 +269,7 @@ mod tests {
 
     /// The checkpoint `tools/unlimited_svg_tiny.py` writes (the same generator, the same tensors
     /// in the same order), in the release's layout: bf16 matrices, float32 norms and routers.
-    fn tiny_files(tag: &str, c: &OcrConfig) -> ModelFiles {
+    fn tiny_checkpoint(dir: &std::path::Path, c: &OcrConfig) {
         let mut g = Lcg(0x737667);
         let mut tensors: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
         let (v, h) = (c.vocab_size, c.hidden_size);
@@ -332,12 +332,24 @@ mod tests {
         let mut file = (head.len() as u64).to_le_bytes().to_vec();
         file.extend_from_slice(head.as_bytes());
         file.extend(data);
-        let dir = crate::testdir::path(&format!("usvg-{tag}"));
-        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("model.safetensors"), file).unwrap();
+    }
+
+    fn tiny_files(tag: &str, c: &OcrConfig) -> ModelFiles {
+        let dir = crate::testdir::TestDir::new(&format!("usvg-{tag}"));
+        tiny_checkpoint(&dir, c);
+        ModelFiles::open(&dir, true).unwrap()
+    }
+
+    #[test]
+    fn engine_logits_match_decoder() {
+        let dir = crate::testdir::TestDir::new("usvg-logits");
+        let raw = tiny_json();
+        let c = OcrConfig::from_json(&raw).unwrap();
+        tiny_checkpoint(&dir, &c);
         let files = ModelFiles::open(&dir, true).unwrap();
-        std::fs::remove_dir_all(&dir).ok();
-        files
+        let model = OcrModel::load(c, &files, Quant::Bf16).unwrap();
+        crate::engine::tests::check_decoder_logits(&dir, &raw, &model);
     }
 
     fn argmax(v: &[f32]) -> u32 {

@@ -1097,6 +1097,17 @@ mod tests {
         files
     }
 
+    #[test]
+    fn engine_logits_match_decoder() {
+        let dir = crate::testdir::TestDir::new("ergo-logits");
+        let raw = tiny_json(true, None);
+        let c = ErgoConfig::from_json(raw.clone()).unwrap();
+        tiny_checkpoint(&dir, &c, true);
+        let files = ModelFiles::open(&dir, true).unwrap();
+        let model = ErgoModel::load(c, &files, Quant::Bf16).unwrap();
+        crate::engine::tests::check_decoder_logits(&dir, &raw, &model);
+    }
+
     fn argmax(v: &[f32]) -> u32 {
         v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32
     }
