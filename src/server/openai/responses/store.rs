@@ -21,6 +21,7 @@ struct Entry {
     /// Only set while a background job may still publish a result.
     task: Option<Arc<activity::Task>>,
     callback: Mutex<Option<Box<callback::Ticket>>>,
+    receipt: Option<callback::Receipt>,
 }
 
 impl Entry {
@@ -197,7 +198,7 @@ pub(in crate::server) fn route(api: &Api, req: &ApiRequest, id: &str) -> ApiResu
         } else {
             entry
         };
-        return Ok(Output::Full(ApiResponse::new(200, "application/json", result.response.to_vec())));
+        return Ok(Output::Full(result.reply()?));
     }
     if items.is_some() && !req.method.eq_ignore_ascii_case("GET") {
         return Err(ApiError::new(405, "response input items take GET"));
@@ -218,7 +219,7 @@ pub(in crate::server) fn route(api: &Api, req: &ApiRequest, id: &str) -> ApiResu
         }
         ApiResponse::json(200, &json!({"id":id,"object":"response.deleted","deleted":true}))
     } else {
-        ApiResponse::new(200, "application/json", entry.response.to_vec())
+        entry.reply()?
     }))
 }
 
@@ -450,6 +451,7 @@ pub(super) fn save(api: &Api, pending: Option<Pending>, id: &str, response: &Val
                 response,
                 task: None,
                 callback: Default::default(),
+                receipt: None,
                 id: id.to_owned(),
             },
             api.opts.response_store,
@@ -458,6 +460,16 @@ pub(super) fn save(api: &Api, pending: Option<Pending>, id: &str, response: &Val
 }
 
 impl Entry {
+    // Do not add mutable notification status to stored conversation data.
+    fn reply(&self) -> ApiResult<ApiResponse> {
+        if let Some(receipt) = &self.receipt {
+            let mut v = self.json()?;
+            v["callback_status"] = receipt.status().into();
+            return Ok(ApiResponse::json(200, &v));
+        }
+        Ok(ApiResponse::new(200, "application/json", self.response.to_vec()))
+    }
+
     fn json(&self) -> ApiResult<Value> {
         serde_json::from_slice(&self.response).map_err(|e| ApiError::internal(e.into()))
     }
@@ -473,6 +485,7 @@ impl Entry {
                     .into_boxed_slice(),
                 task: None,
                 callback: Default::default(),
+                receipt: self.receipt.clone(),
             },
             api.opts.response_store,
             Some((self, response["status"].as_str().unwrap_or("failed"))),
@@ -526,6 +539,7 @@ pub(super) fn start(
             owner: pending.owner,
             input: pending.input.into(),
             task: Some(reg.task.clone()),
+            receipt: callback.as_ref().map(|t| t.receipt.clone()),
             callback: Mutex::new(callback.map(Box::new)),
             response: serde_json::to_vec(&response)
                 .map_err(|e| ApiError::internal(e.into()))?
@@ -534,7 +548,11 @@ pub(super) fn start(
         api.opts.response_store,
     )?;
     response["status"] = "queued".into();
+    if let Some(receipt) = &entry.receipt {
+        response["callback_status"] = receipt.status().into();
+    }
     let initial = ApiResponse::json(200, &response);
+    response.as_object_mut().unwrap().remove("callback_status");
     let server = api.clone();
     let job = entry.clone();
     let local = keys::no_fetch_now();
@@ -589,6 +607,7 @@ mod tests {
             input: vec![0; len].into(),
             task: None,
             callback: Default::default(),
+            receipt: None,
             response: vec![1; 5].into_boxed_slice(),
         };
         let lookup = |id| store.find(&[1; 32], id, false).is_ok();
@@ -628,6 +647,7 @@ mod tests {
             response: br#"{"background":true,"status":"in_progress","output":[]}"#.as_slice().into(),
             task,
             callback: Default::default(),
+            receipt: None,
         };
         let callbacks = api.callbacks.capture();
         let notify = |mut job: Entry| {
@@ -636,6 +656,7 @@ mod tests {
                 .take(&mut json!({"callback_url":"https://hooks.example/status"}))
                 .unwrap()
                 .unwrap();
+            job.receipt = Some(ticket.receipt.clone());
             job.callback = Mutex::new(Some(Box::new(ticket)));
             job
         };
@@ -689,6 +710,12 @@ mod tests {
             assert_eq!(event["status"], status);
             assert_eq!(event["status_url"], format!("/v1/responses/{id}"));
             assert!(event.get("error").is_none());
+            if id != "resp_5" {
+                let stored = store.find(&owner, id, false).unwrap();
+                let public: Value = serde_json::from_slice(&stored.reply().unwrap().body).unwrap();
+                assert_eq!(public["callback_status"], "delivered");
+                assert!(stored.json().unwrap().get("callback_status").is_none());
+            }
         }
         assert!(callbacks.empty());
     }

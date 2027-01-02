@@ -522,7 +522,9 @@ to any of these tools, to `oxinfer_generate_video` or to `oxinfer_responses`
 with `background: true`.
 The [callback](server.md#https-job-callbacks) sends the terminal status,
 job ID and relative result paths. Keep credentials out of tool arguments.
-Keep the ID in case a notification is missed.
+Keep the ID in case a notification is missed. Poll the job to see
+`callback_status` (`pending`, `delivered` or `failed`) separately from
+the generation status.
 
 For video, call `oxinfer_video_jobs` with `action` set to `list`, `get` or
 `content`. The latter two take `id`. Retrieve completed content with

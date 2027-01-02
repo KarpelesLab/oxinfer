@@ -5,7 +5,7 @@ use super::{ApiError, ApiResult, Value, json, tls, tls_client::Https};
 use purecrypto::hash::HmacSha256;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
@@ -156,7 +156,23 @@ impl Default for Service {
     }
 }
 
+/// Job history can observe the outcome without retaining the URL, HMAC
+/// key, headers or reply. This state is independent of inference success.
+#[derive(Default, Clone)]
+pub(super) struct Receipt(Arc<AtomicU8>);
+
+impl Receipt {
+    pub(super) fn status(&self) -> &'static str {
+        match self.0.load(Ordering::Relaxed) {
+            1 => "delivered",
+            2 => "failed",
+            _ => "pending",
+        }
+    }
+}
+
 pub(super) struct Ticket {
+    pub(super) receipt: Receipt,
     dest: Destination,
     key: Option<String>,
     sender: mpsc::SyncSender<Delivery>,
@@ -164,6 +180,7 @@ pub(super) struct Ticket {
 }
 
 struct Delivery {
+    receipt: Receipt,
     dest: Destination,
     signature: Option<String>,
     body: Vec<u8>,
@@ -195,7 +212,13 @@ impl Service {
             .get_or_init(Self::start)
             .clone()
             .ok_or_else(|| ApiError::new(503, "callback delivery unavailable"))?;
-        Ok(Some(Ticket { dest, key, sender, slot }))
+        Ok(Some(Ticket {
+            dest,
+            key,
+            sender,
+            slot,
+            receipt: Receipt::default(),
+        }))
     }
 
     fn start() -> Option<mpsc::SyncSender<Delivery>> {
@@ -240,6 +263,7 @@ impl Ticket {
         if self
             .sender
             .try_send(Delivery {
+                receipt: self.receipt,
                 dest: self.dest,
                 signature,
                 body,
@@ -252,7 +276,21 @@ impl Ticket {
     }
 }
 
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        // Only an acknowledged POST succeeds. This covers queue, DNS,
+        // connection, TLS and response errors without storing their details.
+        if self.receipt.status() == "pending" {
+            self.receipt.0.store(2, Ordering::Relaxed);
+        }
+    }
+}
+
 impl Delivery {
+    fn acknowledge(&self) {
+        self.receipt.0.store(1, Ordering::Relaxed);
+    }
+
     fn send(&self, mut stream: impl Read + Write) -> io::Result<()> {
         write!(
             stream,
@@ -279,6 +317,7 @@ impl Delivery {
                 .and_then(|s| s.parse::<u16>().ok())
                 .is_some_and(|s| (200..300).contains(&s))
         {
+            self.acknowledge();
             Ok(())
         } else {
             Err(io::Error::other("callback was not acknowledged"))
@@ -298,6 +337,7 @@ impl Capture {
         // This also waits for any queued model load, remote inference and
         // encoding. A debug test under load can spend seconds on each.
         let delivery = self.0.recv_timeout(Duration::from_secs(30)).expect("no terminal callback");
+        delivery.acknowledge();
         serde_json::from_slice(&delivery.body).unwrap()
     }
     pub(super) fn empty(&self) -> bool {
@@ -409,7 +449,10 @@ mod tests {
         let rx = service.capture();
         let secret = "test-0123456789abcdef";
         let mut fields = json!({"callback_url":"https://hooks.example:8443/v?a=1","callback_secret":secret,"prompt":"private"});
-        service.take(&mut fields).unwrap().unwrap().finish("video", "video_42", "completed");
+        let ticket = service.take(&mut fields).unwrap().unwrap();
+        let receipt = ticket.receipt.clone();
+        ticket.finish("video", "video_42", "completed");
+        assert_eq!(receipt.status(), "pending");
         assert_eq!(fields, json!({"prompt":"private"}));
         let delivery = rx.0.recv().unwrap();
         let event: Value = serde_json::from_slice(&delivery.body).unwrap();
@@ -432,6 +475,7 @@ mod tests {
         }
         let mut ok = Wire(b"HTTP/1.1 204 No Content\r\n\r\n", Vec::new());
         delivery.send(&mut ok).unwrap();
+        assert_eq!(receipt.status(), "delivered");
         let request = String::from_utf8(ok.1).unwrap();
         assert!(request.starts_with("POST /v?a=1 HTTP/1.1\r\nHost: hooks.example:8443\r\n"));
         assert!(request.contains(&format!("X-Oxinfer-Signature: sha256={mac}\r\n")));
@@ -442,7 +486,16 @@ mod tests {
                 .send(Wire(b"HTTP/1.1 307 Redirect\r\nLocation: https://localhost/\r\n", Vec::new()))
                 .is_err()
         );
-        assert!(delivery.send(Wire(b"HTTP/1.1 500 Error\r\n", Vec::new())).is_err());
+        let ticket = service
+            .take(&mut json!({"callback_url":"https://hooks.example/failed"}))
+            .unwrap()
+            .unwrap();
+        let receipt = ticket.receipt.clone();
+        ticket.finish("job", "job_42", "completed");
+        let failed = rx.0.recv().unwrap();
+        assert!(failed.send(Wire(b"HTTP/1.1 500 Error\r\n", Vec::new())).is_err());
+        drop(failed);
+        assert_eq!(receipt.status(), "failed");
     }
 
     #[test]

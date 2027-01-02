@@ -92,6 +92,7 @@ pub(crate) struct Job {
     node_id: String,
     cancel: Arc<AtomicBool>,
     st: Mutex<State>,
+    receipt: Option<super::callback::Receipt>,
 }
 
 impl Job {
@@ -107,7 +108,7 @@ impl Job {
         let elapsed = s
             .started
             .map(|t| s.finished.unwrap_or_else(Instant::now).duration_since(t).as_secs_f64());
-        json!({
+        let mut value = json!({
             "id": self.id,
             "object": "video",
             "model": self.model,
@@ -140,7 +141,11 @@ impl Job {
                 "audio": s.files.wav.as_ref().map(|b| b.len()),
                 "thumbnail": s.files.thumbnail.as_ref().map(|b| b.len()),
             },
-        })
+        });
+        if let Some(receipt) = &self.receipt {
+            value["callback_status"] = receipt.status().into();
+        }
+        value
     }
 
     fn set(&self, f: impl FnOnce(&mut State)) {
@@ -591,6 +596,7 @@ pub(super) fn create_local(api: &Arc<Api>, req: &ApiRequest, owner: [u8; 32]) ->
         node: super::web::hostname().unwrap_or_else(|| node_id.chars().take(8).collect()),
         node_id,
         cancel: Arc::new(AtomicBool::new(false)),
+        receipt: callback.as_ref().map(|t| t.receipt.clone()),
         st: Mutex::new(State {
             status: "queued",
             stage: "queued",

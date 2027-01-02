@@ -690,6 +690,7 @@ fn background_image_jobs_keep_owner_cancel_and_commit_batches() {
     let lease = api.models.acquire("paint", crate::server::registry::Kind::Image).unwrap();
     let queued = submit(&body, 202);
     assert_eq!(queued["status"], "queued");
+    assert_eq!(queued["callback_status"], "pending");
     let path = queued["status_url"].as_str().unwrap();
     let cancel = format!("{path}/cancel");
     call(&api, "DELETE", path, &user, &[], 409);
@@ -711,6 +712,7 @@ fn background_image_jobs_keep_owner_cancel_and_commit_batches() {
     assert!(event.get("result").is_none() && event.get("content_url").is_none());
     let finished = read(path);
     assert_eq!(finished["status"], "completed");
+    assert_eq!(finished["callback_status"], "delivered");
     for v in [&event, &finished, &queued] {
         let s = v.to_string();
         for text in ["0123456789abcdef", "events.example", "lake", "b64_json"] {

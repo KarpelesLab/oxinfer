@@ -376,6 +376,7 @@ fn remote_video_jobs_cancel_and_download_each_variant() {
         assert_eq!(list["first_id"], path.trim_start_matches("/v1/videos/"));
         assert_eq!(list["has_more"], true);
         assert_eq!(list["data"][0]["status"], "completed");
+        assert_eq!(list["data"][0]["callback_status"], "delivered");
         call(n, "GET", &path, Some(&bob), &[], 404);
         call(n, "DELETE", &path, Some(&bob), &[], 404);
         call(n, "GET", &format!("{path}/events"), Some(&bob), &[], 404);

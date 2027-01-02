@@ -541,6 +541,12 @@ already be gone. In a cluster the video worker sends the video event. The
 accepting gateway sends background media events even for a remote worker. Enable
 the receiver on each eligible worker and use the gateway for retrieval.
 
+When a callback was requested, the job's HTTP response includes
+`callback_status`. It starts as `pending`. Check the job again after
+completion to see `delivered` for an HTTP 2xx acknowledgement or
+`failed` for a delivery error. Neither outcome changes the job's own
+status. The receiver URL and its reply stay out of job history.
+
 For authenticated events, supply a separate random `callback_secret` of
 16–256 UTF-8 bytes in the same submission over a secure connection.
 Use a dedicated secret for this purpose. The header

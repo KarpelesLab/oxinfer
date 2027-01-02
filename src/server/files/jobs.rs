@@ -132,6 +132,7 @@ pub(in crate::server) struct Job {
     owner: Owner,
     model: Option<String>,
     endpoint: String,
+    receipt: Option<callback::Receipt>,
     created: u64,
     state: Mutex<State>,
 }
@@ -227,6 +228,9 @@ impl Job {
     fn summary(&self, state: &State) -> Value {
         let mut v = json!({"id":self.id,"object":"job","model":self.model,"endpoint":self.endpoint,"created_at":self.created,
             "status":state.status(),"status_url":format!("/v1/jobs/{}",self.id)});
+        if let Some(receipt) = &self.receipt {
+            v["callback_status"] = receipt.status().into();
+        }
         if let Some(task) = &state.task {
             let p = task.snapshot();
             v["stage"] = p.stage.as_str().into();
@@ -352,6 +356,7 @@ pub(super) fn start(
         owner,
         model,
         endpoint: path.to_string(),
+        receipt: options.callback.as_ref().map(|t| t.receipt.clone()),
         created: now(),
         state: Default::default(),
     });

@@ -1246,16 +1246,16 @@ fn signed_callback_reaches_an_https_receiver() {
     let service = crate::server::callback::Service::for_test(origin.clone());
     let rx = service.capture();
     let mut fields = serde_json::json!({"callback_url":format!("{origin}/ready"), "callback_secret":"test-secret-example"});
-    service
-        .take(&mut fields)
-        .unwrap()
-        .unwrap()
-        .finish("response", "resp_one", "completed");
+    let ticket = service.take(&mut fields).unwrap().unwrap();
+    let receipt = ticket.receipt.clone();
+    ticket.finish("response", "resp_one", "completed");
+    assert_eq!(receipt.status(), "pending");
     let tcp = dial(addr).unwrap();
     let server = std::thread::spawn(move || {
         let _ = connection(listener.accept().unwrap().0, &shared, IO_TIMEOUT);
     });
     let (stream, _, _) = Https::with_config(tcp, &config).unwrap();
     rx.deliver(stream);
+    assert_eq!(receipt.status(), "delivered");
     server.join().unwrap();
 }
