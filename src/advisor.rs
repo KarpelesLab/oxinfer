@@ -484,6 +484,9 @@ pub(crate) const fn gigaam_caps(kind: crate::gigaam::Kind) -> &'static [Cap] {
 }
 const EDIT: &[Cap] = &[ImageEdit];
 const JANUS: &[Cap] = &[TextToImage, ImageInput, Text];
+/// A Stable Diffusion 1.x checkpoint, and an SDXL one.
+const SD15: &[Cap] = &[TextToImage, ImageToImage, Inpainting];
+const SDXL: &[Cap] = &[TextToImage, ImageToImage, Inpainting, SizeConditioning];
 const PARAMS: &str = "bytes per token and layers from the parameter count";
 /// Mistral 5 Nano (measured on a DGX Spark and a Mac Studio M3 Ultra, see docs/mistral-5.md).
 const MISTRAL5_NANO: &str = "tested on a DGX Spark: 17-19 tok/s with CUDA (the steps' products on the device; 22 with --quant q8, 28 with q4) \
@@ -1457,6 +1460,20 @@ pub const CATALOG: &[Model] = &[
         2.0,
         &[Inpainting],
     ),
+    // Community fine-tunes of SD 1.5, from diffusers conversions (docs/stable-diffusion.md,
+    // "Community checkpoints"): the full-precision files, stored as bf16.
+    Model::new("Lykon/dreamshaper-8", Kind::Image, 1.1, 4.3, SD15)
+        .family("DreamShaper 8")
+        .note("SD 1.5 fine-tune, general purpose"),
+    Model::new("frankjoshua/lyriel_v16", Kind::Image, 1.1, 4.3, SD15)
+        .family("Lyriel")
+        .note("SD 1.5 fine-tune (Lyriel v1.6): fantasy, portraits"),
+    Model::new("gsdf/Counterfeit-V2.5", Kind::Image, 1.1, 4.3, SD15)
+        .family("Counterfeit")
+        .note("SD 1.5 anime fine-tune; prompts in danbooru tags"),
+    Model::new("digiplay/Koji_v2.1_diffusers", Kind::Image, 1.1, 4.3, SD15)
+        .family("Koji")
+        .note("SD 1.5 anime fine-tune (Koji v2.1); prompts in danbooru tags"),
     Model::new("timbrooks/instruct-pix2pix", Kind::Image, 1.1, 2.0, EDIT),
     Model::new("vinesmsuic/magicbrush-jul7", Kind::Image, 1.1, 4.3, EDIT),
     Model::new("stabilityai/sd-turbo", Kind::Image, 1.3, 2.6, &[TextToImage, ImageToImage]).note("one step"),
@@ -1471,6 +1488,22 @@ pub const CATALOG: &[Model] = &[
         &[TextToImage, ImageToImage, Inpainting, SizeConditioning],
     )
     .note("fp16 files"),
+    // Community fine-tunes and merges of SDXL, from diffusers conversions.
+    Model::new("Lykon/dreamshaper-xl-1-0", Kind::Image, 3.5, 13.9, SDXL)
+        .family("DreamShaper XL")
+        .note("SDXL fine-tune, general purpose"),
+    Model::new("Lykon/dreamshaper-xl-v2-turbo", Kind::Image, 3.5, 13.9, SDXL)
+        .family("DreamShaper XL")
+        .note("few-step SDXL merge: --steps 6 --guidance 2 --sampler euler_a"),
+    Model::new("frankjoshua/albedobaseXL_v21", Kind::Image, 3.5, 13.9, SDXL)
+        .family("AlbedoBase XL")
+        .note("SDXL merge (AlbedoBase XL v2.1)"),
+    Model::new("John6666/hassaku-xl-illustrious-v31-sdxl", Kind::Image, 3.5, 6.9, SDXL)
+        .family("Hassaku XL Illustrious")
+        .note("SDXL (Illustrious) anime fine-tune, v3.1, fp16 files; prompts in danbooru tags"),
+    Model::new("John6666/wai-nsfw-illustrious-sdxl-v150-sdxl", Kind::Image, 3.5, 6.9, SDXL)
+        .family("WAI-NSFW-illustrious-SDXL")
+        .note("SDXL (Illustrious) anime fine-tune, v15, adult content, fp16 files; prompts in danbooru tags"),
     Model::new("deepseek-ai/Janus-Pro-7B", Kind::Image, 7.4, 14.8, JANUS).note("384x384"),
     Model::new(
         "v2ray/stable-diffusion-3-medium-diffusers",

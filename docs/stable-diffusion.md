@@ -984,6 +984,62 @@ Both stay close to the float32 reference; oxinfer's gap is mostly the bf16 stora
 weights (with the reference's weights rounded to bf16 too, the shorter runs of the table above
 agree to 68-80 dB), stable-diffusion.cpp's its fp16 weights and activations.
 
+### Community checkpoints
+
+Fine-tunes and merges of SD 1.5 and SDXL load as their base models do, from a diffusers
+conversion on Hugging Face. These are in the model catalog (the web GUI's Models view), and each
+generated an image here from its repo id, at its defaults (25 steps; guidance 7.5 and Euler
+ancestral for SD 1.5, guidance 5 and the repository's scheduler for SDXL) unless noted:
+
+| Model | `--model` | Base | Download |
+|---|---|---|---|
+| DreamShaper 8 | `Lykon/dreamshaper-8` | SD 1.5 | 4.3 GB |
+| Lyriel v1.6 | `frankjoshua/lyriel_v16` (`.bin` weights; v1.2: `Yntec/Lyriel`) | SD 1.5 | 4.3 GB |
+| Counterfeit V2.5 | `gsdf/Counterfeit-V2.5` (V3.0: `danbrown/Counterfeit-v3-0`) | SD 1.5 | 4.3 GB |
+| Koji v2.1 | `digiplay/Koji_v2.1_diffusers` | SD 1.5 | 4.3 GB |
+| DreamShaper XL 1.0 | `Lykon/dreamshaper-xl-1-0` | SDXL | 13.9 GB |
+| DreamShaper XL Turbo v2 | `Lykon/dreamshaper-xl-v2-turbo` with `--steps 6 --guidance 2 --sampler euler_a` | SDXL | 13.9 GB |
+| AlbedoBase XL v2.1 | `frankjoshua/albedobaseXL_v21` (v1.3: `frankjoshua/albedobaseXL_v13`) | SDXL | 13.9 GB |
+| Hassaku XL (Illustrious) v3.1 | `John6666/hassaku-xl-illustrious-v31-sdxl` | SDXL (Illustrious) | 6.9 GB (fp16) |
+| WAI-NSFW-illustrious-SDXL v15 | `John6666/wai-nsfw-illustrious-sdxl-v150-sdxl` | SDXL (Illustrious) | 6.9 GB (fp16) |
+
+```sh
+oxinfer --model John6666/wai-nsfw-illustrious-sdxl-v150-sdxl --size 1024x1024 \
+    -p "1girl, silver hair, kimono, cherry blossoms, masterpiece, best quality" \
+    --negative "lowres, bad anatomy, bad hands, worst quality, low quality" -o out.png
+oxinfer --model gsdf/Counterfeit-V2.5 --size 512x768 -p "1girl, silver hair, kimono" -o out.png
+```
+
+On an RTX PRO 6000 (CUDA, shared with other work, January 2, 2027), 25 steps with guidance:
+1.1 s of denoising for a 512x512 SD 1.5 image, 1.5 to 1.7 s at 512x768, 5.3 s for a 1024x1024
+SDXL image (0.11 s a UNet pass); loading takes 0.5 s and 1.7 s once the files are in the page
+cache. The images were looked at, not compared with diffusers' for these weights: the pipeline
+is the one compared above on the base models.
+
+What to know:
+
+- **The anime models** (Counterfeit, Koji, Hassaku, WAI, and Illustrious, NoobAI and Pony
+  models generally) are prompted in danbooru tags, with quality tags and a negative prompt.
+- **CLIP skip.** The SDXL pipeline conditions on the penultimate layer of both text encoders,
+  which is what "clip skip 2" means for SDXL, so Illustrious models get what their pages ask
+  for. There is no `--clip-skip` for SD 1.x: Counterfeit, Koji and other anime SD 1.5 models,
+  whose pages recommend 2, run on the last layer.
+- **Samplers** are Euler and Euler ancestral (and LCM): a page that asks for DPM++ 2M Karras
+  or DPM++ SDE gets `euler_a`, which these models also accept.
+- **"Turbo" in a name** selects the one-step defaults of SD-Turbo and SDXL-Turbo. DreamShaper
+  XL Turbo is a few-step merge, not a one-step model: give it `--steps 6 --guidance 2
+  --sampler euler_a` (its page: 4 to 8 steps, CFG 2).
+- **Old VAE files.** A VAE saved by diffusers before 0.16 (`query`, `key`, `value`,
+  `proj_attn` in its attention block: both Counterfeit repositories) is read as the current
+  layout is.
+- **Single-file checkpoints are not read**, here as for the base models: a `.safetensors`
+  checkpoint from CivitAI, or the one beside the folders in several of these repositories, is
+  not loaded (`--model civitai:...` says so). Versions that exist only as a single file
+  (AlbedoBase XL v3.1, for one) need a diffusers conversion. The safety checker of a
+  repository that has one is neither fetched nor run.
+- **LoRAs** go on top as for the base models, [from CivitAI](#loras-from-civitai) too. An
+  Illustrious or Pony LoRA is an SDXL LoRA.
+
 ### Prompt weighting (compel syntax)
 
 Prompts written for [compel](https://github.com/damian0815/compel) (2.5.1), the prompt-weighting
