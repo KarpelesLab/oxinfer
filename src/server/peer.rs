@@ -4264,6 +4264,71 @@ mod tests {
         peers
     }
 
+    /// A shiro-sized GPU, its four sessions full, and the same model
+    /// loaded on an idle L40S. The first member may report only aggregate
+    /// figures, as in a rolling upgrade.
+    fn route_glimmer(files: usize, repeats: usize) {
+        let api =
+            Api::new(crate::server::ServerOptions::from_pairs("web=0;update_check=0;keys_dir=none;learn_dir=none;log=0").unwrap()).unwrap();
+        let peers =
+            Peers::new(&crate::server::ServerOptions::from_pairs("peer=127.0.0.1:1,key=a;peer=127.0.0.1:2,key=b").unwrap()).unwrap();
+        let model = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q8_0";
+        let bytes = 29_612_982_752u64;
+        let disk: Vec<Value> = (0..files)
+            .map(|i| json!({"model":format!("repo/other-{i}"),"kind":"chat","bytes":bytes}))
+            .collect();
+        let publish = |i: usize, requests: usize| {
+            let p = &peers.peers()[i];
+            let name = ["NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "NVIDIA L40S"][i];
+            assert!(p.pushed(&json!({
+                "object":"cluster.node", "node":{"name":name}, "disk":disk,
+                "device":{"backend":"cuda","name":name,"vram_total": ([96_000_000_000u64,48_000_000_000][i])},
+                "models":[{"id":model,"kind":"chat","loaded":true,"source":model,"size":bytes,
+                           "need":bytes,"requests":requests,"parallel":4,"forwarded":{}}],
+                "load":{"requests":requests,"models":{model:{"peak_tokens_per_sec":([150.7,0.0][i])}}}
+            })));
+            lock(&p.st).up = true;
+        };
+        let path = "/v1/chat/completions";
+        let req = ApiRequest::new(
+            "POST",
+            path,
+            Some("application/json"),
+            json!({"model":model}).to_string().into_bytes(),
+        );
+        let first = || peers.plan(&api, &req, path, false).unwrap().unwrap().order[0];
+        publish(0, 3);
+        publish(1, 0);
+        assert_eq!(first(), 1);
+        publish(0, 4);
+        assert_eq!(first(), 2);
+        let start = Instant::now();
+        for _ in 0..repeats {
+            assert_eq!(first(), 2);
+        }
+        if repeats > 0 {
+            eprintln!(
+                "{files} files per member, {:.1} us/plan",
+                start.elapsed().as_secs_f64() * 1e6 / repeats as f64
+            );
+        }
+        publish(1, 4);
+        assert_eq!(first(), 1);
+    }
+
+    #[test]
+    fn a_full_blackwell_routes_glimmer_to_an_idle_l40s() {
+        route_glimmer(4, 0);
+    }
+
+    #[test]
+    #[ignore = "routing benchmark"]
+    fn glimmer_routing_bench() {
+        for files in [0, 50, 500, 2000] {
+            route_glimmer(files, 200);
+        }
+    }
+
     #[test]
     fn peer_adapters_are_public_ids_from_eligible_copies_only() {
         let peers = image_peers([
