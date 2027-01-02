@@ -2440,10 +2440,12 @@ impl VoiceIsolator {
             bail!("the audio contains NaN or infinite samples");
         }
         let sr = self.sample_rate();
+        let converted;
         let x = if rate == sr {
-            pcm.to_vec()
+            pcm
         } else {
-            crate::audio::resample_kaiser_best(pcm, rate as usize, sr as usize)
+            converted = crate::audio::resample_kaiser_best(pcm, rate as usize, sr as usize);
+            &converted
         };
         let cancel = || self.cancel.load(std::sync::atomic::Ordering::Relaxed);
         // The blocks' (or windows') temporaries are megabytes each and of the same sizes from
@@ -2480,7 +2482,7 @@ impl VoiceIsolator {
         }
         let overlap = ((overlap_s * sr as f64) as usize).min(chunk / 2);
         let passes = o.offline_passes.unwrap_or(c.offline_passes).max(1);
-        let mut y = self.net.enhance(&x, chunk, overlap, &cancel)?;
+        let mut y = self.net.enhance(x, chunk, overlap, &cancel)?;
         for _ in 1..passes {
             y = self.net.enhance(&y, chunk, overlap, &cancel)?;
         }

@@ -427,11 +427,15 @@ pub fn wav_bytes_f32_channels(samples: &[f32], sample_rate: u32, channels: u16) 
 /// Reads a WAV file's samples (PCM 8/16/24/32-bit or IEEE float 32/64, channels averaged) and
 /// its sample rate.
 pub fn read_wav(bytes: &[u8]) -> Result<Audio> {
-    let (inter, ch, sample_rate) = read_wav_interleaved(bytes)?;
-    let samples = inter
-        .chunks_exact(ch)
-        .map(|f| f.iter().fold(0f32, |a, v| a + v) / ch as f32)
-        .collect();
+    let (mut samples, ch, sample_rate) = read_wav_interleaved(bytes)?;
+    if ch > 1 {
+        // Downmix into the consumed portion of the interleaved buffer.
+        let frames = samples.len() / ch;
+        for i in 0..frames {
+            samples[i] = samples[i * ch..(i + 1) * ch].iter().sum::<f32>() / ch as f32;
+        }
+        samples.truncate(frames);
+    }
     Ok(Audio { samples, sample_rate })
 }
 
@@ -439,6 +443,9 @@ pub fn read_wav(bytes: &[u8]) -> Result<Audio> {
 /// rate.
 pub fn read_wav_channels(bytes: &[u8]) -> Result<(Vec<Vec<f32>>, u32)> {
     let (inter, ch, rate) = read_wav_interleaved(bytes)?;
+    if ch == 1 {
+        return Ok((vec![inter], rate));
+    }
     let n = inter.len() / ch;
     let out = (0..ch).map(|c| (0..n).map(|i| inter[i * ch + c]).collect()).collect();
     Ok((out, rate))
