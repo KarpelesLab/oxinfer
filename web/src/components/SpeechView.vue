@@ -46,7 +46,7 @@ function voiceLabel(v) {
   const extra = [v.language, v.label && v.label !== v.name ? v.label : '', v.description].filter(Boolean).join(', ');
   return extra ? `${v.name} (${extra})` : v.name;
 }
-const example = 'Hello! This voice was made on your own computer.';
+const example = 'Hello! This voice was made with oxinfer.';
 const text = ref(example);
 function insertText(value) {
   sound.value = false;

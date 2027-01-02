@@ -98,11 +98,11 @@ export class HttpApi {
     this.files = new TemporaryFiles(this);
   }
 
-  setKey(key) {
+  setKey(key, remember = true) {
     if (key !== this.key) this.files.reset();
     this.key = key;
     try {
-      if (key) localStorage.setItem(KEY_STORE, key);
+      if (key && remember) localStorage.setItem(KEY_STORE, key);
       else localStorage.removeItem(KEY_STORE);
     } catch {
       /* private mode */

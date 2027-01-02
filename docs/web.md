@@ -46,6 +46,17 @@ or when their memory is needed.
 
 ## The GUI
 
+When a server hosts the page, the title shows its name or address.
+The server receives messages and attachments. In a cluster it can
+route them to another member. On plain HTTP a network observer can
+read prompts and API keys, so use HTTPS on remote networks.
+
+The sign-in form remembers an accepted key by default. On a shared device,
+turn off *Remember key in this browser* to use it for this page only.
+To remove a saved key, open *Tools → Connect apps* and choose *Forget
+API key and reload*. The page clears its drafts and conversation. This
+leaves the key valid on the server and in other open tabs.
+
 The page asks `/api/web/info` at start. When that answers it runs in native mode; hosted on its
 own (GitHub Pages, `npm run dev`) the request fails and the page runs the wasm engine in the tab
 as before. Both modes are the same Vue app: `web/src/lib/chat.js` and `web/src/lib/image.js` hold

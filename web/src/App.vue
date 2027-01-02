@@ -68,10 +68,15 @@ const userKey = computed(() => native.value && store.status?.role === 'user');
 const modes = computed(() => (!native.value ? WASM_MODES : (userKey.value ? USER_MODES : NATIVE_MODES).filter((m) => m !== 'files' || store.api?.files.enabled)));
 
 const connectId = ref('');
+const serverAddress = location.host;
+const plainHttp = location.protocol === 'http:' && !window.isSecureContext;
+watch([native, () => store.info?.hostname], ([server, name]) => {
+  if (server) document.title = `oxinfer on ${name || serverAddress}`;
+});
 provide('selectPage', setMode);
 const hostLine = computed(() => {
   if (!native.value) return 'In this browser';
-  const host = store.info?.hostname || 'Local server';
+  const host = store.info?.hostname || serverAddress;
   const members = store.cluster?.members.length;
   return [host, members ? members + ' nodes' : '', userKey.value ? 'User key' : ''].filter(Boolean).join(' · ');
 });
@@ -240,6 +245,9 @@ async function forgetDownloads() {
 
 // ---- native ---------------------------------------------------------------------------------
 const keyDraft = ref('');
+const rememberKey = ref(true);
+const checkingKey = ref(false);
+const keyError = ref('');
 const chatModel = computed({
   get: () => store.chosen.chat || '',
   set: (v) => (store.chosen.chat = v),
@@ -302,7 +310,7 @@ const supportsTools = computed(() => {
 watch([chatModel, imageChat, audioChat, supportsTools], resetNativeSystem);
 
 function resetNativeSystem() {
-  nativeSystem.value = audioChat.value ? '' : systemPrompt({ tools: toolsOn.value && supportsTools.value, native: store.status?.platform || 'this computer', modelName: chatModelInfo.value?.id || '' });
+  nativeSystem.value = audioChat.value ? '' : systemPrompt({ tools: toolsOn.value && supportsTools.value, native: store.status?.platform || 'oxinfer', modelName: chatModelInfo.value?.id || '' });
 }
 
 // The unauthenticated probe can hide capabilities. Check again with the
@@ -318,11 +326,26 @@ async function refreshInfo() {
 }
 
 async function saveKey() {
-  store.api.setKey(keyDraft.value.trim());
-  keyDraft.value = '';
-  await refreshInfo();
-  await refresh();
-  fitMode();
+  const key = keyDraft.value.trim();
+  if (!key || checkingKey.value) return;
+  keyError.value = '';
+  checkingKey.value = true;
+  try {
+    // Keep a manually entered key in memory until the server accepts it.
+    store.api.setKey(key, false);
+    keyDraft.value = '';
+    await refreshInfo();
+    await refresh();
+    if (!store.status || store.needKey) {
+      store.api.setKey('');
+      keyError.value = store.error || 'The server rejected that API key. Check it and try again.';
+      return;
+    }
+    if (rememberKey.value) store.api.setKey(key);
+    fitMode();
+  } finally {
+    checkingKey.value = false;
+  }
 }
 
 // Check even a history entry that used to be valid. The key may have
@@ -353,8 +376,6 @@ function onNativeTools(on) {
 onMounted(async () => {
   backend.value = await detectBackend();
   if (native.value) {
-    const host = backend.value.info?.hostname;
-    document.title = host ? `oxinfer on ${host}` : 'oxinfer: local models';
     const api = new HttpApi(backend.value.info);
     setup(api, backend.value.info);
     window.addEventListener('popstate', fitMode);
@@ -408,11 +429,16 @@ onMounted(async () => {
   <!-- ---------------------------------------------------------------- native backend -->
   <template v-else-if="native">
     <main v-if="store.needKey" class="layout single">
-      <form class="keyform" @submit.prevent="saveKey">
+      <form class="keyform" @submit.prevent="saveKey" :aria-busy="checkingKey">
         <h2>This server needs an API key</h2>
-        <p class="hint">The one it was started with (<code>--api-key</code>), or one made for you (<code>oxinfer keys add</code>, or API keys under Server on this page for an admin). The key stays in this browser.</p>
-        <label class="block">API key <input v-model="keyDraft" class="field" type="password" autocomplete="current-password" autofocus /></label>
-        <button class="primary" type="submit" :disabled="!keyDraft.trim()">Continue</button>
+        <p>Connecting to <strong>{{ serverAddress }}</strong></p>
+        <p v-if="plainHttp" class="hint warn-text">HTTP sends your key and requests over the network without encryption. Use HTTPS where available.</p>
+        <p class="hint">Use the key the server started with (<code>--api-key</code>) or one its admin made for you.</p>
+        <label class="block">API key <input v-model="keyDraft" class="field" type="password" autocomplete="current-password" autofocus :disabled="checkingKey" @input="keyError = ''" /></label>
+        <label class="inline"><input v-model="rememberKey" type="checkbox" :disabled="checkingKey" /> Remember key in this browser</label>
+        <p v-if="!rememberKey" class="hint">Reloading or closing this page clears the key from oxinfer.</p>
+        <p v-if="keyError" role="alert" class="error">{{ keyError }}</p>
+        <button class="primary" type="submit" :disabled="checkingKey || !keyDraft.trim()">{{ checkingKey ? 'Checking…' : 'Continue' }}</button>
       </form>
     </main>
     <main v-else-if="!store.status" class="layout single" :aria-busy="!store.error">
@@ -444,6 +470,7 @@ onMounted(async () => {
         >
           <template #model>
             <ModelPicker v-model="chatModel" kind="chat" title="Chat model" @manage="setMode('models')" />
+            <p v-if="store.status?.cluster" class="hint">Messages and attachments can run on other members of this cluster.</p>
           </template>
           <template #after>
             <details class="more">
@@ -617,6 +644,8 @@ onMounted(async () => {
   padding: 0 clamp(1rem, 4vw, 3rem);
 }
 .keyform {
+  min-width: 0;
+  overflow-wrap: anywhere;
   max-width: 28rem;
   padding: 2rem clamp(1rem, 4vw, 3rem);
 }

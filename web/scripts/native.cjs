@@ -59,7 +59,7 @@ async function smoke(page, url) {
     if (signed && key) errors.push('signed request leaked authorization');
     if (!signed && pathname.startsWith('/v1/') && key !== 'Bearer user-key') errors.push('missing authorization on ' + pathname);
     if (pathname === '/api/web/info') return send({ oxinfer: true, features: { world: true, files: supported && key === 'Bearer user-key', file_max_bytes: 10000000 } });
-    if (pathname === '/api/web/status' && login && !key) return route.fulfill({ status: 401, json: { error: { message: 'No key' } } });
+    if (pathname === '/api/web/status' && login && key !== 'Bearer user-key') return route.fulfill({ status: 401, json: { error: { message: 'No key' } } });
     if (pathname === '/api/web/status') return send({ role: 'user', models: models.filter((m) => m.id !== 'control'), downloads: [], cluster: 1 });
     if (pathname === '/v1/cluster/models') return send({ members: [{ name: 'edge' }, { name: 'worker' }], models: [remote('control'), sd], downloads: [] });
     if (pathname === '/v1/files') {
@@ -322,6 +322,8 @@ async function smoke(page, url) {
   const original = requests['/v1/chat/completions'];
   assert.deepEqual(original, { ...countBody, max_tokens: 272, stream: true, stream_options: { include_usage: true, progress: true } });
   assert.equal(original.logprobs, undefined);
+  assert.match(original.messages[0].content, /server may route requests/);
+  assert.equal(await page.title(), 'oxinfer on ' + new URL(url).host);
   await label('Message').fill('Test context');
   await button('Count tokens').click();
   await page.getByText('128 prompt tokens of 400').waitFor();
@@ -787,12 +789,27 @@ async function smoke(page, url) {
   const storage = await page.evaluate(() => JSON.stringify({ localStorage, sessionStorage }));
   assert.doesNotMatch(storage, /signature=|file-clip/);
   login = true;
-  await page.evaluate(() => localStorage.clear());
+  await go('Tools', 'Connect apps');
+  page.once('dialog', d => d.accept());
+  await button('Forget API key and reload').click();
+  await label('API key').waitFor();
+  const storedKey = () => page.evaluate(() => localStorage.getItem('oxinfer-api-key'));
+  assert.equal(await storedKey(), null);
+  await label('API key').fill('incorrect');
+  await button('Continue').click();
+  await page.getByRole('alert').filter({ hasText: 'rejected' }).waitFor();
+  assert.equal(await storedKey(), null);
+  await label('Remember key in this browser').uncheck();
+  await label('API key').fill('user-key');
+  await button('Continue').click();
+  await link('Chat').waitFor();
+  assert.equal(await storedKey(), null);
   await page.reload();
   await label('API key').fill('user-key');
   await button('Continue').click();
   await go('Tools', 'Files');
   await label('Choose files to upload').waitFor();
+  assert.equal(await storedKey(), 'user-key');
   supported = false;
   await page.goto(url + '?mode=files');
   await label('Message').waitFor();

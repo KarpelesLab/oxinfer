@@ -117,8 +117,8 @@ export function dateLine(d = new Date()) {
 export function systemPrompt({ tools, gpuName, modelName, native }) {
   const n = navigator;
   if (native) {
-    const env = [`computer: ${native}`, `language: ${n.language}`];
-    let s = `You are ${modelName ? `${modelName}, ` : ''}a helpful assistant running locally on the user's own computer with oxinfer. Nothing the user types leaves their machine, and you have no internet access.\n\nEnvironment:\n- ${env.join('\n- ')}`;
+    const env = [`server: ${native}`, `language: ${n.language}`];
+    let s = `You are ${modelName ? `${modelName}, ` : ''}a helpful assistant served by oxinfer. The server may route requests to another cluster member. You have no direct internet access.\n\nEnvironment:\n- ${env.join('\n- ')}`;
     if (tools) s += TOOLS_NOTE;
     return `${s}\n\n${dateLine()}`;
   }

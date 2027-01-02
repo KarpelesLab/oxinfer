@@ -28,6 +28,12 @@ const model = computed(() => models.value.find((m) => m.id === chosen.value)?.id
 const loopback = computed(() => !!store.status?.loopback);
 const localHost = /^(localhost|127(?:\.\d+){3}|\[::1\])$/i.test(location.hostname);
 
+function forgetKey() {
+  if (!confirm('Forget the saved key for this server and reload? This tab will lose its drafts and chats. Other open tabs may still have access.')) return;
+  store.api.setKey('');
+  location.reload();
+}
+
 // Each model's entry as the server writes it (GET /api/web/opencode: images, thinking, tools,
 // context): opencode sends a model images only when its entry says it takes them.
 watch(
@@ -161,6 +167,7 @@ const snippets = computed(() => [
             <template v-else>none (any value works)</template>
           </dd>
         </dl>
+        <button v-if="key" type="button" class="link" @click="forgetKey">Forget API key and reload</button>
         <p v-if="loopback" class="hint warn-text">
           It listens on this computer only: other machines cannot reach it. To use it from another one, start it with <code>oxinfer web --host 0.0.0.0 --api-key KEY</code> and use this machine’s address in place of {{ hostname }}.
         </p>
