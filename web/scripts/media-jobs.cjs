@@ -14,10 +14,13 @@ async function smoke(page, base) {
   page.setDefaultTimeout(7000);
   const errors = [], queries = [], requests = [];
   const rows = new Map();
-  const models = ['depth', 'segmentation'].map(model);
+  const models = ['depth', 'segmentation', 'isolation', 'speech'].map(model);
+  const speech = '/v1/audio/speech', isolate = '/v1/audio/isolations';
   const world = '/v1/images/world', depth = '/v1/images/depth', segment = '/v1/images/segment';
   const id = n => 'job_' + n.toString(16).padStart(32, '0');
   const output = {
+    [isolate]: { voice: file('voice', 'audio/wav'), background: file('bg', 'audio/wav'), duration: 3, sample_rate: 44100, seconds: 2 },
+    [speech]: file('solo', 'audio/wav'),
     [world]: file('world', 'application/vnd.oxinfer.viewer'),
     [depth]: { seconds: 1.5, width: 1, height: 1, png: file('small'), png16: file('inverse'), depth: file('depth', 'application/octet-stream') },
     [segment]: { width: 1, height: 1, instances: [{ area: 1, score: .98, bbox: [0, 0, 1, 1], mask: file('mask') }] },
@@ -37,6 +40,7 @@ async function smoke(page, base) {
     }
     assert.equal(req.headers().authorization, 'Bearer client');
     if (pathname === '/api/web/status') return send({ role: 'user', models, downloads: [] });
+    if (pathname === '/v1/audio/voices') return send({ family: 'zonos', data: [{ id: 'tiny', name: 'Tiny' }] });
     if (pathname === '/v1/jobs') {
       queries.push(Object.fromEntries(searchParams));
       const data = Array.from(rows.values()).reverse().filter(item => ['status', 'endpoint'].every(k => !searchParams.has(k) || searchParams.get(k) === item[k]));
@@ -64,6 +68,12 @@ async function smoke(page, base) {
       const key = id(requests.length);
       const row = { id: key, model: body.model ?? null, object: 'job', endpoint: pathname, status: 'queued', created_at: 1800000000 };
       rows.set(key, row);
+      // Some jobs already finish before the client starts polling.
+      if (pathname === speech || pathname === isolate) {
+        row.status = 'completed';
+        const result = Array.isArray(body.input) ? { data: [1, 0].map(index => ({ index, ...file('batch' + index, 'audio/wav') })) } : output[pathname];
+        return send({ ...row, result }, 202);
+      }
       return send(row, 202);
     }
     errors.push(pathname);
@@ -165,6 +175,52 @@ async function smoke(page, base) {
   await text(id(5)).waitFor();
   await openJobs.click();
   await button('Save per-frame JSON').waitFor();
+  await link('Audio').click();
+  await link('Isolate').click();
+  await label('Audio file').setInputFiles({ name: 'voice.wav', mimeType: 'audio/wav', buffer: Buffer.alloc(128) });
+  await page.getByRole('combobox', { name: 'Output sample rate' }).selectOption('44100');
+  await background.check();
+  await button('Isolate voice').click();
+  await link('Download voice WAV').waitFor();
+  assert.equal(requests.at(-1).async, 'true');
+  assert.equal(requests.at(-1).output_sample_rate, '44100');
+  await openJobs.click();
+  await link('Download voice.wav').waitFor();
+  await link('Download background.wav').waitFor();
+  await link('Audio').click();
+  await link('Speak').click();
+  const live = label('Play while generating');
+  await live.check();
+  assert(await background.isDisabled());
+  const batch = page.getByLabel(/Generate one clip per line/);
+  await batch.check();
+  await background.check();
+  await label('Voices by line (optional)').fill('tiny\nnone');
+  await label('Text to say').fill('First\nSecond');
+  await button('Speak').click();
+  const clips = page.locator('.clip audio');
+  await clips.nth(1).waitFor();
+  assert.match(await clips.first().getAttribute('src'), /file-batch0/);
+  assert.equal(await clips.first().getAttribute('preload'), 'none');
+  assert.deepEqual(requests.at(-1).input, ['First', 'Second']);
+  assert.deepEqual(requests.at(-1).voice, ['tiny', 'none']);
+  assert.equal(requests.at(-1).stream_format, undefined);
+  assert.equal(requests.at(-1).async, true);
+  await openJobs.click();
+  await link('Download speech-1.wav').waitFor();
+  await link('Download speech-2.wav').waitFor();
+  await link('Audio').click();
+  await batch.uncheck();
+  assert(await live.isDisabled());
+  assert(!(await live.isChecked()));
+  await label('Text to say').fill('Alone');
+  await button('Speak').click();
+  await clips.nth(2).waitFor();
+  assert.equal(requests.at(-1).input, 'Alone');
+  assert.equal(requests.at(-1).stream_format, undefined);
+  assert.equal(await page.locator('audio[autoplay]').count(), 0);
+  await openJobs.click();
+  await link('Download speech.wav').waitFor();
   assert.deepEqual(errors, []);
 }
 

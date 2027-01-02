@@ -1,4 +1,5 @@
 <script setup>
+import MediaJobOption from './MediaJobOption.vue';
 import OpenWith from './OpenWith.vue';
 import SettingsPanel from './SettingsPanel.vue';
 // Text to speech on the native backend (/v1/audio/speech): text in, a WAV file out, played here
@@ -80,6 +81,8 @@ const namedVoice = computed(() => !small.value && (!clone.value || !samples.valu
 const batch = ref(false);
 const live = ref(false);
 const liveAvailable = computed(() => batchAvailable.value && !batch.value && typeof AudioContext === 'function');
+const background = ref(null);
+watch(batch, () => { live.value = false; });
 const streaming = ref(false);
 const { playing, received, startPreview, stopPreview, addPcm, finishPreview } = useSpeechPreview();
 function pausePlayers() {
@@ -93,6 +96,7 @@ const zonos = [
   ['speaker_cfg_scale', 'Speaker CFG'], ['loudness', 'Loudness'], ['fmax', 'Maximum frequency (Hz)'], ['speaking_rate', 'Speaking rate'],
 ];
 const working = ref(false);
+const ready = computed(() => !working.value && model.value && text.value.trim() && background.value?.ready !== false);
 const error = ref('');
 const clips = ref([]);
 let controller;
@@ -117,6 +121,7 @@ function clearClips() {
 }
 
 watch(model, () => {
+  background.value?.detach();
   controller?.abort();
   stopPreview();
   live.value = false;
@@ -134,8 +139,23 @@ function inputLines(value) {
   return value.split('\n').map((s) => s.trim()).filter(Boolean);
 }
 
+function batchClips(files, { data }, count) {
+  if (!Array.isArray(data) || data.length !== count) throw new Error('Incomplete speech batch.');
+  // Leave the job result intact for the Media jobs page.
+  return [...data].sort((a, b) => a.index - b.index).map((item, i) =>
+    wavResult(files, item.file_id ? item : item.audio, `speech-${i + 1}.wav`));
+}
+
+function addClips(results, { inputs, model, names, speaker, multiple }, autoplay = false, secs, metrics) {
+  clips.value.unshift(...results.map((audio, i) => ({
+    file: audio, url: mediaUrl(audio), autoplay: autoplay && i === 0 && visible,
+    metrics, text: inputs[i], model, voice: names[i] || speaker, secs, multiple,
+  })));
+}
+
 async function speak() {
-  if (working.value || !text.value.trim() || !model.value) return;
+  if (!ready.value) return;
+  background.value?.detach();
   const multiple = batch.value && batchAvailable.value;
   const inputs = multiple ? inputLines(text.value) : [text.value.trim()];
   const body = { model: model.value, input: multiple ? inputs : inputs[0], response_format: 'wav' };
@@ -149,7 +169,8 @@ async function speak() {
       body.pauses = pauses.value;
     }
   }
-  const stream = liveAvailable.value && live.value;
+  const job = background.value?.enabled;
+  const stream = !job && liveAvailable.value && live.value;
   const files = store.api.files;
   for (const [key, value] of Object.entries(sampling.value)) {
     if (sound.value && key.endsWith('_cfg')) continue;
@@ -193,6 +214,14 @@ async function speak() {
       body.voice_reference = media.length > 1 ? media : media[0];
     }
 
+    const draft = { inputs, model: body.model, names, speaker, multiple };
+    if (job) {
+      await background.value.submit(body, signal, result => {
+        const clips = multiple ? batchClips(files, result, inputs.length) : [wavResult(files, result, 'speech.wav')];
+        addClips(clips, draft);
+      });
+      return;
+    }
     const r = await store.api.raw('v1/audio/speech', { method: 'POST', json: body, signal });
     let results, metrics;
     if (stream) {
@@ -204,17 +233,10 @@ async function speak() {
       finishPreview();
       results = [clip.wav];
       metrics = { first, duration: clip.duration, rate: clip.rate, tokens: clip.tokens };
-    } else if (multiple) {
-      const { data } = await r.json();
-      if (!Array.isArray(data) || data.length !== inputs.length) throw new Error('Incomplete speech batch.');
-      results = data.sort((a, b) => a.index - b.index).map((item, i) =>
-        wavResult(files, item.file_id ? item : item.audio, `speech-${i + 1}.wav`));
-    } else results = [await files.media(r, { name: 'speech.wav', type: 'audio/wav' })];
+    } else if (multiple) results = batchClips(files, await r.json(), inputs.length);
+    else results = [await files.media(r, { name: 'speech.wav', type: 'audio/wav' })];
     if (signal.aborted) return;
-    const secs = (performance.now() - t0) / 1e3;
-    clips.value.unshift(...results.map((audio, i) => ({
-      file: audio, url: mediaUrl(audio), autoplay: !stream && i === 0 && visible, metrics, text: inputs[i], model: model.value, voice: names[i] || speaker, secs, multiple,
-    })));
+    addClips(results, draft, !stream, (performance.now() - t0) / 1e3, metrics);
   } catch (e) {
     stopPreview();
     if (!signal.aborted) error.value = e.message;
@@ -238,6 +260,7 @@ function onKey(e) {
 }
 
 function leave() {
+  background.value?.detach();
   voiceRequest?.abort();
   controller?.abort();
   clearClips();
@@ -331,12 +354,14 @@ onUnmounted(() => {
         <p v-if="small && !sound" class="hint">Start each dialogue turn with <code>[speaker:1]</code>, <code>[speaker:2]</code> and so on, in the order of the clips. Add cues such as <code>[laughs]</code> or <code>[pause:0.5]</code> in the text.</p>
         <label v-if="batchAvailable" class="inline"><input type="checkbox" v-model="batch" /> Generate one clip per line (up to 64)</label>
         <template v-if="liveAvailable">
-          <label class="inline"><input type="checkbox" v-model="live" :disabled="working" /> Play while generating</label>
+          <label class="inline"><input type="checkbox" v-model="live" :disabled="working || background?.enabled" /> Play while generating</label>
           <p v-if="live" class="hint">Receive audio directly and keep a WAV in this tab. Some voices send the whole clip at once.</p>
         </template>
+        <MediaJobOption v-if="store.api.files.enabled" ref="background" endpoint="v1/audio/speech" :model="model"
+          :disabled="working || (liveAvailable && live)" />
         <textarea v-model="text" class="field big" rows="5" :aria-label="sound ? 'Sound description' : 'Text to say'" @keydown="onKey"></textarea>
         <div>
-          <button type="button" class="primary" :disabled="!model || !text.trim() || working" @click="speak">{{ sound ? (working ? 'Generating…' : 'Generate sound') : (working ? 'Speaking…' : 'Speak') }}</button>
+          <button type="button" class="primary" :disabled="!ready" @click="speak">{{ sound ? (working ? 'Generating…' : 'Generate sound') : (working ? 'Speaking…' : 'Speak') }}</button>
           <button v-if="working" type="button" class="quiet" @click="controller?.abort()">Cancel</button>
           <span v-else class="hint key-hint">Ctrl+Enter</span>
           <button v-if="playing" type="button" class="link" @click="stopPreview">Stop playback</button>
@@ -348,14 +373,16 @@ onUnmounted(() => {
           <template v-else>Generating the audio…</template>
         </p>
 
-        <p v-if="!clips.length && !working" class="empty">Write something, then press Speak.</p>
+        <p v-if="!clips.length && !working && !background?.enabled" class="empty">Write something, then press Speak.</p>
         <button v-if="clips.length" type="button" class="link" @click="clearClips">Clear audio results</button>
         <ul class="plain clips">
           <li v-for="(c, i) in clips" :key="c.url" class="clip">
             <p class="said">{{ c.text }}</p>
-            <audio ref="players" :src="c.url" controls class="player" :autoplay="i === 0 && c.autoplay" @play="stopPreview"></audio>
+            <audio ref="players" :src="c.url" controls class="player" :preload="c.multiple || c.file.file_id ? 'none' : 'metadata'" :autoplay="i === 0 && c.autoplay" @play="stopPreview"></audio>
             <p class="hint">
-              {{ c.model }} · {{ c.voice }} · {{ c.secs.toFixed(1) }} s {{ c.multiple ? 'for batch' : 'to make' }} ·
+              {{ c.model }} · {{ c.voice }} ·
+              <template v-if="c.secs != null">{{ c.secs.toFixed(1) }} s {{ c.multiple ? 'for batch' : 'to make' }} · </template>
+              <template v-else>Background job · </template>
               <template v-if="c.metrics">
                 {{ c.metrics.first.toFixed(2) }} s to first audio · {{ c.metrics.duration.toFixed(1) }} s at {{ c.metrics.rate }} Hz ·
                 <template v-if="c.metrics.tokens != null">{{ c.metrics.tokens }} output tokens · </template>

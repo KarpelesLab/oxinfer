@@ -1,11 +1,12 @@
 <script setup>
+import MediaJobOption from './MediaJobOption.vue';
 import OpenWith from './OpenWith.vue';
 import SettingsPanel from './SettingsPanel.vue';
 import FileSource from './FileSource.vue';
 import { mediaUrl, releaseUrl } from '../lib/files.js';
 import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
 import { store } from '../lib/native.js';
-import { isolate } from '../lib/audio.js';
+import { isolate, isolationForm, isolationResult } from '../lib/audio.js';
 import ModelPicker from './ModelPicker.vue';
 
 const emit = defineEmits(['manage']);
@@ -28,6 +29,8 @@ const invalidFade = computed(() => {
 });
 const request = shallowRef(null);
 const error = ref('');
+const background = ref(null);
+const ready = computed(() => model.value && file.value && !request.value && !invalidFade.value && background.value?.ready !== false);
 const result = shallowRef(null);
 const tracks = ref([]);
 const pane = ref(null);
@@ -52,6 +55,7 @@ watch(result, (r, _, cleanup) => {
 });
 
 function clear() {
+  background.value?.detach();
   request.value?.abort();
   request.value = null;
   result.value = null;
@@ -63,11 +67,16 @@ watch([model, file, options], clear);
 onBeforeUnmount(clear);
 
 async function run() {
-  if (!model.value || !file.value || request.value || invalidFade.value) return;
+  if (!ready.value) return;
   clear();
   request.value = new AbortController();
   const { signal } = request.value;
   try {
+    if (background.value?.enabled) {
+      const body = isolationForm(store.api, model.value, file.value, options.value);
+      await background.value.submit(body, signal, data => { result.value = isolationResult(store.api, data); });
+      return;
+    }
     const audio = await isolate(store.api, model.value, file.value, options.value, signal);
     if (!signal.aborted) result.value = audio;
   } catch (e) {
@@ -139,8 +148,9 @@ function pauseOthers(event) {
         <p v-if="file?.file_id" class="hint">{{ file.name }}</p>
         <p class="hint">The server receives the original recording. Raw .f32 input must be mono at 48 kHz, little-endian.</p>
         <audio v-if="input" :src="input" aria-label="Original recording" controls @play="pauseOthers" />
+        <MediaJobOption v-if="store.api.files.enabled" ref="background" endpoint="v1/audio/isolations" :model="model" :disabled="!!request" />
         <div class="row">
-          <button class="primary" type="submit" form="isolate-form" :disabled="!model || !file || !!request || invalidFade">Isolate voice</button>
+          <button class="primary" type="submit" form="isolate-form" :disabled="!ready">Isolate voice</button>
           <button v-if="request" class="link" type="button" @click="clear">Cancel</button>
         </div>
         <p v-if="!model" class="hint">Choose a model such as inworld/voice-isolator.</p>

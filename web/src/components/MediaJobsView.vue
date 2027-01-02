@@ -95,7 +95,7 @@ function pauseOthers(event) {
   <main class="pane" aria-label="Media jobs">
     <div class="stack">
       <h2>Media jobs</h2>
-      <p class="hint">Use <strong>Run in background</strong> in Depth, Segment or Image. Reopen a job here with its ID, the same server and the same API key. Save outputs before the temporary files expire.</p>
+      <p class="hint">Use <strong>Run in background</strong> in Depth, Segment, Image, Speak or Isolate. Reopen a job here with its ID, the same server and the same API key. Save outputs before the temporary files expire.</p>
       <details class="more" @toggle="$event.target.open && list()">
         <summary>Find recent jobs on this server</summary>
         <p class="hint">Clients sharing a key see the same list. Finished jobs expire after 30 minutes, when the list fills or on restart.</p>

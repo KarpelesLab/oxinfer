@@ -110,7 +110,7 @@ export function wavResult(files, audio, name) {
 
 // One isolation pass returns two float32 WAVs. Keep the original input
 // bytes and sample rate, even if the browser cannot play that format.
-export async function isolate(api, model, file, options, signal) {
+export function isolationForm(api, model, file, options) {
   const body = new FormData();
   body.append('model', model);
   appendMedia(body, 'file', file);
@@ -119,10 +119,18 @@ export async function isolate(api, model, file, options, signal) {
   for (const [key, value] of Object.entries(options)) {
     if (value !== '') body.append(key, value);
   }
-  const response = await api.raw('v1/audio/isolations', { method: 'POST', body, signal });
-  const data = await response.json();
+  return body;
+}
+
+export function isolationResult(api, data) {
   return {
     duration: data.duration, rate: data.sample_rate, seconds: data.seconds,
     voice: wavResult(api.files, data.voice, 'voice.wav'), background: wavResult(api.files, data.background, 'background.wav'),
   };
+}
+
+export async function isolate(api, model, file, options, signal) {
+  const body = isolationForm(api, model, file, options);
+  const response = await api.raw('v1/audio/isolations', { method: 'POST', body, signal });
+  return isolationResult(api, await response.json());
 }

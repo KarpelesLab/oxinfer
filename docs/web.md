@@ -505,8 +505,10 @@ copies a single block without its fences.
 
 ### Media jobs
 
-In **Depth** (including video and 3D panoramas) or **Segment**, choose
-**Run in background** to keep processing after leaving the tool. You can
+In **Depth** (including video and 3D panoramas), **Segment**, **Speak**
+or **Isolate**, choose **Run in background** to keep processing after
+leaving the tool. In Speak this works for individual clips and batches.
+Turn off live playback first. Finished clips wait for you to press Play. You can
 also request a one-time [HTTPS callback](server.md#https-job-callbacks).
 Stay on the page to work with the result there or go to **Tools → Media
 jobs**. This tab tracks up to 32 jobs until reload. It checks progress

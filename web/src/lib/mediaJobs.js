@@ -45,8 +45,10 @@ export function mediaOutputs(job, files) {
     const note = Number.isFinite(item.score) ? Math.round(100 * item.score) + '% confidence' : '';
     add(item.mask, `mask-${i + 1}.png`, note);
   });
-  if (Array.isArray(data.data)) data.data.forEach((item, i) => {
-    if (item.content_type?.startsWith('audio/')) add(item, `speech-${(item.index ?? i) + 1}.${item.content_type === 'audio/pcm' ? 'pcm' : 'wav'}`);
+  if (!Array.isArray(data.data)) return outputs;
+  const items = job.endpoint === '/v1/audio/speech' ? [...data.data].sort((a, b) => a.index - b.index) : data.data;
+  items.forEach((item, i) => {
+    if (job.endpoint === '/v1/audio/speech') add(item, `speech-${(item.index ?? i) + 1}.${item.content_type === 'audio/pcm' ? 'pcm' : 'wav'}`);
     else {
       const name = item.layer_index == null ? `image-${(item.image_index ?? i) + 1}.png` : `layer-${item.layer_index}.png`;
       add(item, name, item.seed_str ? 'Seed ' + item.seed_str : '');
