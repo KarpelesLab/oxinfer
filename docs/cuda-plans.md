@@ -1453,6 +1453,73 @@ Batched logits matched the solo steps at all 745 positions after
 the corpus prompts. All 344 positions starting at 2,046 also matched,
 as did 344 with tensor-core plane sweeps off.
 
+## Single-plane Q8_0 and half tiles on GB10
+
+For 17 to 32 sessions a single-plane Q8_0 projection can use the
+same 16-output tensor-core tile as Q4_K, Q5_K and IQ4_XS. All four
+32-session kernels now handle an extra 512 columns after the full tiles
+of 1,024. They skip the unused weight copies and dot products in that
+last tile. Kinds with other widths and unaligned weight rows keep the
+shorter sweeps.
+
+Llama-3.2-1B-Instruct Q8_0 aggregate tokens/s after 137-token corpus
+prompts, two warmup steps and 96 timed steps. The second round reversed
+the build order and session counts. The first round also had slower
+steps at 9 to 16 sessions, which use the existing kernels. Repeating
+the comparison for 192 steps at 8, 9, 12, 15 and 16 sessions gave
+averages within 1% at each width.
+
+| Sessions | Earlier | With 32-session Q8_0 |
+|---:|---:|---:|
+| 1 | 176.6 / 176.5 | 176.3 / 176.5 |
+| 8 | 1154.1 / 1167.0 | 1164.9 / 1166.3 |
+| 16 | 1834.8 / 1821.7 | 1674.8 / 1847.2 |
+| 17 | 1248.8 / 1242.0 | 2099.5 / 2279.6 |
+| 20 | 1420.9 / 1413.9 | 2608.7 / 2598.6 |
+| 24 | 1597.2 / 1590.1 | 2953.9 / 2957.1 |
+| 31 | 1812.6 / 1795.3 | 3504.6 / 3510.9 |
+| 32 | 1838.2 / 1822.0 | 3574.9 / 3571.4 |
+| 33 | 1519.6 / 1507.8 | 2005.7 / 2033.7 |
+| 48 | 1832.5 / 1827.9 | 2941.1 / 2943.5 |
+| 65 | 1514.2 / 1642.9 | 2748.7 / 2701.9 |
+
+Solo and batched logits matched at 1,842 positions including the splits
+at 33, 48 and 65 sessions, and at 524 with `OXINFER_CUDA_MVQT=0`.
+
+## Glimmer with independent Q8_0 or Q4_K rows
+
+On GB10, resident Glimmer GGUFs with unquantized MLP inputs and a
+single int8 plane can use up to 32 independent rows for Q8_0 and Q4_K.
+The smaller plans remain available if the wider plan cannot run.
+Speculative verification still takes at most 16 tokens.
+
+The following rates are for **generated weights**. The fixture uses
+`glimmer::tiny::tiny_config` with one full-attention layer, width 6,656,
+an MLP width of 19,968, 32 query heads and eight KV heads of 128, and
+a 32,768-token vocabulary. `write_tiny_gguf_as` quantized all matrices to
+the indicated kind. The small vocabulary and single layer make these
+rates specific to the fixture. A full Glimmer checkpoint was unavailable.
+
+Each cell gives aggregate tokens/s in two rounds in opposite orders.
+`glimmer_check --rows` uses the median of 72 timed steps after two
+warmup steps and 137-token prompts. `--check-rows` matched the solo
+logits at all 1,456 positions across both formats.
+
+| GGUF | Sessions | Earlier | Wider plans |
+|---|---:|---:|---:|
+| Q8_0 | 9 | 1296.6 / 1298.9 | 2524.2 / 2449.7 |
+| Q8_0 | 16 | 2124.3 / 2161.9 | 3939.9 / 3922.0 |
+| Q8_0 | 17 | 1584.1 / 1586.7 | 4034.5 / 4019.3 |
+| Q8_0 | 24 | 2141.7 / 2177.5 | 5418.6 / 5396.8 |
+| Q8_0 | 32 | 2133.0 / 2162.1 | 6872.2 / 6825.0 |
+| Q8_0 | 33 | 1793.3 / 1846.7 | 3979.0 / 3967.7 |
+| Q4_K | 9 | 3807.8 / 3818.1 | 3816.7 / 3807.0 |
+| Q4_K | 16 | 4741.0 / 4763.9 | 4775.0 / 4749.3 |
+| Q4_K | 17 | 3770.9 / 3778.5 | 5845.0 / 5832.1 |
+| Q4_K | 24 | 4332.8 / 4354.1 | 7288.4 / 7309.3 |
+| Q4_K | 32 | 4745.5 / 4731.6 | 8677.1 / 8786.7 |
+| Q4_K | 33 | 4184.2 / 4153.0 | 5193.6 / 5273.3 |
+
 ## Single-token MXFP4 experts
 
 For Nano's native packed 768- and 4096-input projections on GB10, a
