@@ -373,7 +373,7 @@ fn owned<'a>(vals: impl Iterator<Item = f32>, len: usize) -> Lin<'a> {
 /// - the NVFP4 release's MXFP8 (`F8_E4M3` with `<base>.weight_scale_inv`, a power of two as an
 ///   E8M0 byte per 32 weights): `weight * 2^(byte - 127)`, exact in bf16;
 /// - anything else as the text model's matrices ([`load_lin`]: bf16, NVFP4 blocks, a GGUF
-///   file's types).
+///   file's types, an EXL3 trellis).
 fn matrix<'a>(files: &'a ModelFiles, full: &str, n_out: usize, n_in: usize) -> Result<Lin<'a>> {
     let base = full.strip_suffix(".weight").unwrap_or(full);
     let groups_of = |name: &str| -> Result<(Vec<f32>, usize)> {
@@ -401,6 +401,10 @@ fn matrix<'a>(files: &'a ModelFiles, full: &str, n_out: usize, n_in: usize) -> R
             c as f32 * scale[g] + min[g]
         });
         return Ok(owned(vals, n_out * n_in));
+    }
+    // (An EXL3 tower: `<base>.trellis` in place of the weight, decoded by `load_lin`.)
+    if crate::exl3::is_exl3(files, full) {
+        return load_lin(files, full, n_out, n_in, Quant::Bf16);
     }
     let info = files.info(full).with_context(|| format!("missing tensor {full}"))?;
     if info.dtype == "I8" {

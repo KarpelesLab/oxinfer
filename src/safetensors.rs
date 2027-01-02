@@ -1911,6 +1911,23 @@ impl ModelFiles {
         Ok(unsafe { std::slice::from_raw_parts(v.as_ptr(), v.len()) })
     }
 
+    /// The bf16 copy kept under `name` of a tensor stored in a form no loader reads in place
+    /// (an EXL3 linear's weight), made by `make` the first time. Not made under the lock:
+    /// loaders of other tensors go on meanwhile.
+    pub(crate) fn converted(&self, name: &str, make: impl FnOnce() -> Result<PageVec<u16>>) -> Result<&[u16]> {
+        if !self.dequantized.lock().unwrap().contains_key(name) {
+            let v = make()?;
+            self.dequantized.lock().unwrap().entry(name.to_string()).or_insert(v);
+        } else {
+            // (Handed out before: as a float tensor's copy in `bf16`.)
+            self.kept_converted.lock().unwrap().insert(name.to_string());
+        }
+        let cache = self.dequantized.lock().unwrap();
+        let v = &cache[name];
+        // SAFETY: as in `mlx_bf16` (an entry leaves through `forget_converted` alone).
+        Ok(unsafe { std::slice::from_raw_parts(v.as_ptr(), v.len()) })
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.index.contains_key(name)
     }

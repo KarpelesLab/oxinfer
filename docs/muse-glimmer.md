@@ -2219,6 +2219,44 @@ went from 42.9 to 47.5 tok/s with the kernels of [A discrete card](#a-discrete-c
 four RCO builds. Their headers, sparse loads and sampled rows are checked (above), and the
 merge is checked on `:Q8_0`'s rows.
 
+## EXL3 (ExLlamaV3)
+
+Community conversions in ExLlamaV3's trellis format (`quant_method: "exl3"`, for instance
+`aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw`: 4 bits a weight with the `mul1` codebook, a
+6-bit head and vision tower, 17.9 GB) load as well:
+
+```sh
+oxinfer --model aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw --image photo.jpg -p "What is this?"
+```
+
+A linear is stored as tiles of 16 x 16 weights, each a ring of bits read through a window of
+16 (`<name>.trellis`), between two Hadamard transforms on blocks of 128 with a factor per
+input and per output (`<name>.suh`, `<name>.svh`); `src/exl3.rs` has the layout. Every rate
+(1 to 8 bits, 1.5 / 2.5 / 3.5) and the three codebooks (3INST, `mcg`, `mul1`) are read, and
+dimensions padded to 128 (the head's 202048 rows are stored as 202112).
+
+**The weights are decoded into bf16 when the model loads and then run as the bf16 release's
+do**: nothing computes on the trellis yet. The model therefore takes the memory and has the
+speed of the bf16 form, not those of a 4-bit one. On an RTX PRO 6000 (Blackwell, the machine
+busy with other work, December 20, greedy, `parity_bench`, tok/s):
+
+| form | prompt of 512 | prompt of 4096 | decoding |
+|---|---|---|---|
+| EXL3 4.0 bpw (as bf16) | 3871 | 1838 | 27.0 |
+| NVFP4 | 3953 | 3807 | 78.4 |
+| GGUF `Q4_K` | 4561 | 4366 | 82.6 |
+
+It loads in 22 s. `--quant q4` or `q8` requantizes the decoded weights as it would a float
+checkpoint's, which is a second rounding of weights already rounded once.
+
+What was checked: the decoder against the definition written out with dense Hadamard matrices
+and against the reference's own bit windows and tile order (`cargo test --lib exl3`);
+`tools/ref_exl3.py`, an independent numpy decoder, gives the same weight for a matrix of the
+release (`a_released_linear_is_the_numpy_reference`), and that weight is the bf16 release's
+within the quantization (layer 0's `k_proj`: correlation 0.996, relative error 8.5%); the
+model answers a question and reads an image as the GGUF does. Logits were not compared with
+ExLlamaV3's, and the EXL3 drafters (`-assistant-EXL3-*`) were not tried.
+
 ## What was run
 
 On the released weights, on a DGX Spark (CUDA and its CPU):

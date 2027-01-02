@@ -426,6 +426,11 @@ impl<'a> Table<'a> {
                 Stored::Q4(m) => Table::Q4(m),
             });
         }
+        // (An EXL3 table: decoded into bf16 once.)
+        if let Some(w) = crate::exl3::bf16(files, full, rows, cols)? {
+            files.keep_converted(full);
+            return Ok(Table::Bf16(w));
+        }
         let info = files.info(full).with_context(|| format!("missing tensor {full}"))?;
         if info.shape.iter().product::<usize>() != rows * cols {
             bail!("tensor {full} has shape {:?}, expected [{rows}, {cols}]", info.shape);
@@ -513,6 +518,20 @@ fn load_lin_stored<'a>(files: &'a ModelFiles, full: &str, n_out: usize, n_in: us
     if is_nvfp4(files, full) {
         // SAFETY: Lin<'a> cannot outlive the checkpoint.
         return Ok(Lin::gguf(unsafe { nvfp4_matrix(files, full, n_out, n_in)? }));
+    }
+    // EXL3 (ExLlamaV3's trellis): decoded into bf16, then as a float checkpoint's matrix.
+    if let Some(w) = crate::exl3::bf16(files, full, n_out, n_in)? {
+        let lin = match q {
+            Quant::Bf16 => {
+                files.keep_converted(full);
+                return Ok(Lin::bf16(w));
+            }
+            Quant::Q8 => Lin::q8(quantize_bf16(w, n_out, n_in)),
+            Quant::Q4 => Lin::q4(quantize_q4(w, n_out, n_in)),
+        };
+        // SAFETY: `w` is not used past this point, and the quantized matrix owns its data.
+        unsafe { files.forget_converted(full) };
+        return Ok(lin);
     }
     let info = files.info(full).with_context(|| format!("missing tensor {full}"))?;
     if info.shape != [n_out, n_in] {
