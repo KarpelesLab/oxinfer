@@ -999,12 +999,24 @@ ancestral for SD 1.5, guidance 5 and the repository's scheduler for SDXL) unless
 | Koji v2.1 | `digiplay/Koji_v2.1_diffusers` | SD 1.5 | 4.3 GB |
 | DreamShaper XL 1.0 | `Lykon/dreamshaper-xl-1-0` | SDXL | 13.9 GB |
 | DreamShaper XL Turbo v2 | `Lykon/dreamshaper-xl-v2-turbo` with `--steps 6 --guidance 2 --sampler euler_a` | SDXL | 13.9 GB |
-| AlbedoBase XL v2.1 | `frankjoshua/albedobaseXL_v21` (v1.3: `frankjoshua/albedobaseXL_v13`) | SDXL | 13.9 GB |
-| Hassaku XL (Illustrious) v3.1 | `John6666/hassaku-xl-illustrious-v31-sdxl` | SDXL (Illustrious) | 6.9 GB (fp16) |
-| WAI-NSFW-illustrious-SDXL v15 | `John6666/wai-nsfw-illustrious-sdxl-v150-sdxl` | SDXL (Illustrious) | 6.9 GB (fp16) |
+| AlbedoBase XL v3.1-Large | `John6666/albedobase-xl-v31large-sdxl` (v2.1: `frankjoshua/albedobaseXL_v21`) | SDXL | 6.9 GB (fp16) |
+| Hassaku XL (Illustrious) v3.4 | `alwyabdl/Hassaku_XL_Illustrious_v34` (v3.1: `John6666/hassaku-xl-illustrious-v31-sdxl`) | SDXL (Illustrious) | 6.9 GB (fp16) |
+| WAI-illustrious-SDXL v17 | `alwyabdl/WAI_Illustrious_v170` (v15: `John6666/wai-nsfw-illustrious-sdxl-v150-sdxl`) | SDXL (Illustrious) | 6.9 GB (fp16) |
+
+These are the newest versions their CivitAI pages list (January 2, 2027; DreamShaper XL's
+newest there is its Lightning build, which is not in the list). The repositories in
+parentheses were run as well.
+
+**Are the conversions the model?** The last three come from accounts that are not the models'
+authors, so their tensors were compared, byte for byte, with the single file CivitAI lists
+(its SHA-256 checked first): for WAI v17 and Hassaku v3.4 every tensor of the UNet, the VAE
+and both text encoders is in the original, but for `text_projection`, which a conversion
+stores transposed. For AlbedoBase XL v3.1 the UNet and both text encoders are the original's
+and the VAE is not: the repository ships another VAE (the file Hassaku v3.4's conversion has
+too; which VAE it is was not established). The other repositories were not compared.
 
 ```sh
-oxinfer --model John6666/wai-nsfw-illustrious-sdxl-v150-sdxl --size 1024x1024 \
+oxinfer --model alwyabdl/WAI_Illustrious_v170 --size 1024x1024 \
     -p "1girl, silver hair, kimono, cherry blossoms, masterpiece, best quality" \
     --negative "lowres, bad anatomy, bad hands, worst quality, low quality" -o out.png
 oxinfer --model gsdf/Counterfeit-V2.5 --size 512x768 -p "1girl, silver hair, kimono" -o out.png
@@ -1032,6 +1044,10 @@ What to know:
 - **Old VAE files.** A VAE saved by diffusers before 0.16 (`query`, `key`, `value`,
   `proj_attn` in its attention block: both Counterfeit repositories) is read as the current
   layout is.
+- **New text encoder files.** A conversion made with transformers 5 (the WAI v17 and Hassaku
+  v3.4 repositories) saves its first text encoder without the `text_model.` level of names
+  and its tokenizers as `tokenizer.json` alone, without `vocab.json` and `merges.txt`: both
+  are read, and LoRAs on such an encoder are merged under either naming.
 - **Single-file checkpoints are not read**, here as for the base models: a `.safetensors`
   checkpoint from CivitAI, or the one beside the folders in several of these repositories, is
   not loaded (`--model civitai:...` says so). Versions that exist only as a single file

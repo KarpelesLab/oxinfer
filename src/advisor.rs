@@ -1495,15 +1495,15 @@ pub const CATALOG: &[Model] = &[
     Model::new("Lykon/dreamshaper-xl-v2-turbo", Kind::Image, 3.5, 13.9, SDXL)
         .family("DreamShaper XL")
         .note("few-step SDXL merge: --steps 6 --guidance 2 --sampler euler_a"),
-    Model::new("frankjoshua/albedobaseXL_v21", Kind::Image, 3.5, 13.9, SDXL)
+    Model::new("John6666/albedobase-xl-v31large-sdxl", Kind::Image, 3.5, 6.9, SDXL)
         .family("AlbedoBase XL")
-        .note("SDXL merge (AlbedoBase XL v2.1)"),
-    Model::new("John6666/hassaku-xl-illustrious-v31-sdxl", Kind::Image, 3.5, 6.9, SDXL)
+        .note("SDXL merge (AlbedoBase XL v3.1-Large), fp16 files"),
+    Model::new("alwyabdl/Hassaku_XL_Illustrious_v34", Kind::Image, 3.5, 6.9, SDXL)
         .family("Hassaku XL Illustrious")
-        .note("SDXL (Illustrious) anime fine-tune, v3.1, fp16 files; prompts in danbooru tags"),
-    Model::new("John6666/wai-nsfw-illustrious-sdxl-v150-sdxl", Kind::Image, 3.5, 6.9, SDXL)
-        .family("WAI-NSFW-illustrious-SDXL")
-        .note("SDXL (Illustrious) anime fine-tune, v15, adult content, fp16 files; prompts in danbooru tags"),
+        .note("SDXL (Illustrious) anime fine-tune, v3.4, fp16 files; prompts in danbooru tags"),
+    Model::new("alwyabdl/WAI_Illustrious_v170", Kind::Image, 3.5, 6.9, SDXL)
+        .family("WAI-illustrious-SDXL")
+        .note("SDXL (Illustrious) anime fine-tune, v17, adult content, fp16 files; prompts in danbooru tags"),
     Model::new("deepseek-ai/Janus-Pro-7B", Kind::Image, 7.4, 14.8, JANUS).note("384x384"),
     Model::new(
         "v2ray/stable-diffusion-3-medium-diffusers",
