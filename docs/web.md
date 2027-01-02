@@ -387,6 +387,16 @@ reuse the selected seed, apply the LoRA mix when those adapters are
 available, or start a new edit with **Use as input**. A server file keeps
 its ID when its download link is renewed.
 
+### Combining image layers
+
+With [Qwen-Image-Layered](qwen-image.md#serve-qwen-image-layered), choose an
+image and press **Separate layers**. The preview stacks the results from back
+to front. Hide a layer, change its opacity or move it in the stack. **Save
+visible layers as PNG** exports the combination at its original resolution
+with transparency. **Use visible layers as input** opens it for another edit.
+The browser combines the layers locally. The individual PNGs stay unchanged.
+**Reset layers** restores their original order, visibility and opacity.
+
 ### Painting an inpainting mask
 
 Choose an inpainting model and an input image under **Create → Image**.

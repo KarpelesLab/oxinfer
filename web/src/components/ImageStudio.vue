@@ -13,7 +13,7 @@ import { validSeed as validImageSeed } from '../lib/seed.js';
 import { HttpImage, WasmImage, imageFeatures, imageSize, sizeFields, wasmImageOptions } from '../lib/image.js';
 import { store, modelsOf } from '../lib/native.js';
 import { expired, linkExpired } from '../lib/files.js';
-import { addImageResult, refreshImageLinks, resultFile } from '../lib/imageHistory.js';
+import { addImageResult, initialLayout, refreshImageLinks, resultFile } from '../lib/imageHistory.js';
 import CopyText from './CopyText.vue';
 import ImageOptions from './ImageOptions.vue';
 import SdxlSizeHints from './SdxlSizeHints.vue';
@@ -116,7 +116,7 @@ function showResult(item) {
   result.value = item;
   comparing.value = null;
   resultError.value = '';
-  visibleLayers.value = item?.layers?.map((_, i) => i) || [];
+  if (item?.layers && !item.layout) item.layout = initialLayout(item.layers);
   if (item) renew(item);
 }
 function dismissResult() {
@@ -142,7 +142,7 @@ async function checkDownload(event, url) {
   a.download = name;
   a.click();
 }
-const visibleLayers = ref([]);
+const ImageLayers = defineAsyncComponent(() => import('./ImageLayers.vue'));
 const layerCount = ref(4);
 const resolution = ref(640);
 const scale = ref(4);
@@ -487,6 +487,9 @@ const editing = computed(() => features.value.edit && !!inputImg.value);
 const needsImage = computed(() => features.value.requiresImage || !!maskImg.value || (editKind.value !== 'img2img' && editKind.value !== 'any'));
 const usesStrength = computed(() => editKind.value !== 'instruct' && features.value.strength);
 const usesMask = computed(() => editKind.value !== 'instruct' && features.value.mask);
+watch([inputImg, usesMask], ([image, allowed]) => {
+  if (!image || !allowed) painting.value = false;
+});
 const usesImageGuidance = computed(() => !props.native && editKind.value === 'instruct' && guidance.value > 1);
 const validImageGuidance = computed(() => !usesImageGuidance.value || (Number.isFinite(imageGuidance.value) && imageGuidance.value >= 0));
 const ready = computed(() => session.value && phase.value === 'ready' && !reading.value && validImageGuidance.value && (!needsPrompt.value || promptText.value.trim())
@@ -902,23 +905,8 @@ onMounted(async () => {
             <span>#{{ result.id }}</span>
           </div>
         </template>
-        <template v-else-if="result?.layers">
-          <h2>{{ result.layers.length }} {{ result.layers.length === 1 ? 'layer' : 'layers' }} · back to front</h2>
-          <div class="layer-stack checker" :style="{ aspectRatio: result.width + ' / ' + result.height }">
-            <img v-for="(url, i) in result.layers" v-show="visibleLayers.includes(i)" :key="i" :src="url" :alt="'Layer ' + i" />
-          </div>
-          <p v-if="result.caption" class="hint">Generated caption · {{ result.caption }}</p>
-          <p class="hint">Toggle each layer to preview the combination. Downloads keep the original transparency.</p>
-          <ol class="plain layers">
-            <li v-for="(url, i) in result.layers" :key="i">
-              <label class="inline"><input v-model="visibleLayers" type="checkbox" :value="i" />
-                <img class="checker" :src="url" alt="" /> Layer {{ i }}
-              </label>
-              <a class="link" :href="url" @click="checkDownload($event, url)" :download="`oxinfer-${result.seed ?? 'image'}-layer-${i}.png`">Save layer {{ i }} as PNG</a>
-              <button v-if="features.edit" type="button" class="link" :disabled="busy" @click="useInput(url)">Use as input</button>
-            </li>
-          </ol>
-        </template>
+        <ImageLayers v-else-if="result?.layers" :key="result.id" :entry="result" v-model:layout="result.layout"
+          :renew="renew" :check-download="checkDownload" :disabled="busy || reading" :editable="features.edit" @use="useInput" />
         <p v-if="!result && phase !== 'generating'" class="empty">
           <template v-if="phase !== 'ready'">{{ native ? 'Set up an image model, then describe a picture.' : 'Load an image model, then describe a picture.' }}</template>
           <template v-else-if="layered">Choose a picture, then press Separate layers.</template>
@@ -1167,11 +1155,7 @@ button:disabled {
 }
 .seed { min-width: 0; max-width: 15rem; }
 .checker { background: repeating-conic-gradient(#9995 0 25%, #aaa1 0 50%) 0 / 16px 16px; }
-.layer-stack { position: relative; max-width: 768px; max-height: 45vh; }
-.layer-stack img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
-.layers li, .meta, .actions { display: flex; align-items: baseline; gap: 0.5rem 1rem; flex-wrap: wrap; }
-.layers li { align-items: center; border-bottom: 1px solid var(--line); }
-.layers img { width: 4rem; height: 3rem; object-fit: contain; }
+.meta, .actions { display: flex; align-items: baseline; gap: 0.5rem 1rem; flex-wrap: wrap; }
 .meta {
   margin: 0.75rem 0 0;
   color: var(--muted);

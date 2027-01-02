@@ -16,6 +16,10 @@ export function addImageResult(previous, entry, limit = 32 * 1024 * 1024) {
   return recent;
 }
 
+export function initialLayout(layers) {
+  return layers.map((_, id) => ({ id, opacity: 100, show: true }));
+}
+
 // Keep the ID associated with the output even after the Files view has
 // refreshed its download link. Never fall back to sending a signed URL.
 export function resultFile(entry, url) {

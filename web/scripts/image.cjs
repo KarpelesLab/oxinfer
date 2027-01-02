@@ -9,21 +9,32 @@ async function smoke(page, url) {
   const errors = [], edits = [];
   page.on('pageerror', e => errors.push(e.message));
   const sd = { id: 'paint', source: 'paint', kind: 'image', loaded: true, state: 'ready', capabilities: ['inpainting'] };
-  const source = await page.evaluate(() => {
+  const layers = { ...sd, id: 'layers', capabilities: ['layer-decomposition'] };
+  const [source, top] = await page.evaluate(() => {
     const c = document.createElement('canvas');
     c.width = 320;
     c.height = 192;
     const ctx = c.getContext('2d');
     ctx.fillStyle = '#25655a';
     ctx.fillRect(0, 0, c.width, c.height);
-    return c.toDataURL().split(',')[1];
+    const bottom = c.toDataURL().split(',')[1];
+    ctx.fillStyle = '#d22f45';
+    ctx.fillRect(0, 0, c.width, c.height);
+    return [bottom, c.toDataURL().split(',')[1]];
   });
   await page.route(/\/(api|v1)\//, async route => {
     const req = route.request(), { pathname } = new URL(req.url());
     if (pathname === '/api/web/info') return route.fulfill({ json: { oxinfer: true } });
-    if (pathname === '/api/web/status') return route.fulfill({ json: { role: 'user', models: [sd], downloads: [] } });
+    if (pathname === '/api/web/status') return route.fulfill({ json: { role: 'user', models: [sd, layers], downloads: [] } });
     if (pathname === '/v1/images/edits') {
       edits.push(await new Response(req.postDataBuffer(), { headers: { 'content-type': req.headers()['content-type'] } }).formData());
+      if (edits.at(-1).get('model') === layers.id) {
+        const rows = [top, source].map((b64_json, i) => ({
+          type: 'image_edit.completed', layer_index: 1 - i, layers: 2,
+          layer_order: 'back_to_front', seed: 12, b64_json,
+        }));
+        return route.fulfill({ contentType: 'text/event-stream', body: rows.map(r => 'data: ' + JSON.stringify(r) + '\n\n').join('') });
+      }
       const reply = { type: 'image_edit.completed', b64_json: source, seed: 24 };
       return route.fulfill({ contentType: 'text/event-stream', body: 'data: ' + JSON.stringify(reply) + '\n\n' });
     }
@@ -107,6 +118,44 @@ async function smoke(page, url) {
   assert.deepEqual(Buffer.from(await edits[0].get('mask').arrayBuffer()), Buffer.from(urlBefore.split(',')[1], 'base64'));
   await button('Remove mask').click();
   assert(await button('Edit').isDisabled());
+  // A decomposition can be adjusted and re-used locally without inference.
+  await page.locator('aside select').first().selectOption('layers');
+  await page.getByLabel('Layers', { exact: true }).fill('2');
+  await button('Separate layers').click();
+  const panel = page.getByRole('region', { name: 'Image layers' });
+  await panel.waitFor();
+  assert.equal(edits[1].get('layers'), '2');
+  const order = () => panel.locator('.layers img').evaluateAll(images => images.map(im => im.alt));
+  assert.deepEqual(await order(), ['Layer 0', 'Layer 1']);
+  await button('Move layer 0 forward').click();
+  assert.deepEqual(await order(), ['Layer 1', 'Layer 0']);
+  const visible = id => panel.getByRole('checkbox', { name: 'Layer ' + id, exact: true });
+  const opacity = id => panel.getByLabel('Layer ' + id + ' opacity');
+  await visible(0).uncheck();
+  await visible(1).uncheck();
+  assert(await button('Save visible layers as PNG').isDisabled());
+  await visible(1).check();
+  await opacity(1).press('Home');
+  assert(await button('Use visible layers as input').isDisabled());
+  await opacity(1).evaluate(el => { el.value = '50'; el.dispatchEvent(new Event('input')); });
+  const [flat] = await Promise.all([page.waitForEvent('download'), button('Save visible layers as PNG').click()]);
+  assert.equal(flat.suggestedFilename(), 'oxinfer-12-combined.png');
+  await button('Use visible layers as input').click();
+  const input = page.locator('img[alt^="Input image"]');
+  const selected = await input.evaluate(async img => {
+    await img.decode();
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    return Array.from(ctx.getImageData(0, 0, 1, 1).data);
+  });
+  assert(Math.abs(selected[0] - 210) <= 2 && Math.abs(selected[3] - 128) <= 1, 'only the half-transparent red layer remains');
+  await button('Reset layers').click();
+  assert.deepEqual(await order(), ['Layer 0', 'Layer 1']);
+  assert(await visible(0).isChecked());
+  assert.equal(await opacity(1).inputValue(), '100');
+  assert.equal(edits.length, 2);
+  await page.setViewportSize({ width: 340, height: 720 });
+  assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   assert.deepEqual(errors, []);
 }
 
@@ -118,7 +167,7 @@ async function main() {
     browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
     const page = await browser.newPage({ hasTouch: true });
     await smoke(page, vite.resolvedUrls.local[0]);
-    console.log('Paint, erase, undo, keyboard, narrow layout and PNG mask requests passed.');
+    console.log('Paint, erase, undo, keyboard, narrow layout, PNG mask requests and layer compositing passed.');
   } finally {
     await browser?.close();
     await vite.close();
