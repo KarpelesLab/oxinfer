@@ -7,6 +7,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4](https://github.com/KarpelesLab/oxinfer/compare/v0.2.3...v0.2.4) - 2027-01-02
+
+### Other
+
+- preview and control Stable Diffusion edit dimensions and denoising
+- read multi-page Unlimited OCR documents and review static SVG drawings
+- Share symmetric Q4 projections over two groups of eight GB10 sessions
+- Bound SNAC intermediate memory with context-aware windows and reuse encoder buffers
+- Exercise planned Metal matvec fallbacks when matrix tests exceed the device limit
+- Count prompt conditioning time only on the first image of a high-resolution batch
+- Reject excessive SD schedules before allocating either image pass
+- Keep unverified Stable Diffusion catalog options separate from loaded capabilities
+- Tile NEON Gated DeltaNet updates over 16 value columns and check single-token parity
+- Document SD sampler aliases, CLIP skip and high-resolution replay
+- expose Stable Diffusion samplers, Hires fix and CLIP skip in the server and WASM apps
+- Check two-pass RGB replay, seed wrapping, CLIP caching, cancellation and signed MCP results
+- Expose SD refinements, replay settings and sampler discovery in HTTP, MCP and cluster listings
+- Match Diffusers step-grid rounding and check epsilon and v trajectories
+- Refine SD 1.x images at a configurable scale and CLIP depth across Rust, CLI, C and WASM
+- Expose the SD sampler list and accept DPM++ and Spot's SDE spellings
+- Run each SD sampler with per-image history, guided midpoint calls and cancellation
+- Add stateful Stable Diffusion DPM++ 2M, Karras, SDE, UniPC, DDIM and KDPM2 solvers
+- Read paired Q4_K and Q5_K scales on Metal and tune M3 Ultra row grouping
+- Stage grouped Inkling IQ and NVFP4 prompt fragments on GB10
+- identify spoken languages and ask Nemotron questions about recordings
+- configure Whisper fallback, token controls and ZONOS3 transcription sampling
+- Identify spoken languages, answer questions about audio and expose recognition settings through API and MCP
+- Reduce SNAC activation copies and fuse residual passes
+- Parallelize SNAC codebook search across frames and cache squared lengths
+- validate isolation ranges and preserve downloads while adjusting settings
+- Reuse native Q8 weights across 16 exact GB10 decode rows
+- Reuse Cohere word boundary buffers across dilated convolutions
+- Expose isolation controls, skip redundant audio conversions and publish WAVs directly
+- Downmix WAV files in place and borrow native-rate samples for voice isolation
+- choose isolation checkpoints, single-track outputs and smaller WAV formats
+- trim WAVs before transcription and isolation and retain isolation results
+- Borrow authorized media for local audio, OCR, segmentation and depth requests
+- find speech regions, review probabilities and open clips in Transcribe
+- Expose speech timestamps, probabilities and transcription-ready WAV clips in HTTP and MCP
+- Catalog the standalone GigaAM speech detector with a pinned download plan
+- Project only transcript classes for Cohere word alignment
+- Offer scoped local prompt and expert cache management to API and MCP administrators
+- Run the Cohere encoder on 128-thread Metal groups
+- Pack ARM i8mm partial sums by active token pairs, halving default scratch
+- Accept ordered load options and repeated LoRA settings in MCP placement and loading
+- Fuse Cohere Transcribe decoder head transforms with Metal attention
+- Extract GigaAM windows on demand with progress and bounded feature memory
+- Precompute small FFT butterflies and skip empty Whisper filter bins
+- Vectorize Kaiser audio conversion across phases and bound tables for unusual rates
+- configure fixed and selectable LoRAs, prepared mixes and adapter caches
+- send only the selected WAV range and estimate separation limits
+- Validate Cohere Metal decoder buffers across steps and failed starts
+- Benchmark native Q8 and Q4 weight loads in rows_bench
+- configure speculative decoding, prompt reuse and streaming during model setup
+- separate recordings into Demucs stems with one shared player and reusable WAV files
+- Serve Demucs separation through HTTP and MCP with signed tracks and background jobs
+- Share native BF16 projections across up to 32 GB10 sessions
+- Measure warm speech-to-text passes and batches in the transcribe example
+- Fuse Qwen4 hyper-connection writes and norms during Metal prefill
+- Run only the Demucs networks that contribute to requested stems
+- Share Qwen sparse-attention block scores across four Metal lanes
+- Plan and verify individual Demucs checkpoint bags in the curated catalog
+- opt into chat profiles and review logged episodes and outcomes
+- Expose opt-in chat profiles and episode feedback to authorized MCP clients
+- Skip one-shot GB10 expert uploads and offer prompt-only Vulkan overrides
+- Use Vulkan for batched expert prompts and the CPU for expert decode on GB10
+- Share the last wave of short ARM i8mm prompt jobs across the pool
+- carry Chat attachments and recognized text into background drafts with review
+- use UTF-8 text files and signed file IDs in Chat and Compare replies
+- Fit two grouped Inkling expert blocks per GB10 SM during batched decode
+- configure stored reply sampling and export constrained JSON without changing numbers
+- Try a second permitted address before HTTPS delivery and send the callback in one write
+
 ## [0.2.3](https://github.com/KarpelesLab/oxinfer/compare/v0.2.2...v0.2.3) - 2027-01-02
 
 ### Added
