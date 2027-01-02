@@ -14552,7 +14552,17 @@ mod tests {
                             let tt = MVK_CLASSES[mvk_class(ntok)];
                             // (The lanes' batches over more SIMD-groups: the same sums.)
                             let mp = be.mvk_pipe(fmt, 8, ks, tt, MvkKind::Mma, geo).unwrap();
-                            let pick = (mp, 8, 32 * ks * (1 + pair.is_some() as usize) * geo.g);
+                            let threads = 32 * ks * (1 + pair.is_some() as usize) * geo.g;
+                            // A constrained device may support only the smaller
+                            // matrix geometries. Exercise the planner's exact
+                            // alternative in place of an illegal dispatch.
+                            let pick = if be.max_threads(mp) >= threads {
+                                (mp, 8, threads)
+                            } else {
+                                let planned = be.mvk_pipes(fmt, n_out, n_in, ks, ntok, pair.is_some()).unwrap().pick(ntok);
+                                assert!(planned.2 <= be.max_threads(planned.0));
+                                planned
+                            };
                             let (ok, _) = run_concurrent(&be, &f, std::slice::from_ref(&(0..1)), |e, _| {
                                 encode_mvk(e, pick, &wt(0), pair, mode, ntok, (st.x, 0), (st.y, 0), (st.y, n_out * 4), sx, sy);
                             });
