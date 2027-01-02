@@ -1,7 +1,7 @@
 //! x86-64 decode kernels for the GGUF formats. Each block is unpacked to the int8 values and
 //! per-16 scales / offsets of `decode_i8` (in registers for the block-of-32 formats, the K-quants
 //! and IQ4_XS; through `decode_i8` itself for the grid-table i-quants), then multiplied with the
-//! int8 activations by `maddubs` / `madd`, 32 elements per instruction. The integer sums per 16
+//! int8 activations by `maddubs` / `madd` or AVX-VNNI `vpdpbusd`. The integer sums per 16
 //! elements are exact and the f32 operations are those of the portable kernel
 //! (`dot_row_generic`) in the same order, so every result is bit-identical to it: the AVX2 path
 //! changes speed only, and multi-token passes stay bit-identical to one-token ones.
@@ -652,13 +652,15 @@ pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32,
     // Up to three tokens (a token's activation planes, see `quant::ActPlanes`): four rows at a
     // time as one token's ([`rows4`]), each unpacked once for all of them.
     if t1x4_on() && (TC == 1 || TC <= rows4_tokens()) && r + 4 <= r1 {
-        let mut u = LaneRow::four();
-        let mut st = [0f32; (LANE_CHUNK / 16 + 16) * 4];
-        let mut mt = [0f32; (LANE_CHUNK / 16 + 16) * 4];
-        while r + 4 <= r1 {
-            rows4::<TC>(m, x, y, ys, r, &mut u, &mut st, &mut mt);
-            r += 4;
-        }
+        FOUR_ROWS.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let run = if is_x86_feature_detected!("avxvnni") {
+                batch4_vnni::<TC>
+            } else {
+                batch4_avx2::<TC>
+            };
+            r = run(m, x, y, ys, r, r1, &mut scratch);
+        });
     }
     for r in r..r1 {
         let o = dot_row::<TC>(m.kind, m.row(r), x);
@@ -691,23 +693,70 @@ unsafe fn transpose4(rows: [*const f32; 4], out: *mut f32) {
     }
 }
 
+/// Reuse about 20 KiB of expansion scratch per worker across short
+/// row jobs. Each chunk overwrites every scale and offset it consumes.
+struct FourRows {
+    lanes: [LaneRow; 4],
+    scales: [f32; FOUR_SCALES],
+    offsets: [f32; FOUR_SCALES],
+}
+
+const FOUR_SCALES: usize = (LANE_CHUNK / 16 + 16) * 4;
+
+thread_local! {
+    static FOUR_ROWS: std::cell::RefCell<Box<FourRows>> = std::cell::RefCell::new(Box::new(FourRows {
+        lanes: LaneRow::four(),
+        scales: [0.; FOUR_SCALES],
+        offsets: [0.; FOUR_SCALES],
+    }));
+}
+
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn batch4_vnni<const TC: usize>(
+    m: &GgufMatrix,
+    x: &Act,
+    y: *mut f32,
+    ys: usize,
+    mut r: usize,
+    r1: usize,
+    s: &mut FourRows,
+) -> usize {
+    while r + 4 <= r1 {
+        rows4::<TC, true>(m, x, y, ys, r, s);
+        r += 4;
+    }
+    r
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn batch4_avx2<const TC: usize>(
+    m: &GgufMatrix,
+    x: &Act,
+    y: *mut f32,
+    ys: usize,
+    mut r: usize,
+    r1: usize,
+    s: &mut FourRows,
+) -> usize {
+    while r + 4 <= r1 {
+        rows4::<TC, false>(m, x, y, ys, r, s);
+        r += 4;
+    }
+    r
+}
+
 /// Four independent rows against TC activation rows, one output row per
 /// SIMD lane. A chunk of each row is unpacked once, outside the multiply
 /// loop. The sums still follow [`dot_row`] exactly, including the order of
 /// the products and offsets that would form a chain of 32 dependent
 /// additions per K-quant super-block on a single row.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn rows4<const TC: usize>(
-    m: &GgufMatrix,
-    x: &Act,
-    y: *mut f32,
-    ys: usize,
-    r: usize,
-    u: &mut [LaneRow; 4],
-    st: &mut [f32],
-    mt: &mut [f32],
-) {
+unsafe fn rows4<const TC: usize, const VNNI: bool>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r: usize, scratch: &mut FourRows) {
+    let FourRows {
+        lanes: u,
+        scales: st,
+        offsets: mt,
+    } = scratch;
     let kind = m.kind;
     let (bs, ts) = (kind.block_size(), kind.type_size());
     let n = m.n_in;
@@ -741,12 +790,32 @@ unsafe fn rows4<const TC: usize>(
                     let e = e0 + o;
                     let xv = _mm256_loadu_si256(xq.add(e) as *const __m256i);
                     // [`dot32`] of each row: 8 partial sums, 4 per 16 weights.
+                    // Shift signed weights to unsigned bytes for VNNI and
+                    // cancel the +128 once for all four rows.
+                    let zero = _mm256_setzero_si256();
+                    let sign = _mm256_set1_epi8(-128);
+                    let bias = if VNNI {
+                        _mm256_sub_epi32(zero, _mm256_dpbusd_avx_epi32(zero, sign, xv))
+                    } else {
+                        zero
+                    };
                     let v: [__m256i; 4] = std::array::from_fn(|k| {
                         let wv = _mm256_load_si256(u[k].q.as_ptr().add(o) as *const __m256i);
-                        _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(wv, wv), _mm256_sign_epi8(xv, wv)), ones)
+                        if VNNI {
+                            _mm256_dpbusd_avx_epi32(bias, _mm256_xor_si256(wv, sign), xv)
+                        } else {
+                            _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(wv, wv), _mm256_sign_epi8(xv, wv)), ones)
+                        }
                     });
                     // [the four rows' sums of the first 16 | of the second 16]
-                    let t = _mm256_hadd_epi32(_mm256_hadd_epi32(v[0], v[1]), _mm256_hadd_epi32(v[2], v[3]));
+                    let pair = |a, b| {
+                        let (a, b) = (_mm256_castsi256_ps(a), _mm256_castsi256_ps(b));
+                        _mm256_add_epi32(
+                            _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(a, b)),
+                            _mm256_castps_si256(_mm256_shuffle_ps::<0xdd>(a, b)),
+                        )
+                    };
+                    let t = pair(pair(v[0], v[1]), pair(v[2], v[3]));
                     let sx = _mm256_mul_ps(_mm256_loadu_ps(st.as_ptr().add(o / 4)), _mm256_set1_ps(*xs.add(e / QBLOCK)));
                     let p = _mm256_mul_ps(sx, _mm256_cvtepi32_ps(t));
                     sum = _mm_add_ps(sum, _mm256_castps256_ps128(p));
@@ -4088,6 +4157,26 @@ mod tests {
                         }
                         let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
                         assert_eq!(bits(&got), bits(&want), "{kind} TC={} c0={c0}", $TC);
+                        // Exercise both four-row kernels even if dispatch
+                        // chose a wider one. Reuse the scratch across formats.
+                        FOUR_ROWS.with(|scratch| {
+                            let mut scratch = scratch.borrow_mut();
+                            for vnni in [false, true] {
+                                if vnni && !is_x86_feature_detected!("avxvnni") {
+                                    continue;
+                                }
+                                let run = if vnni { batch4_vnni::<$TC> } else { batch4_avx2::<$TC> };
+                                got.fill(-1.);
+                                let end = unsafe { run(&m, &act, got.as_mut_ptr(), n_out, 1, n_out, &mut scratch) };
+                                assert_eq!(end, n_out);
+                                for c in 0..$TC {
+                                    let first = c * n_out;
+                                    assert_eq!(got[first], -1.);
+                                    let cols = first + 1..first + n_out;
+                                    assert_eq!(bits(&got[cols.clone()]), bits(&want[cols]), "{kind} TC={} c0={c0} vnni={vnni}", $TC);
+                                }
+                            }
+                        });
                         assert!(want.iter().any(|v| *v != 0.0), "{kind}: all-zero fixture");
                     }
                 )*};
