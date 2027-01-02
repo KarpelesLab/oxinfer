@@ -556,6 +556,11 @@ and the model's context length (`null` when unknown). The optional
 `token_strs` are vocabulary spellings. A single ID may hold only part
 of a UTF-8 character.
 
+Set `count_only: true` to return just `count` and `max_model_len` for
+a context check. This works for raw prompts and chat messages. Omit
+`return_token_strs` when using this option. MCP clients can do the same
+with `oxinfer_tokenize`.
+
 - For raw text use `prompt` or `content`. By default the tokenizer
   recognizes added tokens in the input and adds no special tokens.
   Set `add_special_tokens` (also `add_special`) to true to enable its

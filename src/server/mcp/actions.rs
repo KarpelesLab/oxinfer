@@ -90,8 +90,8 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
     );
     inference(
         "tokenize",
-        "Encode a raw prompt or messages rendered with the model's chat template. Set return_token_strs for token pieces.",
-        json!({"prompt":text,"messages":messages,"suffix":text,"return_token_strs":flag,"add_special_tokens":flag,"parse_special":flag}),
+        "Encode a raw prompt or messages rendered with the model's chat template. Use count_only for just the count and context limit. Set return_token_strs for token pieces.",
+        json!({"prompt":text,"messages":messages,"suffix":text,"count_only":flag,"return_token_strs":flag,"add_special_tokens":flag,"parse_special":flag}),
         &[],
     );
     inference(

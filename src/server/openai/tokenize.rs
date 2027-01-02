@@ -20,6 +20,10 @@ fn model<'a>(api: &'a Api, body: &Value) -> ApiResult<ChatLease<'a>> {
 
 pub(in crate::server) fn encode(api: &Api, body: &Value) -> ApiResult<Output> {
     let pieces = boolean(body, "return_token_strs")?.unwrap_or(false);
+    let count_only = boolean(body, "count_only")?.unwrap_or(false);
+    if count_only && pieces {
+        return Err(ApiError::bad("count_only cannot return token strings").param("return_token_strs"));
+    }
     let raw = string(body, "prompt")?;
     let content = string(body, "content")?;
     let chat = body.get("messages").is_some_and(|v| !v.is_null());
@@ -72,7 +76,12 @@ pub(in crate::server) fn encode(api: &Api, body: &Value) -> ApiResult<Output> {
     if ids.len() > MAX_TOKENS {
         return Err(large());
     }
-    let mut response = json!({"count":ids.len(),"max_model_len":lease.context(),"tokens":ids});
+    // Long conversations need only two numbers for a context check.
+    // Do not allocate a JSON value per ID or encode the array on that path.
+    let mut response = json!({"count":ids.len(),"max_model_len":lease.context()});
+    if !count_only {
+        response["tokens"] = json!(ids);
+    }
     if pieces {
         let mut remaining = MAX_BYTES;
         let mut names = Vec::with_capacity(ids.len());

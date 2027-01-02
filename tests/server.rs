@@ -109,6 +109,14 @@ fn tokenize_uses_chat_templates_and_preserves_raw_token_ids() {
         "enable_thinking":false,"max_tokens":1,"temperature":0
     });
     let prompt = post("/v1/tokenize", chat.clone(), 200);
+    let mut short = chat.clone();
+    short["count_only"] = json!(true);
+    let counts = post("/v1/tokenize", short, 200);
+    assert_eq!(counts, json!({"count":prompt["count"],"max_model_len":prompt["max_model_len"]}));
+    assert_eq!(
+        post("/tokenize", json!({"prompt":text,"count_only":true}), 200)["count"],
+        raw["count"]
+    );
     let reply = post("/v1/chat/completions", chat, 200);
     assert_eq!(prompt["count"], reply["usage"]["prompt_tokens"]);
     assert_eq!(prompt["count"], prompt["tokens"].as_array().unwrap().len());
@@ -119,6 +127,8 @@ fn tokenize_uses_chat_templates_and_preserves_raw_token_ids() {
         json!({"messages":[]}),
         json!({"prompt":"hi","content":"other"}),
         json!({"prompt":"hi","return_token_strs":1}),
+        json!({"prompt":"hi","count_only":"false"}),
+        json!({"prompt":"hi","count_only":true,"return_token_strs":true}),
         json!({"prompt":"hi","add_special":true,"parse_special":false}),
         json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"file:///does-not-exist"}}]}]}),
     ] {
