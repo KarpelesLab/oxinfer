@@ -181,6 +181,15 @@ When `oxinfer_models` reports `transcription.modes`, pass one value as
 `transcript_mode` to `oxinfer_transcribe`. For example, Cohere accepts
 `clean` or `verbatim`. Request word timings only when supported. Whisper
 also accepts `beam_size`, `patience`, `best_of` and `length_penalty`.
+
+Filter for `language-detection` and call `oxinfer_detect_language` with
+a multilingual Whisper model and `file`. Use `top_k` to compare alternatives.
+A [Whisper transcription](whisper.md#language-detection-and-transcription-controls)
+can include a temperature retry schedule, a prefix and silence thresholds.
+For a question about recorded speech, filter for `audio-question-answering`
+and send `file` and `prompt` to `oxinfer_answer_audio`. Both tools accept
+an uploaded file ID, several files in order, or a clip from `oxinfer_detect_speech`.
+
 For spoken replies, find `speech-to-speech` with `oxinfer_chat` and
 request [audio output](server.md#spoken-replies-lfm3-omni-haru).
 Find `decisions` with `oxinfer_systemone` for Clef-2 or `oxinfer_decide`

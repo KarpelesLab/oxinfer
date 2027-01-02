@@ -134,6 +134,31 @@ answered with a JSON array of the per-file results, in order (`response_format` 
 `== file ==` line (or a JSON array with a `file` key each), and writes subtitles next to each
 input (`talk.mp3` gives `talk.srt`).
 
+## Language detection and transcription controls
+
+Use a multilingual Whisper checkpoint for language detection. For each
+file, the detector scores the first 30 seconds and returns `language`,
+`probability`, a ranked `languages` array and processing time in `seconds`.
+Set `top_k` between 1 and 100 (default 5). Repeating `file` returns an
+ordered array. Use `oxinfer_detect_language` in MCP or the language
+detection action in the web UI.
+
+```sh
+curl -s localhost:8080/v1/audio/languages -F model=whisper -F file=@talk.wav -F top_k=3
+curl -s localhost:8080/v1/audio/transcriptions -F model=whisper -F file=@talk.wav \
+  -F 'temperatures=[0,0.2,0.4]' -F compression_ratio_threshold=2.4 \
+  -F logprob_threshold=-1 -F no_speech_threshold=0.6 -F seed=42
+```
+
+For transcription and translation, supply up to ten `temperatures` in place
+of a single `temperature`. The compression and log probability thresholds
+control retries. Set `logprob_threshold` when using `no_speech_threshold`.
+Use `prompt` for previous context, `prefix` to start the transcript,
+`condition_on_prev_tokens` to carry text between windows, `suppress_blank`
+and `suppress_tokens` to control suppression. An explicit `[]` clears
+the model's default token list. `max_new_tokens` caps generation per window
+(up to 448) and `batch_size` sets the batch limit (1–32, default 8).
+
 **Agreement with transformers** (float32 `WhisperForConditionalGeneration` + `WhisperProcessor`,
 torch 2.14, transformers 5.20; `tools/ref_whisper.py` on the samples oxinfer decoded; oxinfer with
 `--precision f32 --device cpu`). Clips: LibriSpeech test samples (5.9 s; 29.4 s with timestamps),

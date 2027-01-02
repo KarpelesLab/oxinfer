@@ -986,3 +986,21 @@ on 64 x86 cores, where llama.cpp decodes 17. The loader reports 2.73 GB read per
 The bf16 safetensors release of Lightning (65.8 GB) was not downloaded: its tensor layout is the
 one `save_pretrained` writes, which the tiny checkpoints cover, and the same architecture runs
 from the Transcribe checkpoint's weights.
+
+## Questions about recordings
+
+Use the Nemotron 3.5 Transcribe speech language model for a written
+answer about recorded speech. The web UI and MCP tool `oxinfer_answer_audio`
+accept the same `file` and `prompt` as the API. Find compatible models
+by filtering for `audio-question-answering`.
+
+```sh
+curl -s localhost:8080/v1/audio/answers -F model=nemotron -F file=@talk.wav \
+  -F 'prompt=Which dates did the speaker mention?' -F max_new_tokens=128
+```
+
+Optional controls include `system`, `think` (default false), `temperature`
+(0–2, default 0), `seed`, `max_new_tokens` (1–4096) and `prefill_chunk`
+(1–1024, default 256). Multiple files receive separate answers in input
+order. Each result includes `text`, duration, processing time, finish
+reason, token usage and timings for features, encoding, prefill and decoding.
