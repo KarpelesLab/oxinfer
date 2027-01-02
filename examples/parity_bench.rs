@@ -10,6 +10,9 @@
 //! `temperature=0.7 top_k=40 top_p=0.95 min_p=0 repetition_penalty=1.05 seed=42`
 //! selects sampled decoding, reseeded before each run. Defaults match the engine.
 //! `hash=1` lists the distinct token hashes after each decode timing, as in `dec_ab`.
+//! `logit_hash=1` runs a fresh prefill after timing for each distinct prompt length, then
+//! hashes every f32 bit pattern in the last position's logits. With `pp_depth`, this checks
+//! the combined prefix and prompt as one input using the engine's usual chunk size.
 //!
 //! `depth=8192,32768` measures decoding of G tokens after a prompt of each length instead;
 //! `pp_depth=16384,65536` measures prompt processing of each N tokens appended after a prompt of
@@ -37,6 +40,34 @@ fn prompt_length(pps: &[usize], depths: &[usize], pp_depths: &[usize]) -> anyhow
     Ok(total.max(64).max(depths.iter().copied().max().unwrap_or(0)))
 }
 
+// Keep the same word-wise FNV-1a variant as dec_ab for token IDs.
+// Logits use the same hash over their f32 bits, including signed zero.
+fn fingerprint(words: impl IntoIterator<Item = u32>) -> u64 {
+    words
+        .into_iter()
+        .fold(0xcbf29ce484222325, |h, w| (h ^ u64::from(w)).wrapping_mul(0x100000001b3))
+}
+
+fn logit_lengths(pps: &[usize], depths: &[usize], pp_depths: &[usize], tg: usize) -> std::collections::BTreeSet<usize> {
+    let mut lengths = std::collections::BTreeSet::new();
+    if pp_depths.is_empty() {
+        lengths.extend(pps);
+    } else {
+        // prompt_length already checked the largest sum.
+        for d in pp_depths {
+            lengths.extend(pps.iter().map(|n| n + d));
+        }
+    }
+    if tg > 0 {
+        if depths.is_empty() {
+            lengths.insert(16);
+        } else {
+            lengths.extend(depths);
+        }
+    }
+    lengths
+}
+
 fn main() -> anyhow::Result<()> {
     // `OXINFER_BENCH_CARD_MB=N`: a CUDA card of N MiB (`cuda::set_card`: its free memory what this
     // process has not allocated of them), to measure a smaller card's splits on a larger one.
@@ -55,6 +86,7 @@ fn main() -> anyhow::Result<()> {
     let mut chain_ab = false;
     let mut sampling = SamplingParams::default();
     let mut hash = false;
+    let mut logit_hash = false;
     let mut start_over = false;
     let mut text: Option<String> = None;
     for kv in args {
@@ -91,6 +123,7 @@ fn main() -> anyhow::Result<()> {
             "repetition_penalty" => sampling.repetition_penalty = v.parse()?,
             "seed" => sampling.seed = v.parse()?,
             "hash" => hash = v == "1",
+            "logit_hash" => logit_hash = v == "1",
             "start_over" => start_over = v == "1",
             "text" => text = Some(v.to_string()),
             _ => opts.set(k, v)?,
@@ -140,14 +173,7 @@ fn main() -> anyhow::Result<()> {
         e.config_mut().max_tokens = max;
         e.set_sampling(sampling);
         let reply = e.complete_ids(prompt, &mut |_| Flow::Continue)?;
-        let digest = if hash {
-            reply
-                .tokens
-                .iter()
-                .fold(0xcbf29ce484222325u64, |h, &t| (h ^ t as u64).wrapping_mul(0x100000001b3))
-        } else {
-            0
-        };
+        let digest = if hash { fingerprint(reply.tokens.iter().copied()) } else { 0 };
         let s = e.stats();
         Ok((s.prompt_tokens, s.prefill_tok_s(), s.generated_tokens, s.decode_tok_s(), digest))
     };
@@ -246,12 +272,38 @@ fn main() -> anyhow::Result<()> {
             eprintln!("[gpu: {s}]");
         }
     }
+    if logit_hash {
+        for n in logit_lengths(&pps, &depths, &pp_depths, tg) {
+            let logits = e.next_logits_ids(&[ids[..n].to_vec()])?;
+            let row = logits.first().context("missing logits for the prompt")?;
+            ensure!(!row.is_empty(), "empty logits for a prompt of {n} tokens");
+            let digest = fingerprint(row.iter().map(|x| x.to_bits()));
+            println!("logits @ d{n} ({} values): {digest:016x}", row.len());
+        }
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logit_lengths_match_timed_prefixes() {
+        assert_eq!(logit_lengths(&[32, 8], &[], &[], 1), [8, 16, 32].into());
+        assert_eq!(logit_lengths(&[16], &[16, 64], &[], 1), [16, 64].into());
+        assert_eq!(logit_lengths(&[8, 16], &[], &[32, 40], 0), [40, 48, 56].into());
+        assert!(logit_lengths(&[], &[], &[], 0).is_empty());
+    }
+
+    #[test]
+    fn fingerprint_includes_each_word_in_order() {
+        assert_eq!(fingerprint([0, 1, 2]), 0xd949aa186c0c4928);
+        let logits = |v: &[f32]| fingerprint(v.iter().map(|x| x.to_bits()));
+        assert_ne!(logits(&[0., 1.]), logits(&[-0., 1.]));
+        assert_ne!(logits(&[0., 1.]), logits(&[0., 1.0000001]));
+        assert_ne!(logits(&[0., 1.]), logits(&[1., 0.]));
+    }
 
     #[test]
     fn includes_warmup_and_continuation() {
