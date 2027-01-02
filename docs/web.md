@@ -341,7 +341,12 @@ heads let you choose punctuated (`e2e`) or `raw` text. These choices depend
 on the selected model, including when its public name is an alias.
 
 **Finding a model**. The catalog starts with all families, including entries that
-require the CLI or a separate local service. **Fits this computer** limits the list
+require the CLI or a separate local service. **Chat** includes models that
+also take images, video or audio. Select **Text input only** to exclude
+those versions. **Vision** shows chat models that take images or video.
+For example, look for **Ajax-9B** in either Chat or Vision, expand the row
+and choose a version, or search for `Ajax GPTQ` to go straight to that release.
+**Fits this computer** limits the list
 to versions that the server expects to fit in memory and on disk. Open **Filters**
 to narrow the list to a location, the recommended execution device or a combination
 of abilities. Each version must match every active filter, including your search terms.

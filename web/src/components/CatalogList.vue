@@ -50,7 +50,6 @@ const GROUPS = [
 ];
 const KIND_LABEL = {
   chat: 'Chat',
-  vision: 'Vision',
   'computer-use': 'Computer use',
   decision: 'Decisions',
   image: 'Image',
@@ -112,9 +111,9 @@ const SORTS = [
 // choices, without caching a catalog response or an open setup dialog.
 store.catalogFilters ??= {
   group: 'all', query: '', caps: [], sort: 'recommended', fitsOnly: false,
-  availability: 'all', device: 'all', extra: false, open: {}, chosen: {},
+  availability: 'all', device: 'all', textOnly: false, extra: false, open: {}, chosen: {},
 };
-const { group, query, caps, sort, fitsOnly, availability, device, extra } = toRefs(store.catalogFilters);
+const { group, query, caps, sort, fitsOnly, availability, device, textOnly, extra } = toRefs(store.catalogFilters);
 const { open, chosen } = store.catalogFilters;
 const filtered = computed(() => query.value || group.value !== 'all' || caps.value.length || fitsOnly.value || availability.value !== 'all' || device.value !== 'all');
 
@@ -152,14 +151,16 @@ function stateOf(m) { return states.value.get(m.model); }
 
 // Index the static part once. A search can combine a task and a filename,
 // but they must describe the very same version, including its memory fit.
-const versions = computed(() => (props.catalog?.models || []).map(m => ({
-  m,
-  fit: catalogFit(m, budget.value),
-  device: catalogDevice(m),
-  groups: catalogGroups(m),
-  text: [m.family_name, m.model, m.publisher, m.packaging, m.derivative, m.note,
-    ...m.capabilities.flatMap(c => [c, CAP_LABEL[c]])].join(' ').toLowerCase(),
-})));
+const versions = computed(() => (props.catalog?.models || []).map(m => {
+  const groups = catalogGroups(m);
+  return {
+    m, groups,
+    fit: catalogFit(m, budget.value),
+    device: catalogDevice(m),
+    text: [m.family_name, m.model, m.publisher, m.packaging, m.derivative, m.note,
+      ...groups, ...m.capabilities.flatMap(c => [c, CAP_LABEL[c]])].join(' ').toLowerCase(),
+  };
+}));
 const forKind = computed(() => versions.value.filter(v => group.value === 'all' || v.groups.includes(group.value)));
 const counts = computed(() => {
   const byGroup = new Map();
@@ -180,10 +181,16 @@ const capCounts = computed(() => {
 });
 const capChoices = computed(() => Object.keys(CAP_LABEL).filter(c => caps.value.includes(c) || (capCounts.value.get(c) < forKind.value.length)));
 watch(group, () => {
+  textOnly.value = false;
   caps.value = caps.value.filter(c => capCounts.value.has(c));
 });
 
+const mediaInput = c => ['image-input', 'video-input', 'audio-input'].includes(c);
+function toggleTextOnly() {
+  if (textOnly.value) caps.value = caps.value.filter(c => !mediaInput(c));
+}
 function toggleCap(c) {
+  if (mediaInput(c)) textOnly.value = false;
   caps.value = caps.value.includes(c) ? caps.value.filter((x) => x !== c) : [...caps.value, c];
 }
 
@@ -200,6 +207,7 @@ function available(m) {
 const matching = computed(() => {
   const words = query.value.trim().toLowerCase().split(/\s+/);
   return forKind.value.filter(v => (device.value === 'all' || device.value === v.device)
+    && (!textOnly.value || !v.m.capabilities.some(mediaInput))
     && caps.value.every(c => v.m.capabilities.includes(c))
     && words.every(w => v.text.includes(w)) && available(v.m));
 });
@@ -252,7 +260,7 @@ const KIND_CAP = { embedding: 'embeddings', image: 'text-to-image', 'speech-to-t
 function rowCaps(f) {
   const m = f.m;
   const kind = catalogGroup(m);
-  return m.capabilities.filter((c) => CAP_LABEL[c] && c !== kind && c !== KIND_CAP[m.kind] && !(c === 'image-input' && kind === 'vision'));
+  return m.capabilities.filter((c) => CAP_LABEL[c] && c !== kind && c !== KIND_CAP[m.kind]);
 }
 
 function speedText(m) {
@@ -347,6 +355,10 @@ function clearFilters() {
         <label v-if="fitKnown" class="toggle">
           <input v-model="fitsOnly" type="checkbox" />
           Fits this computer
+        </label>
+        <label v-if="group === 'chat'" class="toggle">
+          <input v-model="textOnly" type="checkbox" @change="toggleTextOnly" />
+          Text input only
         </label>
         <label class="inline sort">Sort
           <select v-model="sort" aria-label="Sort by">

@@ -52,7 +52,19 @@ assert.equal(serves(sky, 'chat'), false);
 const vision = { model: 'meta-models/Muse-Glimmer-1.5-30B', family: 'glimmer', kind: 'chat', capabilities: ['text', 'image-input'], family_pick: true };
 const ora = { ...vision, model: 'oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR', capabilities: ['text'], family_pick: false };
 assert.equal(catalogVersion(catalogFamilies([vision, ora])[0], ora.model), ora);
-assert.deepEqual(catalogFamilies([vision, ora], 'chat')[0].members, [ora]);
+assert.deepEqual(catalogFamilies([vision, ora], 'chat')[0].members, [vision, ora]);
+const nonChat = [
+  sky,
+  { ...vision, capabilities: ['decisions', 'image-input'] },
+  { ...vision, capabilities: ['rerank'] },
+  { ...vision, kind: 'image', capabilities: ['image-input', 'text-to-image'] },
+];
+const videoChat = { ...vision, capabilities: ['text', 'video-input'] };
+const janus = { ...vision, kind: 'image', capabilities: ['text', 'image-input', 'text-to-image'] };
+for (const group of ['vision', 'chat']) {
+  assert.deepEqual(catalogFamilies(nonChat, group), []);
+  assert.deepEqual(catalogFamilies([videoChat, janus], group)[0].members, [videoChat, janus]);
+}
 assert.deepEqual(catalogFamilies([vision, ora], 'vision')[0].members, [vision]);
 assert.equal(catalogFit({ variants: [{ runs_on: 'over-budget' }] }, 8).text, 'Over budget');
 

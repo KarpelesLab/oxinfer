@@ -392,7 +392,7 @@ async function smoke(page, url) {
   assert.equal(load, undefined);
   const groups = page.getByRole('group', { name: 'Kind of model' });
   for (const category of ['Speech to text', 'Text to speech', 'Audio', 'Chat']) {
-    await groups.getByRole('button', { name: category + (category === 'Chat' ? ' 2' : ' 1'), exact: true }).click();
+    await groups.getByRole('button', { name: category + (category === 'Chat' ? ' 3' : ' 1'), exact: true }).click();
     await page.getByText('ZONOS3-Small', { exact: true }).waitFor();
     await page.locator('table.catalog').getByText('sound generation', { exact: true }).waitFor();
   }

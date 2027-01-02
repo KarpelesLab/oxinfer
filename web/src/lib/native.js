@@ -465,10 +465,10 @@ export function loadLine(m) {
 
 export function catalogGroup(m) {
   if (serves(m, 'decision') && !serves(m, 'chat')) return 'decision';
-  if (m.kind === 'chat' && m.capabilities.includes('rerank')) return 'rerank';
+  if (m.kind === 'chat' && m.capabilities?.includes('rerank')) return 'rerank';
   switch (m.kind) {
     case 'chat':
-      return m.capabilities.includes('image-input') || m.capabilities.includes('video-input') ? 'vision' : 'chat';
+      return 'chat';
     case 'speech-to-text':
       return 'stt';
     case 'text-to-speech':
@@ -502,6 +502,9 @@ export function catalogGroups(m) {
     // Some image and speech checkpoints serve chat as a secondary task.
     if (c === 'text' && (m.kind === 'text-to-speech' || m.kind === 'image')) groups.add('chat');
   }
+  // Vision narrows Chat to versions that take pictures or video.
+  // Image generators and decision models can take pictures too.
+  if (groups.has('chat') && m.capabilities?.some(c => c === 'image-input' || c === 'video-input')) groups.add('vision');
   return [...groups];
 }
 
