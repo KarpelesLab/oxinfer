@@ -617,6 +617,30 @@ impl DeltaRule {
             }
             // S += k (x) delta; out = q^T S; then the next token's S *= decay; kvmem = k^T S.
             match (o, next) {
+                // With 128 value columns, streaming the full output, key sum and
+                // delta on every row overwhelms the vector registers on NEON.
+                // Accumulate one cache line at a time, preserving row order.
+                #[cfg(target_arch = "aarch64")]
+                (Some(o), Some((_, decay2))) if hdv == 128 => {
+                    const N: usize = 16;
+                    for start in (0..128).step_by(N) {
+                        let mut dot = [0f32; N];
+                        let mut mem = [0f32; N];
+                        for dk in 0..hdk {
+                            let srow = &mut s[dk * 128 + start..dk * 128 + start + N];
+                            let (kd, qd, kd2) = (kn[dk], qn[dk], kn2[dk]);
+                            for j in 0..N {
+                                let v = srow[j] + kd * delta[start + j];
+                                dot[j] += v * qd;
+                                let w = v * decay2;
+                                srow[j] = w;
+                                mem[j] += w * kd2;
+                            }
+                        }
+                        kvmem[start..start + N].copy_from_slice(&mem);
+                        o[start..start + N].copy_from_slice(&dot);
+                    }
+                }
                 (Some(o), Some((_, decay2))) => {
                     kvmem.fill(0.0);
                     for dk in 0..hdk {
@@ -723,6 +747,22 @@ fn delta_head_scratch_matches_dynamic_rows() {
             let exact = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
             assert!(exact(&state, &expected), "state at {hdk}x{hdv}, t={t}");
             assert!(exact(&output, &rows), "output at {hdk}x{hdv}, t={t}");
+            // One token at a time never fuses adjacent updates. Check both
+            // outputs and carried state against this independent path.
+            let mut separate = initial.clone();
+            for i in 0..t {
+                let out = &mut output[i * nv * hdv..(i + 1) * nv * hdv];
+                rule.run(
+                    &mut separate,
+                    &c[i * dim..][..dim],
+                    &b[i * nv..][..nv],
+                    &a[i * nv..][..nv],
+                    1,
+                    Some(out),
+                );
+            }
+            assert!(exact(&separate, &expected), "separate state at {hdk}x{hdv}, t={t}");
+            assert!(exact(&output, &rows), "separate output at {hdk}x{hdv}, t={t}");
             let mut state = initial;
             rule.run(&mut state, &c, &b, &a, t, None);
             assert!(exact(&state, &expected), "state only at {hdk}x{hdv}, t={t}");
