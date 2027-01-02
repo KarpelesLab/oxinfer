@@ -16,6 +16,7 @@ async function smoke(page, url) {
   }).map(([id, capabilities]) => ({ id, capabilities, kind: 'transcription', state: 'ready', loaded: true }));
   models.push({ id: 'multi', kind: 'speech', capabilities: ['speech-to-text', 'text-to-speech', 'translation'], state: 'ready', loaded: true });
   for (const [id, transcription] of Object.entries({
+    studio: { family: 'whisper', word_timestamps: true },
     interview: { family: 'cohere-transcribe', modes: ['verbatim', 'clean'], word_timestamps: false },
     meeting: { family: 'gigaam', modes: ['e2e', 'raw'], future_context_ms: [160, 320, 640] },
     notes: { family: 'nemotron-transcribe', word_timestamps: false },
@@ -43,7 +44,7 @@ async function smoke(page, url) {
       json.segments = Array.from({ length: 250 }, (_, i) => ({ start: i, end: i + 1, text: i ? 'Segment #' + i : 'Hello' }));
       json.words = Array.from({ length: 20000 }, (_, i) => ({ start: i / 10, end: (i + 1) / 10, word: 'word' + i }));
     }
-    await route.fulfill({ json });
+    await route.fulfill({ json: fields.getAll('file').length > 1 ? fields.getAll('file').map(() => json) : json });
   });
   const button = (name) => page.getByRole('button', { name, exact: true });
   const picker = page.getByRole('combobox', { name: 'Speech or emotion model' });
@@ -54,7 +55,7 @@ async function smoke(page, url) {
   await page.getByLabel('Language').fill('fr');
   await page.getByLabel('Word timings').check();
   await page.getByLabel('Beam size').fill('3');
-  await page.getByText('Decoding options').click();
+  await page.getByText('Decoding options', { exact: true }).click();
   await page.getByLabel('Beam patience').fill('1.5');
   await page.getByLabel('Best of').fill('4');
   await page.getByLabel('Length penalty').fill('0');
@@ -119,11 +120,22 @@ async function smoke(page, url) {
   await page.getByLabel('Instructions').fill('Keep names unchanged.');
   assert.equal(await page.getByLabel('Beam size').count(), 0);
   assert.equal(await page.getByLabel('Word timings').count(), 0);
+  await page.getByText('Decoding options', { exact: true }).click();
+  await page.getByLabel('Maximum output tokens').fill('16384');
+  assert.ok(await button('Translate').isDisabled());
+  await page.getByLabel('Maximum output tokens').fill('800');
+  await page.getByLabel('Top P').fill('0.95');
+  await page.getByLabel('Top K').fill('4');
+  await page.getByLabel('Sampling seed').fill('18446744073709551615');
   await button('Translate').click();
   await page.getByText('Hello', { exact: true }).waitFor();
   assert.equal(requests[3].path, '/v1/audio/translations');
   assert.equal(requests[3].fields.get('target_language'), 'Japanese');
   assert.equal(requests[3].fields.get('prompt'), 'Keep names unchanged.');
+  assert.equal(requests[3].fields.get('max_tokens'), '800');
+  assert.equal(requests[3].fields.get('top_p'), '0.95');
+  assert.equal(requests[3].fields.get('top_k'), '4');
+  assert.equal(requests[3].fields.get('seed'), '18446744073709551615');
   assert.equal(requests[3].fields.has('timestamp_granularities[]'), false);
   assert.equal(requests[3].fields.has('beam_size'), false);
   await picker.selectOption('legacy');
@@ -181,6 +193,56 @@ async function smoke(page, url) {
   assert.equal(await page.locator('#stt-out-h').count(), 0);
   await button('Remove recording').click();
   assert.ok(await button('Transcribe').isDisabled());
+  await picker.selectOption('studio');
+  await page.locator('input[type=file]').setInputFiles(['one', 'two'].map(name => ({ name: name + '.wav', mimeType: 'audio/wav', buffer: silence(.5) })));
+  if (!(await page.getByLabel('Sampling seed').isVisible())) await page.getByText('Decoding options', { exact: true }).click();
+  await page.getByLabel('Temperature', { exact: true }).fill('0.7');
+  await page.getByLabel('Sampling seed').fill('18446744073709551616');
+  assert.ok(await button('Transcribe').isDisabled());
+  await page.getByLabel('Sampling seed').fill('9007199254740993');
+  await page.getByLabel('Decode at once').fill('2');
+  await page.getByLabel('Use previous text as context').check();
+  await page.getByLabel('Tokens per window').fill('140');
+  await page.getByLabel('Force the transcript to start with').fill('Be careful');
+  await button('Use Whisper fallback').click();
+  await page.getByLabel('Log probability').fill('');
+  assert.ok(await button('Transcribe').isDisabled());
+  await page.getByLabel('Log probability').fill('-1.2');
+  await page.getByLabel('Beam size').fill('3');
+  await page.getByLabel('Suppress initial blank or end').uncheck();
+  await page.getByLabel('Excluded tokens').selectOption('custom');
+  await page.getByLabel('Excluded token IDs').fill('1, x');
+  assert.ok(await button('Transcribe').isDisabled());
+  await page.getByLabel('Excluded token IDs').fill('1, 2, 3');
+  await page.getByLabel('Skip timings for a smaller batch result').check();
+  await page.setViewportSize({ width: 320, height: 780 });
+  await page.locator('aside.side .disclosure').click();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await button('Transcribe').click();
+  await button('Download batch (JSON)').waitFor();
+  const { file: ignored, ...fields } = Object.fromEntries(requests.at(-1).fields);
+  assert.deepEqual(fields, { model: 'studio', response_format: 'json', prompt: 'Keep names unchanged.', language: 'fr',
+    temperatures: '0,0.2,0.4,0.6,0.8,1', compression_ratio_threshold: '2.4', no_speech_threshold: '0.6',
+    logprob_threshold: '-1.2', condition_on_prev_tokens: 'true', suppress_blank: 'false',
+    prefix: 'Be careful', max_new_tokens: '140', batch_size: '2', seed: '9007199254740993', beam_size: '3',
+    suppress_tokens: '1,2,3' });
+  await button('Clear retries and thresholds').click();
+  assert.equal(await page.getByLabel('Beam size').count(), 0);
+  await button('Reset decoding options').click();
+  assert.equal(await page.getByLabel('Sampling seed').inputValue(), '');
+  await page.getByLabel('Excluded tokens').selectOption('none');
+  await button('Transcribe').click();
+  await button('Download batch (JSON)').waitFor();
+  assert.equal(requests.at(-1).fields.get('suppress_tokens'), '[]');
+  assert.equal(requests.at(-1).fields.get('temperatures'), null);
+  await picker.selectOption('interview');
+  await page.getByLabel('Sampling seed').fill('12345');
+  await button('Transcribe').click();
+  await button('Download batch (JSON)').waitFor();
+  assert.equal(requests.at(-1).fields.get('seed'), '12345');
+  assert.equal(requests.at(-1).fields.get('suppress_tokens'), null);
+  assert.equal(requests.at(-1).fields.get('max_tokens'), null);
   // A permission prompt can outlive the request. Its late stream
   // must be stopped without ever starting the recorder.
   await page.evaluate(() => {

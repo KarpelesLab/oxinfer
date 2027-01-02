@@ -11,7 +11,7 @@
     "preview": "vite preview",
     "smoke:native": "node scripts/native.cjs && node scripts/chat.cjs && node scripts/profiles.cjs && node scripts/catalog.cjs && node scripts/adapters.cjs && node scripts/navigation.cjs && node scripts/separation.cjs && node scripts/isolation.cjs && node scripts/regions.cjs && node scripts/transcribe.cjs && node scripts/transcribe-jobs.cjs && node scripts/decisions.cjs && node scripts/compare.cjs && node scripts/responses.cjs && node scripts/cluster.cjs && node scripts/image.cjs && node scripts/image-jobs.cjs && node scripts/media-jobs.cjs && node scripts/search.cjs && node scripts/speech.cjs",
     "smoke:chromium": "node scripts/chromium.cjs",
-    "smoke": "node scripts/inventory.mjs && node scripts/load-options.mjs && node scripts/files.mjs && node scripts/wav.mjs && node scripts/timings.mjs && node scripts/browser.mjs && node scripts/connect.mjs && node scripts/downloads.mjs && node scripts/shards.mjs && node scripts/smoke.mjs"
+    "smoke": "node scripts/inventory.mjs && node scripts/load-options.mjs && node scripts/files.mjs && node scripts/wav.mjs && node scripts/transcription.mjs && node scripts/timings.mjs && node scripts/browser.mjs && node scripts/connect.mjs && node scripts/downloads.mjs && node scripts/shards.mjs && node scripts/smoke.mjs"
   },
   "dependencies": {
     "@fontsource-variable/atkinson-hyperlegible-next": "^5.3.0",

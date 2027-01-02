@@ -2,6 +2,7 @@
 import { readSse } from '../lib/api.js';
 import MediaJobOption from './MediaJobOption.vue';
 import TextJobResult from './TextJobResult.vue';
+import TranscriptionDecoding from './TranscriptionDecoding.vue';
 import SettingsPanel from './SettingsPanel.vue';
 import FileSource from './FileSource.vue';
 import WavSection from './WavSection.vue';
@@ -10,6 +11,7 @@ import { appendMedia, mediaUrl, releaseUrl } from '../lib/files.js';
 import { computed, onDeactivated, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { modelsOf, store } from '../lib/native.js';
 import { useRecorder } from '../lib/recorder.js';
+import { decodingDefaults, decodingOptions } from '../lib/transcription.js';
 import ModelPicker from './ModelPicker.vue';
 
 const emit = defineEmits(['manage', 'busy']);
@@ -29,12 +31,10 @@ const canTranslate = computed(() => !caps.value?.length || caps.value.includes('
 const greedy = computed(() => family.value === 'gigaam' || caps.value?.includes('embeddings') && caps.value.includes('speech-to-text'));
 const small = computed(() => caps.value?.includes('text-to-speech') && caps.value.includes('speech-to-text'));
 const search = computed(() => family.value === 'whisper' || (!family.value && !small.value && !greedy.value));
+const whisper = computed(() => family.value === 'whisper');
 const modes = computed(() => options.value?.modes || []);
 const transcriptMode = ref('');
 const context = ref('');
-const bestOf = ref('');
-const penalty = ref('');
-const patience = ref('');
 const live = ref('');
 const target = ref('');
 const selectedTask = ref('transcribe');
@@ -43,19 +43,24 @@ const language = ref('');
 const format = ref(nemotron.value ? 'text' : 'verbose_json');
 const words = ref(false);
 const prompt = ref('');
-const temperature = ref(0);
-const beam = ref('');
+const decoding = ref(decodingDefaults());
 const input = shallowRef(null);
 const selection = shallowRef(null);
 const recordings = shallowRef([]);
 const multiple = computed(() => recordings.value.length > 1);
+const compact = ref(false);
+const controls = computed(() => ({
+  search: search.value, whisper: whisper.value, small: small.value, multiple: multiple.value,
+  seedable: whisper.value || small.value || cohere.value || nemotron.value,
+}));
+const settings = computed(() => classify.value || greedy.value ? { options: {} } : decodingOptions(decoding.value, controls.value));
 const index = ref(0);
 const audio = computed(() => recordings.value[index.value]);
 const background = ref(null);
 const endpoint = computed(() => task.value === 'translate' ? 'v1/audio/translations' : 'v1/audio/transcriptions');
 const streaming = computed(() => !multiple.value && !classify.value && !small.value && format.value === 'stream');
 const output = computed(() => {
-  if (multiple.value) return nemotron.value ? 'json' : 'verbose_json';
+  if (multiple.value) return nemotron.value || (compact.value && !classify.value && !small.value) ? 'json' : 'verbose_json';
   if (classify.value || small.value) return 'verbose_json';
   return streaming.value || nemotron.value ? 'text' : format.value;
 });
@@ -66,6 +71,7 @@ watch(request, (value) => emit('busy', !!value));
 const error = ref('');
 const result = shallowRef(null);
 const issue = computed(() => {
+  if (settings.value.error) return settings.value.error;
   if (small.value && selection.value?.duration > 300) return 'Choose up to five minutes for this model.';
   return '';
 });
@@ -85,7 +91,8 @@ function clear() {
 
 watch(model, () => {
   selectedTask.value = 'transcribe';
-  transcriptMode.value = context.value = bestOf.value = penalty.value = patience.value = '';
+  transcriptMode.value = context.value = '';
+  decoding.value = decodingDefaults();
 });
 watch(nemotron, (yes) => { if (yes && format.value !== 'stream') format.value = 'text'; });
 watch([model, task, recordings], clear);
@@ -170,15 +177,7 @@ async function run() {
       if (modes.value.includes(transcriptMode.value)) f.append('transcript_mode', transcriptMode.value);
       if (!greedy.value) {
         if (!cohere.value && prompt.value.trim()) f.append('prompt', prompt.value.trim());
-        if (temperature.value) f.append('temperature', String(temperature.value));
-        if (search.value) {
-          if (!temperature.value && beam.value) {
-            f.append('beam_size', beam.value);
-            if (patience.value !== '') f.append('patience', patience.value);
-          }
-          if (bestOf.value !== '') f.append('best_of', bestOf.value);
-          if (penalty.value !== '') f.append('length_penalty', penalty.value);
-        }
+        for (const [key, value] of Object.entries(settings.value.options)) f.append(key, value);
       }
       if (!small.value && responseFormat === 'verbose_json') {
         f.append('timestamp_granularities[]', 'segment');
@@ -267,17 +266,10 @@ onUnmounted(() => {
           </select>
         </label>
         <p v-if="streaming" class="hint">Text arrives while the server processes the uploaded file. <template v-if="!nemotron">Choose text with timings for timestamps.</template></p>
+        <label v-if="multiple && !small && !nemotron" class="inline"><input v-model="compact" type="checkbox" /> Skip timings for a smaller batch result</label>
         <label v-if="!small && output === 'verbose_json' && options?.word_timestamps !== false" class="inline"><input v-model="words" type="checkbox" /> Word timings</label>
         <template v-if="!greedy">
-          <label class="inline">Temperature <input v-model.number="temperature" class="num" type="number" min="0" max="1" step="0.1" /></label>
-          <label v-if="search && !temperature" class="inline">Beam size <input v-model.number="beam" class="num" type="number" min="1" max="10" placeholder="1" /></label>
-          <details v-if="search" class="more">
-            <summary>Decoding options</summary>
-            <label v-if="!temperature && beam" class="inline">Beam patience <input v-model="patience" class="num" type="number" min="0.1" step="0.1" placeholder="1" /></label>
-            <label class="inline">Best of <input v-model="bestOf" class="num" type="number" min="1" step="1" placeholder="1" /></label>
-            <label class="inline">Length penalty <input v-model="penalty" class="num" type="number" min="0" max="1" step="0.1" placeholder="auto" /></label>
-            <p class="hint">Beam search applies at zero temperature. Best of ranks samples at higher temperatures, including fallback attempts.</p>
-          </details>
+          <TranscriptionDecoding v-model="decoding" v-bind="controls" />
           <label v-if="!cohere" class="block">{{ small || nemotron ? 'Instructions' : 'Prompt (names, spelling, style)' }}
             <input v-model="prompt" class="field" type="text" spellcheck="false" />
           </label>

@@ -593,7 +593,21 @@ word to play the recording from there. Save SRT, WebVTT or JSON with timings
 directly from that result. Exports include the entire transcript even if you
 are viewing one page or filtering matches.
 
-Whisper exposes beam search and sample ranking under **Decoding options**.
+Whisper supports beam search at zero temperature and sample ranking at
+higher temperatures. Under **Decoding options**, **Use Whisper fallback**
+sets up retries at progressively higher temperatures from 0 to 1, a
+compression ratio threshold of 2.4, a log probability threshold of −1
+and a silence threshold of 0.6. You can adjust all four or clear them.
+For long recordings, choose whether to carry text between windows.
+An initial prompt suggests spelling and style. A forced prefix specifies
+the first words. You can also change token suppression and the number
+of tokens per window.
+
+With several recordings, **Decode at once** limits how many Whisper
+processes together. Lower it to reduce peak memory. **Skip timings**
+keeps batch results smaller when all you need is text. Whisper, Cohere,
+Nemotron and ZONOS3-Small expose the sampling seed. ZONOS3-Small also
+offers Top P, Top K and a token limit for transcription and translation.
 Cohere Transcribe offers verbatim or clean text. GigaAM models with both
 heads let you choose punctuated (`e2e`) or `raw` text. These choices depend
 on the selected model, including when its public name is an alias.
