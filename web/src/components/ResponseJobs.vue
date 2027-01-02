@@ -7,6 +7,7 @@ import { responseId, useBackgroundJobs } from '../lib/backgroundJobs.js';
 import CopyText from './CopyText.vue';
 import DraftInsert from './DraftInsert.vue';
 import JobCallback from './JobCallback.vue';
+import ResponseInputs from './ResponseInputs.vue';
 import Reply from './Reply.vue';
 import SettingsPanel from './SettingsPanel.vue';
 import TextActions from './TextActions.vue';
@@ -110,6 +111,13 @@ function fromChat(text) {
   input.value = text;
   previous.value = '';
   if (models.value.some(m => m.id === store.chosen.chat)) model.value = store.chosen.chat;
+}
+function reuseText(text) {
+  if (working.value) return;
+  if ((input.value || previous.value) && !window.confirm('Replace your current draft and start a new conversation?')) return;
+  previous.value = '';
+  input.value = text;
+  nextTick(() => draft.value?.focus());
 }
 function continueFrom(row) {
   previous.value = row.id;
@@ -219,6 +227,7 @@ const statuses = { queued: 'Queued', in_progress: 'Writing', completed: 'Complet
             <CopyText :text="job.id" label="Copy response ID" caption="Copy ID" />
           </div>
           <p v-if="job.summary" dir="auto">{{ job.summary }}</p>
+          <ResponseInputs :id="job.id" :disabled="!!working" @use="reuseText" />
           <p v-if="job.error || data.error" role="alert" class="error">{{ job.error || data.error.message }}</p>
           <details v-if="reasoning">
             <summary>Reasoning</summary>

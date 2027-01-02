@@ -8,7 +8,8 @@ async function smoke(page, base) {
   const local = { id: 'local', source: 'fixture', kind: 'chat', capabilities: ['text', 'thinking'], loaded: true };
   const models = [local, { ...local, id: 'special', runtime: 'fermion' }, { ...local, id: 'scores', systemone: true }];
   const remote = { ...local, id: 'remote', members: [], loaded: [], usable: true, state: 'loaded' };
-  const errors = [], started = [], stored = new Map();
+  const errors = [], started = [], stored = new Map(), pages = [];
+  const cursor = 'user-item#one & two+1';
   let role = 'admin', enabled = false, counted, stalled, delayed;
   const id = n => 'resp_' + n.toString(16).padStart(32, '0');
   const callback = 'https://example.org/notify?private=7';
@@ -44,6 +45,15 @@ async function smoke(page, base) {
       const [, , , key, action] = pathname.split('/');
       const row = stored.get(key);
       if (!row) return send({ error: { message: 'Not found.' } }, 404);
+      if (action === 'input_items') {
+        const query = Object.fromEntries(new URL(req.url()).searchParams);
+        pages.push(query);
+        const data = query.after ? [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Earlier reply' }] }] :
+          [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'A saved question' },
+            { type: 'input_image', image_url: '/v1/files/private-history' }] },
+          { type: 'function_call', arguments: 'private-history' }];
+        return send({ object: 'list', data, has_more: !query.after, last_id: query.after ? 'end' : cursor });
+      }
       if (action === 'cancel') {
         assert.equal(req.method(), 'POST');
         const result = key === id(2) ? complete(row) : { ...row, status: 'cancelled' };
@@ -169,7 +179,28 @@ async function smoke(page, base) {
   await page.setViewportSize({ width: 340, height: 800 });
   await button('Follow up').click();
   assert(await page.locator('.pane').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
-  await button('Start fresh').click();
+  assert.deepEqual(pages, []);
+  await button('View saved inputs').click();
+  await text('A saved question').waitFor();
+  await text('Other parts omitted · 1').waitFor();
+  assert.doesNotMatch(await page.locator('main').innerText(), /private-history/);
+  assert(await page.locator('.pane').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await button('Older inputs').click();
+  await text('Earlier reply').waitFor();
+  assert.deepEqual(pages[1], { order: 'desc', limit: '10', after: cursor });
+  assert(await button('Older inputs').isDisabled());
+  await button('Newer inputs').click();
+  await text('A saved question').waitFor();
+  await label('Follow-up').fill('Keep my draft');
+  page.once('dialog', d => d.dismiss());
+  await button('Use text as new prompt').click();
+  assert.equal(await label('Follow-up').inputValue(), 'Keep my draft');
+  page.once('dialog', d => d.accept());
+  await button('Use text as new prompt').click();
+  assert.equal(await label('Prompt').inputValue(), 'A saved question');
+  assert.equal(await button('Start fresh').count(), 0);
+  await button('Hide saved inputs').click();
+  assert.equal(await text('A saved question').count(), 0);
   await button('Use in chat').click();
   assert.equal(await label('Message').inputValue(), 'The answer');
   assert.deepEqual(errors, []);

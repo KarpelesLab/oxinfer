@@ -185,6 +185,12 @@ key and choose **Open by ID** to check it later. Anyone sharing your key
 and the ID can access that response. The page tracks up to 32 jobs in
 memory until reload. It checks active jobs while the tab is visible.
 
+**View saved inputs** shows the messages the server used, ten items at a
+time with the newest first. It includes earlier turns on follow-ups.
+Attachments and tool arguments stay out of the preview. **Use text as
+new prompt** copies a user message into a fresh draft. Check the model
+and instructions before submitting.
+
 **Follow up** continues a finished reply, including one that reached
 its token limit. Check the settings again. Only the conversation carries
 over on the server. **Cancel job** asks the server to stop work.
