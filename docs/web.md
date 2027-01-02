@@ -136,10 +136,14 @@ with its progress, an error), *Load now* / *Unload*, and the downloaded models o
 loaded yet (with a precision for chat checkpoints). A kind is told from the files as the server
 does (`kind` option to override it).
 
-**Working across tools**. Chat, Image and Speak keep working while you visit
+### Working across tools
+
+Chat, Image, Speak, OCR and Transcribe keep working while you visit
 another page in the native app. A dot marks a tool with a request in progress.
-The chat transcript, drafts, recent image results and speech clips stay in this
-tab. Leaving Speak pauses playback. Audio completed in the background waits
+The conversation, drafts, recent image results, speech clips, latest OCR page
+and latest transcript stay in this tab. Leaving a recording page releases the
+microphone, even if the browser still has a permission prompt open. Leaving
+Speak or Transcribe pauses playback. Audio completed in the background waits
 for you to play it. Dismissing a result here keeps its server file available
 in Files until it expires. Changing the chat model starts a new conversation.
 Reloading the page or signing in again clears the tab's state.
@@ -149,6 +153,27 @@ draft stays in the composer. Each reply shows the time to the first token and
 total elapsed time as seen by the browser, including network and upload time.
 On narrow screens, tap the model name to see settings, or **Hardware and models**
 to check disk space, accelerators and loaded models.
+
+Use **Use in chat** on recognized text or a transcript to start a message.
+**Use in speech** also works on chat replies. Review the text at its
+destination before sending it. If there is already a draft, choose to append
+the incoming text, replace the draft, or keep it. These actions pass text
+in memory and never put it in a link.
+
+### Reviewing a recording
+
+For an early read, choose **Show text as it arrives**. The server streams
+text as it processes your uploaded recording. GigaAM models with adjustable
+lookahead offer 160, 320 and 640 ms. For a searchable transcript, choose
+**Text with timings** and optionally **Word timings**. Select a timestamp or a
+word to play the recording from there. Save SRT, WebVTT or JSON with timings
+directly from that result. Exports include the entire transcript even if you
+are viewing one page or filtering matches.
+
+Whisper exposes beam search and sample ranking under **Decoding options**.
+Cohere Transcribe offers verbatim or clean text. GigaAM models with both
+heads let you choose punctuated (`e2e`) or `raw` text. These choices depend
+on the selected model, including when its public name is an alias.
 
 **Finding a model**. The catalog starts with all families, including entries that
 require the CLI or a separate local service. **Fits this computer** limits the list

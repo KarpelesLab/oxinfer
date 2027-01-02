@@ -1,6 +1,8 @@
 <script setup>
+import { readSse } from '../lib/api.js';
 import { writeClipboard } from '../lib/clipboard.js';
 import SettingsPanel from './SettingsPanel.vue';
+import TimedTranscript from './TimedTranscript.vue';
 import TextActions from './TextActions.vue';
 import FileSource from './FileSource.vue';
 import { appendMedia, mediaUrl, releaseUrl } from '../lib/files.js';
@@ -15,17 +17,30 @@ const emit = defineEmits(['manage', 'busy']);
 const model = computed({ get: () => store.chosen.transcription || '', set: (v) => (store.chosen.transcription = v) });
 // A user key may only see a public alias. Read the selected checkpoint's
 // capabilities, including those announced by another cluster member.
-const caps = computed(() => modelsOf('transcription').find((m) => m.id === model.value)?.capabilities);
+const selected = computed(() => modelsOf('transcription').find((m) => m.id === model.value));
+const caps = computed(() => selected.value?.capabilities);
+const options = computed(() => selected.value?.transcription);
+const family = computed(() => options.value?.family);
+const cohere = computed(() => family.value === 'cohere-transcribe');
+const nemotron = computed(() => family.value === 'nemotron-transcribe');
 const classify = computed(() => caps.value?.includes('emotion-recognition'));
 const canTranslate = computed(() => !caps.value?.length || caps.value.includes('translation'));
 // GigaAM ASR exposes its encoder too. It decodes greedily without a prompt.
-const greedy = computed(() => caps.value?.includes('embeddings') && caps.value.includes('speech-to-text'));
+const greedy = computed(() => family.value === 'gigaam' || caps.value?.includes('embeddings') && caps.value.includes('speech-to-text'));
 const small = computed(() => caps.value?.includes('text-to-speech') && caps.value.includes('speech-to-text'));
+const search = computed(() => family.value === 'whisper' || (!family.value && !small.value && !greedy.value));
+const modes = computed(() => options.value?.modes || []);
+const transcriptMode = ref('');
+const context = ref('');
+const bestOf = ref('');
+const penalty = ref('');
+const patience = ref('');
+const live = ref('');
 const target = ref('');
 const selectedTask = ref('transcribe');
 const task = computed(() => classify.value ? 'classify' : canTranslate.value ? selectedTask.value : 'transcribe');
 const language = ref('');
-const format = ref('verbose_json');
+const format = ref(nemotron.value ? 'text' : 'verbose_json');
 const words = ref(false);
 const prompt = ref('');
 const temperature = ref(0);
@@ -43,10 +58,15 @@ function clear() {
   request.value?.abort();
   request.value = null;
   result.value = null;
+  live.value = '';
   error.value = '';
 }
 
-watch(model, () => { selectedTask.value = 'transcribe'; });
+watch(model, () => {
+  selectedTask.value = 'transcribe';
+  transcriptMode.value = context.value = bestOf.value = penalty.value = patience.value = '';
+});
+watch(nemotron, (yes) => { if (yes && format.value !== 'stream') format.value = 'text'; });
 watch([model, task, audio], clear);
 
 function pickFile(e) {
@@ -65,47 +85,82 @@ function setAudio(blob, name) {
 const { recording, preparing, recSecs, record, stopRecording, cancel } = useRecorder(error, (blob) =>
   setAudio(blob, `recording-${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.wav`));
 
+async function transcriptStream(response, signal) {
+  let text, error;
+  await readSse(response, (event, data) => {
+    if (signal.aborted) return false;
+    if (event === 'comment') return;
+    const part = JSON.parse(data);
+    if (part.error) {
+      error = part.error.message || 'Transcription failed.';
+      return false;
+    }
+    if (part.type === 'transcript.text.delta') live.value += part.delta;
+    if (part.type === 'transcript.text.done') {
+      text = part.text;
+      return false;
+    }
+  });
+  if (typeof text !== 'string') throw new Error(error || 'The stream ended before the transcript was complete.');
+  return { text };
+}
+
 async function run() {
   if (!audio.value || !model.value || recording.value || preparing.value || request.value) return;
   clear();
   request.value = new AbortController();
   const { signal } = request.value;
-  const output = classify.value || small.value ? 'verbose_json' : format.value;
+  const streaming = !classify.value && !small.value && format.value === 'stream';
+  const output = classify.value || small.value ? 'verbose_json' : streaming || nemotron.value ? 'text' : format.value;
   const t0 = performance.now();
   try {
     const f = new FormData();
     f.append('model', model.value);
-    appendMedia(f, 'file', audio.value.blob, audio.value.name);
+    const { blob, name } = audio.value;
     f.append('response_format', output);
+    if (streaming) {
+      f.append('stream', 'true');
+      if (options.value?.future_context_ms?.includes(context.value)) f.append('future_context_ms', context.value);
+    }
     if (!classify.value) {
       if (small.value && task.value === 'translate' && target.value.trim()) f.append('target_language', target.value.trim());
-      if (!small.value && language.value.trim() && task.value === 'transcribe') f.append('language', language.value.trim());
+      if (!small.value && !nemotron.value && language.value.trim() && task.value === 'transcribe') f.append('language', language.value.trim());
+      if (modes.value.includes(transcriptMode.value)) f.append('transcript_mode', transcriptMode.value);
       if (!greedy.value) {
-        if (prompt.value.trim()) f.append('prompt', prompt.value.trim());
+        if (!cohere.value && prompt.value.trim()) f.append('prompt', prompt.value.trim());
         if (temperature.value) f.append('temperature', String(temperature.value));
-        if (!small.value && beam.value) f.append('beam_size', String(beam.value));
+        if (search.value) {
+          if (!temperature.value && beam.value) {
+            f.append('beam_size', beam.value);
+            if (patience.value !== '') f.append('patience', patience.value);
+          }
+          if (bestOf.value !== '') f.append('best_of', bestOf.value);
+          if (penalty.value !== '') f.append('length_penalty', penalty.value);
+        }
       }
       if (!small.value && output === 'verbose_json') {
         f.append('timestamp_granularities[]', 'segment');
-        if (words.value) f.append('timestamp_granularities[]', 'word');
+        if (words.value && options.value?.word_timestamps !== false) f.append('timestamp_granularities[]', 'word');
       }
     }
     const path = task.value === 'translate' ? 'translations' : 'transcriptions';
+    const id = await store.api.files.input(blob, signal, name);
+    if (signal.aborted) return;
+    if (id) f.append('file', id);
+    else appendMedia(f, 'file', blob, name);
     const r = await store.api.raw(`v1/audio/${path}`, { method: 'POST', body: f, signal });
-    const v = output === 'verbose_json' ? await r.json() : { text: await r.text() };
+    const v = streaming ? await transcriptStream(r, signal) : output === 'verbose_json' ? await r.json() : { text: await r.text() };
     if (signal.aborted) return;
     if (classify.value && !v.emotions) throw new Error('The model returned no emotion scores.');
     result.value = { ...v, format: output, secs: (performance.now() - t0) / 1e3 };
   } catch (e) {
     if (!signal.aborted) error.value = e.message;
   } finally {
-    if (!signal.aborted) request.value = null;
+    if (!signal.aborted) {
+      live.value = '';
+      request.value = null;
+    }
   }
-}
-
-function ts(t) {
-  const m = Math.floor(t / 60);
-  return `${m}:${(t - m * 60).toFixed(1).padStart(4, '0')}`;
 }
 
 const copyStatus = ref('');
@@ -157,21 +212,43 @@ onUnmounted(() => {
         <label v-if="small && task === 'translate'" class="inline">Target language
           <input v-model="target" class="field" type="text" placeholder="English" />
         </label>
-        <label v-if="!small && task === 'transcribe'" class="inline">Language <input v-model="language" class="num" type="text" placeholder="auto" spellcheck="false" aria-describedby="lang-hint" /></label>
-        <p v-if="!small && task === 'transcribe'" id="lang-hint" class="hint">{{ greedy ? 'For multilingual v2 use a tag such as ru, en or ru-en.' : 'Use a code such as en, fr or ja.' }} Leave blank for the model’s default.</p>
+        <label v-if="!small && !nemotron && task === 'transcribe'" class="inline">Language <input v-model="language" class="num" type="text" placeholder="auto" spellcheck="false" aria-describedby="lang-hint" /></label>
+        <p v-if="!small && !nemotron && task === 'transcribe'" id="lang-hint" class="hint">{{ greedy ? 'For multilingual v2 use a tag such as ru, en or ru-en.' : 'Use a code such as en, fr or ja.' }} Leave blank for the model’s default.</p>
         <label v-if="!small" class="inline">Output
           <select v-model="format">
-            <option value="verbose_json">Text with timings</option>
+            <option v-if="!nemotron" value="verbose_json">Text with timings</option>
             <option value="text">Plain text</option>
-            <option value="srt">SRT subtitles</option>
-            <option value="vtt">WebVTT subtitles</option>
+            <option value="stream">Show text as it arrives</option>
+            <option v-if="!nemotron" value="srt">SRT subtitles</option>
+            <option v-if="!nemotron" value="vtt">WebVTT subtitles</option>
           </select>
         </label>
-        <label v-if="!small && format === 'verbose_json'" class="inline"><input v-model="words" type="checkbox" /> Word timings</label>
+        <p v-if="nemotron" class="hint">Nemotron returns one transcript per file without timestamps. A custom instruction replaces the default task.</p>
+        <label v-if="modes.length" class="inline">Transcript mode
+          <select v-model="transcriptMode">
+            <option value="">Model default</option>
+            <option v-for="mode in modes" :key="mode" :value="mode">{{ mode }}</option>
+          </select>
+        </label>
+        <label v-if="format === 'stream' && options?.future_context_ms?.length" class="inline">Lookahead
+          <select v-model="context">
+            <option value="">Model default</option>
+            <option v-for="ms in options.future_context_ms" :key="ms" :value="ms">{{ ms }} ms</option>
+          </select>
+        </label>
+        <p v-if="!small && format === 'stream'" class="hint">Text arrives while the server processes the uploaded file. <template v-if="!nemotron">Choose text with timings for timestamps.</template></p>
+        <label v-if="!small && format === 'verbose_json' && options?.word_timestamps !== false" class="inline"><input v-model="words" type="checkbox" /> Word timings</label>
         <template v-if="!greedy">
           <label class="inline">Temperature <input v-model.number="temperature" class="num" type="number" min="0" max="1" step="0.1" /></label>
-          <label v-if="!small" class="inline">Beam size <input v-model.number="beam" class="num" type="number" min="1" max="10" placeholder="1" /></label>
-          <label class="block">{{ small ? 'Instructions' : 'Prompt (names, spelling, style)' }}
+          <label v-if="search && !temperature" class="inline">Beam size <input v-model.number="beam" class="num" type="number" min="1" max="10" placeholder="1" /></label>
+          <details v-if="search" class="more">
+            <summary>Decoding options</summary>
+            <label v-if="!temperature && beam" class="inline">Beam patience <input v-model="patience" class="num" type="number" min="0.1" step="0.1" placeholder="1" /></label>
+            <label class="inline">Best of <input v-model="bestOf" class="num" type="number" min="1" step="1" placeholder="1" /></label>
+            <label class="inline">Length penalty <input v-model="penalty" class="num" type="number" min="0" max="1" step="0.1" placeholder="auto" /></label>
+            <p class="hint">Beam search applies at zero temperature. Best of ranks samples at higher temperatures, including fallback attempts.</p>
+          </details>
+          <label v-if="!cohere" class="block">{{ small || nemotron ? 'Instructions' : 'Prompt (names, spelling, style)' }}
             <input v-model="prompt" class="field" type="text" spellcheck="false" />
           </label>
         </template>
@@ -204,6 +281,7 @@ onUnmounted(() => {
         <p v-if="error" class="error" role="alert">{{ error }}</p>
         <p v-if="request" class="working" role="status">Listening… long recordings take a while.</p>
 
+        <pre v-if="live" class="out" dir="auto">{{ live }}</pre>
         <section v-if="result" aria-labelledby="stt-out-h">
           <h2 id="stt-out-h">{{ result.emotions ? 'Top prediction · ' + result.text : 'Text' }}</h2>
           <p class="hint">
@@ -222,17 +300,8 @@ onUnmounted(() => {
               <span>{{ (100 * probability).toFixed(1) }}%</span>
             </li>
           </ol>
-          <ol v-else-if="result.segments?.length" class="segments">
-            <li v-for="(s, i) in result.segments" :key="i">
-              <span class="t">{{ ts(s.start) }}–{{ ts(s.end) }}</span>
-              <span>{{ s.text.trim() }}</span>
-            </li>
-          </ol>
-          <pre v-else class="out">{{ result.text }}</pre>
-          <details v-if="result.words?.length" class="more">
-            <summary>Words ({{ result.words.length }})</summary>
-            <p class="words"><span v-for="(w, i) in result.words" :key="i" :title="`${ts(w.start)}–${ts(w.end)}`">{{ w.word }} </span></p>
-          </details>
+          <TimedTranscript v-else-if="result.segments?.length" :result="result" :player="player" :name="audio.name" />
+          <pre v-else class="out" dir="auto">{{ result.text }}</pre>
         </section>
       </div>
     </section>
@@ -259,28 +328,7 @@ onUnmounted(() => {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
-.segments {
-  margin: 0.5rem 0 0;
-  padding: 0;
-  list-style: none;
-  max-width: 72ch;
-}
-.segments li {
-  display: grid;
-  grid-template-columns: 7.5rem 1fr;
-  gap: 0.75rem;
-  padding: 0.25rem 0;
-  border-bottom: 1px solid var(--line);
-}
-.t {
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-  font-size: 0.88rem;
-}
 .rec {
   background: var(--error);
-}
-.words {
-  max-width: 72ch;
 }
 </style>

@@ -227,7 +227,7 @@ const available = computed(() => {
     // preview. Carry the input requirements of that same advertisement.
     if (m.capabilities_source === 'catalog' && cluster?.loaded?.length &&
         cluster.kind === m.kind && cluster.capabilities_source !== 'catalog' && Array.isArray(cluster.capabilities)) {
-      for (const field of ['capabilities', 'capabilities_source', 'voice_reference_text', 'control_type', 'context_length', 'runtime']) {
+      for (const field of ['capabilities', 'capabilities_source', 'voice_reference_text', 'transcription', 'control_type', 'context_length', 'runtime']) {
         model[field] = cluster[field];
       }
     }
@@ -267,6 +267,7 @@ function remoteEntry(c) {
     video_pipeline: c.video_pipeline,
     control_type: c.control_type,
     voice_reference_text: c.voice_reference_text,
+    transcription: c.transcription,
     loaded: c.loaded.length > 0,
     busy: false,
     memory: at?.memory || 0,

@@ -14,6 +14,11 @@ async function smoke(page, url) {
     legacy: undefined,
   }).map(([id, capabilities]) => ({ id, capabilities, kind: 'transcription', state: 'ready', loaded: true }));
   models.push({ id: 'multi', kind: 'speech', capabilities: ['speech-to-text', 'text-to-speech', 'translation'], state: 'ready', loaded: true });
+  for (const [id, transcription] of Object.entries({
+    interview: { family: 'cohere-transcribe', modes: ['verbatim', 'clean'], word_timestamps: false },
+    meeting: { family: 'gigaam', modes: ['e2e', 'raw'], future_context_ms: [160, 320, 640] },
+    notes: { family: 'nemotron-transcribe', word_timestamps: false },
+  })) models.push({ id, transcription, capabilities: ['audio-input', 'speech-to-text'], kind: 'transcription', loaded: true });
   const errors = [];
   const requests = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -26,8 +31,17 @@ async function smoke(page, url) {
     const req = route.request();
     const fields = await new Response(req.postDataBuffer(), { headers: req.headers() }).formData();
     requests.push({ path: new URL(req.url()).pathname, fields });
+    if (fields.get('stream')) {
+      const items = [{ type: 'transcript.text.delta', delta: 'Part' }];
+      if (fields.get('model') === 'meeting') items.push({ type: 'transcript.text.done', text: 'Final transcript.' });
+      return route.fulfill({ contentType: 'text/event-stream', body: items.map(v => 'data: ' + JSON.stringify(v) + '\n\n').join('') });
+    }
     if (fields.get('model') === 'legacy') await pending;
     const json = fields.get('model') === 'tone' ? prediction : { text: 'Hello' };
+    if (fields.get('model') === 'dictation') {
+      json.segments = Array.from({ length: 250 }, (_, i) => ({ start: i, end: i + 1, text: i ? 'Segment #' + i : 'Hello' }));
+      json.words = Array.from({ length: 20000 }, (_, i) => ({ start: i / 10, end: (i + 1) / 10, word: 'word' + i }));
+    }
     await route.fulfill({ json });
   });
   const button = (name) => page.getByRole('button', { name, exact: true });
@@ -39,6 +53,10 @@ async function smoke(page, url) {
   await page.getByLabel('Language').fill('fr');
   await page.getByLabel('Word timings').check();
   await page.getByLabel('Beam size').fill('3');
+  await page.getByText('Decoding options').click();
+  await page.getByLabel('Beam patience').fill('1.5');
+  await page.getByLabel('Best of').fill('4');
+  await page.getByLabel('Length penalty').fill('0');
   await page.getByLabel('Prompt').fill('example');
   await task.selectOption('translate');
   await button('Translate').click();
@@ -46,6 +64,9 @@ async function smoke(page, url) {
   assert.equal(requests[0].path, '/v1/audio/translations');
   assert.equal(requests[0].fields.has('language'), false);
   assert.equal(requests[0].fields.get('prompt'), 'example');
+  assert.equal(requests[0].fields.get('patience'), '1.5');
+  assert.equal(requests[0].fields.get('best_of'), '4');
+  assert.equal(requests[0].fields.get('length_penalty'), '0');
   await page.getByLabel('Output').selectOption('srt');
   await picker.selectOption('tone');
   assert.equal(await task.count(), 0);
@@ -70,6 +91,27 @@ async function smoke(page, url) {
   assert.deepEqual(requests[2].fields.getAll('timestamp_granularities[]'), ['segment', 'word']);
   assert.equal(requests[2].fields.has('prompt'), false);
   assert.equal(requests[2].fields.has('beam_size'), false);
+  assert.equal(await page.locator('.timings li').count(), 40);
+  await button('Next').click();
+  await page.getByText('Segment #40', { exact: true }).waitFor();
+  await page.getByLabel('Find in transcript').fill('#249');
+  assert.equal(await page.locator('.timings li').count(), 1);
+  await page.locator('audio').evaluate(el => {
+    Object.defineProperty(el, 'currentTime', { value: 0, writable: true });
+    el.play = async () => el.dispatchEvent(new Event('timeupdate'));
+  });
+  await button('04:09.000').click();
+  await page.locator('.timings li[aria-current="time"]').waitFor();
+  assert.equal(await page.locator('audio').evaluate(el => el.currentTime), 249);
+  await page.getByLabel('Find in transcript').clear();
+  await page.getByLabel('Show words').check();
+  assert.equal(await page.locator('.words button').count(), 150);
+  await button('word5').click();
+  assert.equal(await page.locator('audio').evaluate(el => el.currentTime), 0.5);
+  const [subs] = await Promise.all([page.waitForEvent('download'), button('Save WebVTT').click()]);
+  assert.equal(subs.suggestedFilename(), 'clip.vtt');
+  assert.match(readFileSync(await subs.path(), 'utf8'), /04:09\.000 --> 00:04:10\.000\nSegment #249/);
+  assert.equal(requests.length, 3);
   await picker.selectOption('multi');
   await task.selectOption('translate');
   await page.getByLabel('Target language').fill('Japanese');
@@ -89,6 +131,37 @@ async function smoke(page, url) {
   await button('Cancel').click();
   release();
   await button('Translate').waitFor();
+  assert.equal(await page.locator('#stt-out-h').count(), 0);
+  await picker.selectOption('interview');
+  assert.equal(await page.getByLabel('Word timings').count(), 0);
+  assert.equal(await page.getByLabel('Beam size').count(), 0);
+  assert.equal(await page.getByLabel('Prompt').count(), 0);
+  await page.getByLabel('Transcript mode').selectOption('clean');
+  await button('Transcribe').click();
+  await page.getByText('Hello', { exact: true }).waitFor();
+  assert.equal(requests.at(-1).fields.get('transcript_mode'), 'clean');
+  assert.equal(requests.at(-1).fields.has('prompt'), false);
+  assert.equal(requests.at(-1).fields.has('beam_size'), false);
+  assert.deepEqual(requests.at(-1).fields.getAll('timestamp_granularities[]'), ['segment']);
+  await picker.selectOption('meeting');
+  await page.getByLabel('Transcript mode').selectOption('raw');
+  await page.getByLabel('Output').selectOption('stream');
+  await page.getByLabel('Lookahead').selectOption('320');
+  await button('Transcribe').click();
+  await page.getByText('Final transcript.').waitFor();
+  assert.equal(requests.at(-1).fields.get('transcript_mode'), 'raw');
+  assert.equal(requests.at(-1).fields.get('future_context_ms'), '320');
+  assert.equal(requests.at(-1).fields.get('response_format'), 'text');
+  assert.equal(requests.at(-1).fields.get('stream'), 'true');
+  await picker.selectOption('notes');
+  assert.equal(await page.getByLabel('Lookahead').count(), 0);
+  assert.equal(await page.getByLabel('Transcript mode').count(), 0);
+  assert.equal(await page.getByLabel('Word timings').count(), 0);
+  await button('Transcribe').click();
+  await page.getByText('The stream ended before the transcript was complete.').waitFor();
+  assert.equal(requests.at(-1).fields.has('future_context_ms'), false);
+  assert.equal(requests.at(-1).fields.has('language'), false);
+  assert.equal(requests.at(-1).fields.has('transcript_mode'), false);
   assert.equal(await page.locator('#stt-out-h').count(), 0);
   // A permission prompt can outlive the request. Its late stream
   // must be stopped without ever starting the recorder.
