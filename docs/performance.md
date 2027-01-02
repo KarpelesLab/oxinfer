@@ -13143,6 +13143,21 @@ The default stays at 32 for longer prompts and smaller pools. With
 24 rows, the 27B Q4 file fell from 80.8 to 77.3 tokens/s at 512 tokens,
 and from 51.4 to 47.7 at 32 tokens with ten threads.
 
+Within the automatic 24-row setting, the last job per thread can now
+split into 16 and 8 rows. Other cores can finish the remaining rows
+if a slower core takes the first part. A second set of interleaved runs
+compared this with a fixed 24 rows on the same four models at 16, 32,
+64 and 128 tokens. The prompt hashes matched across the two settings in all 32 cases.
+
+| Threads | Faster cases | Geometric mean speedup | Llama 1B at 64 tokens | Qwen3.8 27B Q4 at 64 tokens |
+|---:|---:|---:|---:|---:|
+| 16 | 14/16 | 1.013× | 1,385 → 1,429 | 67.9 → 68.6 |
+| 20 | 16/16 | 1.017× | 1,441 → 1,486 | 71.5 → 71.8 |
+
+The two slower cases were 16-token prompts at 16 threads. MiniCPM5
+fell 1.2% and Qwen3.8 Q3 fell 0.5%. To try automatic splitting,
+leave both row variables unset. To compare fixed sizes, use
+
 ```sh
 for rows in 32 24 24 32; do
   PASS_DEVICE=cpu PASS_PROMPT=1 OXINFER_I8_JOB_ROWS=$rows OXINFER_I8_ROWS=$rows \

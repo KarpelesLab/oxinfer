@@ -3421,11 +3421,13 @@ pub(crate) fn matmul_quant_multi_post_at<M: QMat>(
     #[cfg(not(target_arch = "x86_64"))]
     let i8_job: Option<(usize, usize, usize, usize)> = None;
     let rows_per_block = i8_job.map_or(rows_per_block, |(rows, ..)| rows);
+    #[cfg(not(target_arch = "aarch64"))]
+    let split_tail = i8_job.is_some();
     // The int8 GEMM of aarch64 Linux: jobs of its own size (see `i8gemm::job_rows`).
     #[cfg(target_arch = "aarch64")]
-    let rows_per_block = match i8gemm::job_rows(t, nthreads) {
-        Some(rows) if gemm && i8_planes().is_some() && refs.iter().any(|j| j.m.i8_layout().is_some()) => rows,
-        _ => rows_per_block,
+    let (rows_per_block, split_tail) = match i8gemm::job_rows(t, nthreads) {
+        Some(job) if gemm && i8_planes().is_some() && refs.iter().any(|j| j.m.i8_layout().is_some()) => job,
+        _ => (rows_per_block, false),
     };
     let mut blocks: Vec<(u32, u32, u32)> = Vec::new();
     for (j, job) in refs.iter().enumerate() {
@@ -3439,7 +3441,7 @@ pub(crate) fn matmul_quant_multi_post_at<M: QMat>(
     // The int8 GEMM's last wave of row blocks in halves: equal jobs end when their slowest
     // thread does (a job that started late, or shares its core), and the halves let the others
     // take the rest. (Which job computes a row does not change its result.)
-    if i8_job.is_some() && blocks.len() > nthreads {
+    if split_tail && blocks.len() > nthreads {
         for (j, r0, r1) in blocks.split_off(blocks.len() - nthreads) {
             let mid = (r0 + (r1 - r0) / 2).next_multiple_of(8).min(r1);
             blocks.push((j, r0, mid));

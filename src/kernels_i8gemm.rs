@@ -917,9 +917,9 @@ pub(crate) fn tuning() -> (usize, usize, usize, bool, bool, usize, usize) {
     })
 }
 
-/// Rows per pool job of a prefill matmul on this GEMM, or None for the driver's blocks (see
-/// [`tuning`]).
-pub(crate) fn job_rows(tokens: usize, threads: usize) -> Option<usize> {
+/// Rows per pool job and whether to split the last wave for balance.
+/// None keeps the driver's blocks (see [`tuning`]).
+pub(crate) fn job_rows(tokens: usize, threads: usize) -> Option<(usize, bool)> {
     static AUTO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (_, group, rows, ..) = tuning();
     // The mixed Cortex-X925/A725 pool balances a short pass better
@@ -934,9 +934,9 @@ pub(crate) fn job_rows(tokens: usize, threads: usize) -> Option<usize> {
         && mmla()
         && *AUTO.get_or_init(|| std::env::var_os("OXINFER_I8_JOB_ROWS").is_none() && std::env::var_os("OXINFER_I8_ROWS").is_none())
     {
-        return Some(24);
+        return Some((24, true));
     }
-    (rows > 0).then_some(rows)
+    (rows > 0).then_some((rows, false))
 }
 
 /// Tokens per micro-kernel call: 4 with one activation plane, 2 with two or three (more spill,
