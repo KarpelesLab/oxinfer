@@ -2133,6 +2133,11 @@ pub struct OxiSd {
 #[derive(serde::Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct SdOptions {
+    clip_skip: Option<usize>,
+    hires_fix: Option<bool>,
+    hires_scale: Option<f64>,
+    hires_steps: Option<usize>,
+    hires_strength: Option<f32>,
     loras: Vec<crate::sd::named::Selection>,
     n: Option<usize>,
     negative: String,
@@ -2252,6 +2257,8 @@ fn sd_run(
         };
         let (steps, guidance) = pipe.sampling_defaults(sampler, kind, strength);
         let p = crate::sd::Params {
+            clip_skip: o.clip_skip.unwrap_or(1),
+            hires_fix: crate::sd::HiresFix::resolve(o.hires_fix, o.hires_scale, o.hires_steps, o.hires_strength)?,
             prompt: prompt.to_string(),
             negative: o.negative.clone(),
             steps: o.steps.unwrap_or(steps),

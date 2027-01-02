@@ -667,6 +667,21 @@ pub extern "C" fn web_sd_is_xl() -> u32 {
     SD.with(|s| u32::from(s.borrow().as_ref().is_some_and(|st| st.pipe.base().is_xl())))
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn web_sd_size_multiple() -> u32 {
+    SD.with(|s| s.borrow().as_ref().map_or(0, |st| st.pipe.base().size_multiple() as u32))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_sd_hires_supported() -> u32 {
+    SD.with(|s| u32::from(s.borrow().as_ref().is_some_and(|st| st.pipe.base().hires_supported())))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_sd_clip_skip_max() -> u32 {
+    SD.with(|s| s.borrow().as_ref().and_then(|st| st.pipe.base().clip_skip_max()).unwrap_or(0) as u32)
+}
+
 /// Defaults for the loaded pipeline into `out[0..5]`: image side, steps, guidance, turbo (0/1),
 /// and what an input image does: 0 image-to-image (a mask: inpainting by blending), 1 inpainting
 /// (an inpainting UNet: needs an image and a mask), 2 instruction edits (InstructPix2Pix).
@@ -808,6 +823,11 @@ pub unsafe extern "C" fn web_sd_generate_with_loras(
         width,
         height,
         sampler: if sampler == 0 { "euler" } else { "euler_a" }.into(),
+        clip_skip: None,
+        hires_fix: None,
+        hires_scale: None,
+        hires_steps: None,
+        hires_strength: None,
         prompt_syntax: String::new(),
         original_size: None,
         crops_coords_top_left: None,
@@ -823,6 +843,11 @@ pub unsafe extern "C" fn web_sd_generate_with_loras(
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SdRequest {
+    clip_skip: Option<usize>,
+    hires_fix: Option<bool>,
+    hires_scale: Option<f64>,
+    hires_steps: Option<usize>,
+    hires_strength: Option<f32>,
     prompt: String,
     #[serde(default)]
     negative: String,
@@ -875,7 +900,13 @@ fn sd_generate(r: SdRequest) -> i32 {
         let Some(st) = s.as_mut() else {
             return set_error(&anyhow!("no image model loaded"));
         };
+        let hires_fix = match crate::sd::HiresFix::resolve(r.hires_fix, r.hires_scale, r.hires_steps, r.hires_strength) {
+            Ok(h) => h,
+            Err(e) => return set_error(&e),
+        };
         let params = crate::sd::Params {
+            clip_skip: r.clip_skip.unwrap_or(1),
+            hires_fix,
             prompt: r.prompt,
             negative: r.negative,
             steps: r.steps.max(1) as usize,

@@ -9,6 +9,7 @@ type Embeddings = (Vec<f32>, Vec<f32>);
 struct Mode {
     backend: Option<usize>,
     penultimate: bool,
+    clip_skip: usize,
     exact: bool,
     exact_attention: bool,
 }
@@ -45,6 +46,7 @@ impl Memo {
         ids: &[u32],
         empty: bool,
         penultimate: bool,
+        clip_skip: usize,
         device_passes: bool,
         compute: impl FnOnce() -> (Embeddings, bool),
     ) -> Embeddings {
@@ -59,6 +61,7 @@ impl Memo {
         let mode = Mode {
             backend,
             penultimate,
+            clip_skip,
             exact: crate::gpu::exact(),
             exact_attention: crate::gpu::exact_attention(),
         };
@@ -105,7 +108,7 @@ mod tests {
     fn cache_only_the_empty_prompt_by_default_and_respect_lru_and_projection() {
         crate::gpu::on_cpu(|| {
             let mut memo = Memo::default();
-            let encode = |m: &Memo, id: u32, pen: bool, x: f32| m.encode(&[id], id == 0, pen, true, || ((vec![x], vec![]), false)).0[0];
+            let encode = |m: &Memo, id: u32, pen: bool, x: f32| m.encode(&[id], id == 0, pen, 1, true, || ((vec![x], vec![]), false)).0[0];
             assert_eq!(encode(&memo, 1, false, 1.), 1.);
             assert_eq!(encode(&memo, 1, false, 2.), 2.);
             assert_eq!(memo.len(), 0);

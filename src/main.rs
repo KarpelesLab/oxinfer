@@ -212,6 +212,11 @@ struct Args {
     negative: String,
     size: Option<(usize, usize)>,
     sampler: Option<String>,
+    clip_skip: Option<usize>,
+    hires_fix: Option<bool>,
+    hires_scale: Option<f64>,
+    hires_steps: Option<usize>,
+    hires_strength: Option<f32>,
     /// Stable Diffusion: how the prompts are read (`--prompt-syntax`).
     prompt_syntax: Option<String>,
     original_size: Option<(usize, usize)>,
@@ -615,6 +620,12 @@ fn usage() -> ! {
          \x20 --sampler NAME       euler or euler_a (default euler_a; SDXL: its scheduler's), or\n\
          \x20                      euler_trailing / euler_a_trailing (few-step LoRAs such as SDXL-Lightning)\n\
          \x20                      lcm for LCM-LoRA (default 4 steps, guidance 1)\n\
+         \x20                      dpmpp_2m (DPMS), dpmpp_2m_karras, dpmpp_2m_sde_karras, unipc, ddim, kdpm2\n\
+         \x20 --clip-skip N        SD 1.x CLIP layer from the end (1 final, 2 penultimate)\n\
+         \x20 --hires-fix          SD 1.x text to image, then upscale and refine with the same seed\n\
+         \x20 --hires-scale F      upscale factor (default 1.5, over 1 to 4, enables hires fix)\n\
+         \x20 --hires-steps N      refinement schedule length (default 36, 1..200, enables hires fix)\n\
+         \x20 --hires-strength F   fraction to denoise (default 0.5, over 0 to 1, enables hires fix)\n\
          \x20 --seed N             noise seed (default 42)\n\
          \x20 --prompt-syntax S    plain (default), compel (compel's weighting: word++, (phrase)1.3,\n\
          \x20                      (\"a\", \"b\").blend(0.7, 0.3), .and(); long prompts in 77-token chunks)\n\
@@ -1140,6 +1151,11 @@ fn parse_args() -> Result<Args> {
         qwen_image: Default::default(),
         size: None,
         sampler: None,
+        clip_skip: None,
+        hires_fix: None,
+        hires_scale: None,
+        hires_steps: None,
+        hires_strength: None,
         prompt_syntax: None,
         original_size: None,
         crops_coords_top_left: None,
@@ -1493,6 +1509,11 @@ fn parse_args() -> Result<Args> {
             "--num-images" => a.num_images = val()?.parse()?,
             "--negative" => a.negative = val()?,
             "--sampler" => a.sampler = Some(val()?),
+            "--clip-skip" => a.clip_skip = Some(val()?.parse()?),
+            "--hires-fix" => a.hires_fix = Some(true),
+            "--hires-scale" => a.hires_scale = Some(val()?.parse()?),
+            "--hires-steps" => a.hires_steps = Some(val()?.parse()?),
+            "--hires-strength" => a.hires_strength = Some(val()?.parse()?),
             "--prompt-syntax" => a.prompt_syntax = Some(val()?),
             "--original-size" => a.original_size = Some(sd_pair(&k, &val()?)?),
             "--crops-coords-top-left" => a.crops_coords_top_left = Some(sd_pair(&k, &val()?)?),
@@ -3651,6 +3672,8 @@ fn run_image(args: &Args) -> Result<()> {
         v.width = width;
         v.height = height;
         v.sampler = sampler;
+        v.clip_skip = args.clip_skip.unwrap_or(1);
+        v.hires_fix = oxinfer::sd::HiresFix::resolve(args.hires_fix, args.hires_scale, args.hires_steps, args.hires_strength)?;
         v.original_size = args.original_size;
         v.crops_coords_top_left = args.crops_coords_top_left;
         v.target_size = args.target_size;
@@ -3688,6 +3711,17 @@ fn run_image(args: &Args) -> Result<()> {
             String::new()
         }
     );
+    if let (Some(h), Some((w, hgt))) = (params.hires_fix, pipe.hires_size(&params)?) {
+        eprintln!(
+            "[hires fix: {}x{} -> {w}x{hgt}, strength {}, {} of {} steps, clip skip {}]",
+            width,
+            height,
+            h.strength,
+            h.denoise_steps(),
+            h.steps,
+            params.clip_skip
+        );
+    }
     let images = pipe.generate_batch(&params, edit.as_ref(), count, &mut |index, step, steps| {
         if count == 1 {
             eprint!("\r[step {step}/{steps}]");

@@ -11,6 +11,8 @@
 pub mod adapters;
 pub mod clip;
 pub mod compel;
+mod hires;
+pub use hires::HiresFix;
 pub mod lora;
 #[cfg(any(
     feature = "capi",
@@ -52,6 +54,7 @@ pub struct Pipeline {
     pub size_cond: Option<xl::SizeCond>,
 }
 
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Params {
     pub prompt: String,
@@ -63,6 +66,10 @@ pub struct Params {
     pub width: usize,
     pub height: usize,
     pub sampler: Sampler,
+    /// SD 1.x CLIP output layer, counting from the end. 1 is the final layer.
+    pub clip_skip: usize,
+    /// Optional SD 1.x upscale and image-to-image refinement.
+    pub hires_fix: Option<HiresFix>,
     /// How `prompt` and `negative` are read: as is, or with compel's weighting syntax.
     pub prompt_syntax: compel::PromptSyntax,
     /// SDXL's source picture (height, width) in pixels. These hints override
@@ -298,9 +305,30 @@ impl Pipeline {
         negative: Option<&str>,
         syntax: compel::PromptSyntax,
     ) -> Result<(compel::Conditioning, Option<compel::Conditioning>)> {
+        self.text_conditioning_skip(prompt, negative, syntax, 1)
+    }
+
+    /// Maximum CLIP skip for SD 1.x. SD 2.x and XL use their standard layers.
+    pub fn clip_skip_max(&self) -> Option<usize> {
+        (!self.is_xl() && self.text.hidden < 1024).then_some(self.text.depth())
+    }
+
+    fn text_conditioning_skip(
+        &self,
+        prompt: &str,
+        negative: Option<&str>,
+        syntax: compel::PromptSyntax,
+        clip_skip: usize,
+    ) -> Result<(compel::Conditioning, Option<compel::Conditioning>)> {
+        if clip_skip != 1 && !(2..=self.clip_skip_max().unwrap_or(1)).contains(&clip_skip) {
+            bail!(
+                "clip_skip must be 1..={} (only SD 1.x supports skipping layers)",
+                self.clip_skip_max().unwrap_or(1)
+            );
+        }
         let plain = |text: &str, neg: bool| match &self.xl {
             None => compel::Conditioning {
-                ctx: self.encode_prompt(text),
+                ctx: self.encode_prompt_skip(text, clip_skip),
                 tokens: self.tokenizer.max_len,
                 pooled: None,
             },
@@ -319,7 +347,7 @@ impl Pipeline {
         let truncate = syntax == compel::PromptSyntax::CompelTruncate;
         let enc = match &self.xl {
             Some(x) => compel::Encoders::xl(&self.tokenizer, &self.text, &x.tokenizer, &x.text, truncate),
-            None => compel::Encoders::single(&self.tokenizer, &self.text, truncate),
+            None => compel::Encoders::single(&self.tokenizer, &self.text, truncate).with_clip_skip(clip_skip),
         };
         enc.encode_pair(prompt, negative, self.xl.as_ref().is_some_and(|x| x.force_zeros))
     }
@@ -328,7 +356,7 @@ impl Pipeline {
     /// added conditioning (with the size ids of a `width` x `height` image).
     fn conditions(&self, p: &Params, guided: bool, width: usize, height: usize) -> Result<(Cond, Option<Cond>)> {
         let sizes = self.size_conditions(p, width, height)?;
-        let (pos, neg) = self.text_conditioning(&p.prompt, guided.then_some(p.negative.as_str()), p.prompt_syntax)?;
+        let (pos, neg) = self.text_conditioning_skip(&p.prompt, guided.then_some(p.negative.as_str()), p.prompt_syntax, p.clip_skip)?;
         let cond = |c: compel::Conditioning, negative: bool| -> Result<Cond> {
             let added = match sizes {
                 None => None,
@@ -377,6 +405,8 @@ impl Pipeline {
             width: self.default_size(),
             height: self.default_size(),
             sampler: self.default_sampler(),
+            clip_skip: 1,
+            hires_fix: None,
             prompt_syntax: compel::PromptSyntax::Plain,
             original_size: None,
             crops_coords_top_left: None,
@@ -398,11 +428,15 @@ impl Pipeline {
     }
 
     pub fn encode_prompt(&self, text: &str) -> Vec<f32> {
+        self.encode_prompt_skip(text, 1)
+    }
+
+    fn encode_prompt_skip(&self, text: &str, clip_skip: usize) -> Vec<f32> {
         let ids = self.tokenizer.encode(text);
         if dump_dir().is_some() && !text.is_empty() {
             eprintln!("[ids {:?}]", &ids[..24.min(ids.len())]);
         }
-        self.text.forward_prompt(&ids, text.is_empty())
+        self.text.forward_prompt(&ids, text.is_empty(), clip_skip)
     }
 
     /// What an edit with this pipeline does, from the UNet's input channels: 4 (a text-to-image
@@ -560,6 +594,24 @@ impl Pipeline {
         if count == 0 {
             bail!("a batch needs at least one image");
         }
+        self.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = p.hires_fix {
+            if e.is_some() {
+                bail!("hires_fix requires text-to-image without a starting image");
+            }
+            return self.generate_hires(p, h, count, progress);
+        }
+        self.generate_pass(p, e, count, None, progress)
+    }
+
+    fn generate_pass(
+        &self,
+        p: &Params,
+        e: Option<&EditInput>,
+        count: usize,
+        reuse: Option<&(Cond, Option<Cond>)>,
+        progress: &mut dyn FnMut(usize, usize, usize) -> bool,
+    ) -> Result<Vec<(Image, Timings)>> {
         if e.is_none() && self.needs_image() {
             bail!(
                 "this {}-channel UNet edits images: give it an image (and a mask for inpainting)",
@@ -600,7 +652,7 @@ impl Pipeline {
         }
         let image_guidance = e.and_then(|e| e.image_guidance).unwrap_or(DEFAULT_IMAGE_GUIDANCE);
         // diffusers' get_timesteps: the last int(steps * strength) steps of the schedule run.
-        let run_steps = ((steps as f64 * strength as f64 + 1e-4).floor() as usize).min(steps);
+        let run_steps = hires::edit_steps(steps, strength);
         if run_steps == 0 {
             bail!(
                 "strength {strength} of {steps} steps leaves no step to run: use at least {} steps",
@@ -610,13 +662,22 @@ impl Pipeline {
         let start = steps - run_steps;
 
         use std::sync::atomic::Ordering::Relaxed;
-        self.cancel.store(false, Relaxed);
+        if self.cancel.load(Relaxed) {
+            bail!("cancelled");
+        }
         let t0 = Instant::now();
         let guided = match kind {
             Some(EditKind::Instruct) => p.guidance > 1.0 && image_guidance >= 1.0,
             _ => p.guidance > 1.0,
         };
-        let (cond, uncond) = self.conditions(p, guided, width, height)?;
+        let computed;
+        let (cond, uncond) = match reuse {
+            Some(pair) => pair,
+            None => {
+                computed = self.conditions(p, guided, width, height)?;
+                &computed
+            }
+        };
         let m = cond.ctx.len() / self.unet.cross_dim;
         dump_raw("text_cond.bin", &cond.ctx);
         let text = t0.elapsed().as_secs_f64();
@@ -627,7 +688,11 @@ impl Pipeline {
         // distributions and low-resolution mask between images, never the full RGB copies.
         let te = Instant::now();
         let (source, mask, masked) = if let Some(edit) = e {
-            let pixels = to_unit_range(&fit(&edit.image, width, height));
+            let pixels = if (edit.image.width, edit.image.height) == (width, height) {
+                to_unit_range(&edit.image)
+            } else {
+                to_unit_range(&fit(&edit.image, width, height))
+            };
             let encoder = self.encoder()?;
             let source = if kind == Some(EditKind::Inpaint) && strength == 1. {
                 None
@@ -747,12 +812,12 @@ impl Pipeline {
                         }
                     }
                     // The guidance branches of the step, in one batch where the device runs whole passes.
-                    let xin0 = match (&uncond, kind) {
+                    let xin0 = match (uncond, kind) {
                         (Some(_), Some(EditKind::Instruct)) => Some(concat_channels(&xs, lc, &zeros, lc, n)),
                         _ => None,
                     };
-                    let mut items = vec![item(xin, &cond)];
-                    if let Some(u) = &uncond {
+                    let mut items = vec![item(xin, cond)];
+                    if let Some(u) = uncond {
                         items.push(item(xin, u));
                         if let Some(x0) = &xin0 {
                             // Three passes: text + image, image only, neither (image latents zeroed).

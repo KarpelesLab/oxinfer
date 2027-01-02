@@ -361,18 +361,23 @@ impl ClipText {
 
     /// Last hidden state (after the final layer norm) for `ids`: `[ids.len(), hidden]`.
     pub fn forward(&self, ids: &[u32]) -> Vec<f32> {
-        self.forward_prompt(ids, false)
+        self.forward_prompt(ids, false, 1)
     }
 
-    pub(super) fn forward_prompt(&self, ids: &[u32], empty: bool) -> Vec<f32> {
+    pub(super) fn depth(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub(super) fn forward_prompt(&self, ids: &[u32], empty: bool, clip_skip: usize) -> Vec<f32> {
         self.memo
-            .encode(ids, empty, false, self.device_passes(), || {
+            .encode(ids, empty, false, clip_skip, self.device_passes(), || {
                 let t = ids.len();
                 let mut x = self.embed(ids);
-                if let Some(states) = self.forward_device(&x, t, false) {
+                let depth = self.depth() - (clip_skip - 1);
+                if let Some(states) = self.forward_device(&x, t, false, depth) {
                     return (states, true);
                 }
-                for l in &self.layers {
+                for l in &self.layers[..depth] {
                     self.layer(l, &mut x, t);
                 }
                 ((self.final_ln.forward(&x, t), Vec::new()), false)
@@ -397,7 +402,8 @@ impl ClipText {
     }
 
     pub(super) fn penultimate_prompt(&self, ids: &[u32], empty: bool) -> (Vec<f32>, Vec<f32>) {
-        self.memo.encode(ids, empty, true, self.device_passes(), || self.penultimate(ids))
+        self.memo
+            .encode(ids, empty, true, 1, self.device_passes(), || self.penultimate(ids))
     }
 
     fn penultimate(&self, ids: &[u32]) -> ((Vec<f32>, Vec<f32>), bool) {
@@ -405,7 +411,7 @@ impl ClipText {
         let mut x = self.embed(ids);
         // The end-of-text token has the highest id: its first position (transformers' argmax).
         let eos = (0..t).rev().max_by_key(|&i| ids[i]).unwrap_or(0);
-        let (penultimate, pooled, device) = match self.forward_device(&x, t, true) {
+        let (penultimate, pooled, device) = match self.forward_device(&x, t, true, self.depth()) {
             Some((y, pen)) => (pen, y[eos * h..(eos + 1) * h].to_vec(), true),
             None => {
                 let n = self.layers.len();
@@ -432,11 +438,15 @@ impl ClipText {
     /// `[ids.len(), hidden]`. Without a mask, or with an all-true one, this is
     /// [`ClipText::forward`] / [`ClipText::forward_penultimate`].
     pub fn hidden_states(&self, ids: &[u32], mask: Option<&[bool]>, penultimate: bool) -> Vec<f32> {
+        self.hidden_states_skip(ids, mask, penultimate, 1)
+    }
+
+    pub(super) fn hidden_states_skip(&self, ids: &[u32], mask: Option<&[bool]>, penultimate: bool, clip_skip: usize) -> Vec<f32> {
         let Some(mask) = mask.filter(|m| m.iter().any(|&k| !k)) else {
             return if penultimate {
                 self.forward_penultimate(ids).0
             } else {
-                self.forward(ids)
+                self.forward_prompt(ids, false, clip_skip)
             };
         };
         assert_eq!(mask.len(), ids.len(), "one mask entry per token");
@@ -444,7 +454,7 @@ impl ClipText {
         // An additive score bias per key: 0 where attended, far below any score where masked.
         let kb: Vec<f32> = mask.iter().map(|&k| if k { 0.0 } else { -1e30 }).collect();
         let mut x = self.embed(ids);
-        let n = self.layers.len() - usize::from(penultimate && !self.layers.is_empty());
+        let n = self.layers.len() - (clip_skip - 1) - usize::from(penultimate && !self.layers.is_empty());
         for l in &self.layers[..n] {
             self.layer_masked(l, &mut x, t, Some(&kb));
         }
@@ -469,10 +479,10 @@ impl ClipText {
         self.device_passes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// All layers and the final norm as one device pass over the embeddings `x`: the final
+    /// The selected layers and the final norm as one device pass over the embeddings `x`: the final
     /// hidden state (`[t, hidden]`) and with `pen` the penultimate one; None when the device has
     /// no CLIP plan or declines.
-    fn forward_device(&self, x: &[f32], t: usize, pen: bool) -> Option<(Vec<f32>, Vec<f32>)> {
+    fn forward_device(&self, x: &[f32], t: usize, pen: bool, depth: usize) -> Option<(Vec<f32>, Vec<f32>)> {
         use crate::gpu::dit::{ClipBlock, ClipModel};
         if !self.device_passes() || self.layers.is_empty() {
             return None;
@@ -496,8 +506,8 @@ impl ClipText {
                 rot: None,
             })
         }
-        let mut blocks = Vec::with_capacity(self.layers.len());
-        for l in &self.layers {
+        let mut blocks = Vec::with_capacity(depth);
+        for l in &self.layers[..depth] {
             let (n1, n2) = (l.ln1.params(), l.ln2.params());
             blocks.push(ClipBlock {
                 ln1: [n1.0, n1.1],

@@ -910,6 +910,7 @@ pub struct Provider<'a> {
     /// `PENULTIMATE_HIDDEN_STATES_NON_NORMALIZED` (SDXL) rather than
     /// `LAST_HIDDEN_STATES_NORMALIZED` (SD 1.x / 2.x).
     penultimate: bool,
+    clip_skip: usize,
     /// `truncate_long_prompts`.
     truncate: bool,
     empty: OnceCell<Vec<f32>>,
@@ -921,6 +922,7 @@ impl<'a> Provider<'a> {
             tok,
             text,
             penultimate,
+            clip_skip: 1,
             truncate,
             empty: OnceCell::new(),
         }
@@ -937,7 +939,7 @@ impl<'a> Provider<'a> {
     }
 
     fn encode(&self, ids: &[u32], mask: Option<&[bool]>) -> Vec<f32> {
-        self.text.hidden_states(ids, mask, self.penultimate)
+        self.text.hidden_states_skip(ids, mask, self.penultimate, self.clip_skip)
     }
 
     /// `empty_z`: the encoding of `<bos> <eos> <pad>...` (`[77, dim]`).
@@ -1224,6 +1226,11 @@ impl<'a> Encoders<'a> {
             sides: vec![Provider::new(tok, text, false, truncate)],
             pooled: None,
         }
+    }
+
+    pub(super) fn with_clip_skip(mut self, clip_skip: usize) -> Self {
+        self.sides[0].clip_skip = clip_skip;
+        self
     }
 
     /// SDXL: the penultimate hidden states of both encoders and the second one's pooled

@@ -123,6 +123,8 @@ impl Settings {
         });
         let size = |key: &'static str| field(key).map(|value| pair(key, value)).transpose();
         let params = sd::Params {
+            clip_skip: 1,
+            hires_fix: None,
             prompt: job.prompt.clone(),
             negative: job.negative.clone().unwrap_or_default(),
             steps,
