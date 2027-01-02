@@ -2806,6 +2806,49 @@ impl LayerCache {
     /// [`crate::kv_q8::quant_rows`]) in one parallel region over all of them. (CUDA only.)
     #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
     pub(crate) fn push_all(items: &mut [(&mut LayerCache, &[f32], &[f32])], t: usize) {
+        // When several sessions reach capacity together, stage() would
+        // reallocate and copy each cache on the calling thread. Move the
+        // smaller buffers concurrently. Buffers of PAR_MOVE_BYTES or
+        // more already split their copies in grow_buffer().
+        if t == 1 && items.len() >= 4 {
+            let mut growing: Vec<_> = items
+                .iter_mut()
+                .filter(|(c, _, _)| c.len > 0 && c.len == c.room() && c.len * kv_row_bytes(c.fmt, c.n_kv, c.hd) < PAR_MOVE_BYTES / 2)
+                .map(|(c, _, _)| &mut **c)
+                .collect();
+            // For narrow pools leave realloc its chance to grow in place.
+            if growing.len() >= 4 && crate::pool::decode_threads(crate::pool::threads()) >= 4 {
+                // Allocate and free on the caller's heap. On glibc the
+                // workers may each have a separate arena, leaving the
+                // blocks freed on the caller's heap unused for this step.
+                // Only the copies run on the workers. Each batch keeps
+                // less than 64 MiB of old keys and values live.
+                fn move_rows<T: Copy>(src: &mut Vec<T>, dst: &mut Vec<T>) {
+                    dst.extend_from_slice(src);
+                    std::mem::swap(src, dst);
+                }
+                for batch in growing.chunks_mut(8) {
+                    let jobs: Vec<_> = batch
+                        .iter_mut()
+                        .map(|c| {
+                            let mut next = Self::new_fmt(c.n_kv, c.hd, c.fmt);
+                            next.take_room(kv_grow(c.room(), c.len + 1, c.limit), false);
+                            std::sync::Mutex::new((&mut **c, next))
+                        })
+                        .collect();
+                    crate::pool::run(jobs.len(), &|i| {
+                        let mut job = jobs[i].lock().unwrap();
+                        let (c, next) = &mut *job;
+                        move_rows(&mut c.k, &mut next.k);
+                        move_rows(&mut c.v, &mut next.v);
+                        move_rows(&mut c.kh, &mut next.kh);
+                        move_rows(&mut c.vh, &mut next.vh);
+                        move_rows(&mut c.kq, &mut next.kq);
+                        move_rows(&mut c.vq, &mut next.vq);
+                    });
+                }
+            }
+        }
         const CHUNK: usize = 1 << 16;
         // (destination, source, length, format, head dimension) of every chunk of every copy.
         let mut jobs: Vec<(usize, usize, usize, KvFmt, usize)> = Vec::new();
@@ -3349,6 +3392,46 @@ mod room_tests {
             let mut b = LayerCache::new_fmt(n_kv, hd, KvFmt::Q8);
             b.push_q8(&want.0, &want.1, n);
             assert_eq!(bytes(&b), want);
+        }
+    }
+
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    #[test]
+    fn device_row_growth_preserves_mixed_caches() {
+        let (n, hd) = (256, 64);
+        let k: Vec<_> = (0..(n + 1) * hd).map(|i| (i % 97) as f32 * 0.023 - 1.25).collect();
+        let v: Vec<_> = k.iter().map(|x| 3.0 * x - 0.3).collect();
+        let mut caches: Vec<_> = (0..21)
+            .map(|i| {
+                let mut c = LayerCache::new_fmt(1, hd, [KvFmt::F32, KvFmt::F16, KvFmt::Q8][i % 3]);
+                c.set_limit(300);
+                c.push(&k[..192 * hd], &v[..192 * hd], 192);
+                c.push(&k[192 * hd..n * hd], &v[192 * hd..n * hd], n - 192);
+                assert_eq!(c.room(), n);
+                // Some rows already have space for the next step.
+                if i % 4 == 0 {
+                    c.reserve(1);
+                }
+                c
+            })
+            .collect();
+        let mut expected = caches.clone();
+        let mut rows: Vec<_> = caches
+            .iter_mut()
+            .enumerate()
+            .map(|(i, c)| {
+                let start = (n - i) * hd;
+                let (a, b) = (&k[start..start + hd], &v[start..start + hd]);
+                expected[i].push(a, b, 1);
+                (c, a, b)
+            })
+            .collect();
+        LayerCache::push_all(&mut rows, 1);
+        for (c, reference) in caches.iter().zip(expected) {
+            assert_eq!((c.len, c.room()), (n + 1, 300));
+            assert_eq!((&c.k, &c.v), (&reference.k, &reference.v));
+            assert_eq!((&c.kh, &c.vh), (&reference.kh, &reference.vh));
+            assert_eq!((&c.kq, &c.vq), (&reference.kq, &reference.vq));
         }
     }
 
