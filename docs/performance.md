@@ -4975,6 +4975,55 @@ from 247.9 to 247.2 and from 76.4 to 76.1. Both pairs of settings gave
 matching hashes. Inkling already supported sampled chains before this
 round, so its row compares chain settings on this build.
 
+#### Short GGUF prompts on Metal (January 2027)
+
+On M1–M3 Ultra, eligible dense projections now use 16 outputs per
+threadgroup for 32-token tiles. A 4,096-wide projection gets 256 groups
+instead of 64. Each group still loads a 64-wide slice of its input at a
+time, in the same order. For 64-token tiles, grids of up to 512 original
+groups switch to 32 outputs and half the threads. This leaves split-K,
+routed expert kernels, NVFP4 and the Metal 4 matrix-unit path unchanged.
+
+Applies to Q4_K, Q5_K, Q6_K, Q8_0, Q4_0 and IQ4_XS, from 256 inputs
+and 1,024 to 12,288 outputs. With eight tokens or fewer, projections
+above 4,096 outputs keep their usual grid. Missing pipelines or thread
+limits keep the regular kernels. `OXINFER_METAL_GGUF_TILES=0` disables
+the change. Use `=1` to try it on smaller GPUs in the M3 tuning class.
+
+Prompt tokens/s on the M3 Ultra above, regular → narrow. Each setting
+ran twice in off/on/on/off order. The table shows the mean of the two
+medians, each from five measured passes after warm-up.
+
+| Model | 16 tokens | 32 tokens | 128 tokens | 512 tokens |
+|---|---:|---:|---:|---:|
+| Llama 3.2 1B Instruct Q4_K_M | 1375 → 2054 | 2132 → 3610 | 5815 → 7008 | 8623 → 9159 |
+| Llama 3.2 1B Instruct Q8_0 | 1345 → 2049 | 2147 → 3624 | 5910 → 7298 | 8731 → 9278 |
+| Qwen3 8B Q4_K_M | 374 → 496 | 571 → 796 | 1066 → 1208 | 1376 → 1445 |
+| Qwen3.5 9B Q4_K_M | 351 → 464 | 543 → 745 | 986 → 1106 | 1373 → 1393 |
+| Qwen3 30B A3B Q4_K_M | 411 → 475 | 649 → 775 | 1666 → 1787 | 2613 → 2675 |
+| Qwen4 35B A3B UD-Q4_K_M | 354 → 415 | 570 → 669 | 1378 → 1466 | 2143 → 2186 |
+| Qwen4 35B A3B GSQ-RCO IQ2_S | 354 → 400 | 561 → 643 | 1368 → 1444 | 2200 → 2203 |
+| Gemma 4 26B A4B Q4_0 | 560 → 636 | 844 → 983 | 1765 → 1891 | 2580 → 2666 |
+| MiniCPM5 15B A2.5B Q4_K_M | 630 → 717 | 990 → 1156 | 2298 → 2453 | 3279 → 3323 |
+
+The largest gains were on short prompts. Changes of a few percent on
+512-token prompts varied across runs. These numbers cover the M3 Ultra.
+In a separate run the final logit hashes matched on all nine files at
+19 lengths from 5 to 512 tokens, including partial 8-row blocks. The
+Metal test `gguf_prompt_tiles_match_regular_grid` compares every output
+element for all six weight formats against the regular grid.
+
+To repeat on a local model, set `MODEL` to its GGUF file or first shard.
+
+```sh
+for flag in 0 1 1 0
+do
+    OXINFER_METAL_GGUF_TILES="$flag" cargo run --profile ci --all-features \
+        --example parity_bench -- "$MODEL" device=metal lookup=0 draft=none \
+        mtp=0 pp=8,16,24,32,48,64,128,256,512 tg=0 reps=5 logit_hash=1
+done
+```
+
 #### Long contexts (November 2026)
 
 The device's copies of the attention caches (the decode, verification and prefill plans on Metal
