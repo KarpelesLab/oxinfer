@@ -42,7 +42,7 @@ fn options(f: &Fields<'_>) -> ApiResult<SeparateOptions> {
 
 pub(in crate::server) fn run(api: &Arc<Api>, inference: &mut files::Inference<'_>) -> ApiResult<Output> {
     let req: &ApiRequest = inference.req;
-    let f = Fields::parse(req, "file")?;
+    let f = Fields::parse(req, &inference.inputs, "file")?;
     let model = f.get("model").ok_or_else(|| ApiError::bad("model is required").param("model"))?;
     let file = f.file.as_ref().ok_or_else(|| ApiError::bad("file is required").param("file"))?;
     let selected = selected(&f)?;

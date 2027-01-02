@@ -319,13 +319,13 @@ impl Job {
     }
 }
 
-fn run(api: &Arc<Api>, job: &Job, req: &ApiRequest, path: &str, images: ImageInputs, user: bool) -> ApiResult<Value> {
+fn run(api: &Arc<Api>, job: &Job, req: &ApiRequest, path: &str, inputs: InputFiles, user: bool) -> ApiResult<Value> {
     if job.state().cancelled {
         return Err(activity::cancelled_error());
     }
     let mut inference = Inference {
         req,
-        images,
+        inputs,
         files: Some(Batch::new(api, job.owner)),
     };
     let output = api.plan_and_run(&mut inference, path, user, Some(job))?;
@@ -378,7 +378,7 @@ pub(super) fn start(
     api: &Arc<Api>,
     mut req: ApiRequest,
     path: &str,
-    images: ImageInputs,
+    inputs: InputFiles,
     owner: Owner,
     options: Options,
     user: bool,
@@ -412,7 +412,7 @@ pub(super) fn start(
         .name("oxinfer-media-job".into())
         .spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                keys::no_fetch_if(user, || run(&server, &active, &req, &active.endpoint, images, user))
+                keys::no_fetch_if(user, || run(&server, &active, &req, &active.endpoint, inputs, user))
             }))
             .unwrap_or_else(|e| Err(panic_error(e)));
             let status = active.finish(result.map_err(|e| {

@@ -9,7 +9,7 @@ pub(super) use sd::SIZE_KEYS;
 mod voice;
 mod zonos_small;
 
-use super::files::{Batch as FileBatch, ImageInputs, Inference};
+use super::files::{Batch as FileBatch, Inference, InputFiles};
 use super::registry::{ImageModel, Kind, Loaded};
 use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Output, Sink, now};
 use crate::engine::Flow;
@@ -577,13 +577,13 @@ fn setting(v: &Value) -> String {
 /// `POST /v1/images/generations`.
 pub(super) fn image_generations(api: &Arc<Api>, body: &Value, inference: &mut Inference<'_>) -> ApiResult<Output> {
     let mut job = ImageJob::parse(&|k| body.get(k).cloned())?;
-    job.control = control::Controls::json(body, &inference.images)?;
+    job.control = control::Controls::json(body, &inference.inputs)?;
     if !job.control.images.is_empty() {
         if !body["image"].is_null() || !body["images"].is_null() {
             return Err(ApiError::bad("send starting images to /v1/images/edits").param("image"));
         }
         if !body["mask"].is_null() {
-            job.mask = Some(input_image(&body["mask"], "mask", &inference.images)?);
+            job.mask = Some(input_image(&body["mask"], "mask", &inference.inputs)?);
         }
     }
     if let Some(key) = ["image", "images", "mask"].into_iter().find(|k| !body[*k].is_null())
@@ -597,7 +597,7 @@ pub(super) fn image_generations(api: &Arc<Api>, body: &Value, inference: &mut In
 /// A JSON image edit carries the same bytes as a file part. Accept a
 /// generation result, inline OpenAI image, or already-authorized file.
 /// Never interpret these fields as filenames or fetch remote URLs.
-fn input_image(value: &Value, key: &'static str, inputs: &ImageInputs) -> ApiResult<RgbImage> {
+fn input_image(value: &Value, key: &'static str, inputs: &InputFiles) -> ApiResult<RgbImage> {
     let invalid = || ApiError::bad(format!("{key} requires inline base64 or a base64 data URL")).param(key);
     let data = if let Some(s) = value.as_str() {
         s
@@ -621,7 +621,7 @@ fn input_image(value: &Value, key: &'static str, inputs: &ImageInputs) -> ApiRes
     Ok(decode_images(&[bytes]).map_err(|e| e.param(key))?.pop().unwrap())
 }
 
-fn json_edit(body: &Value, inputs: &ImageInputs) -> ApiResult<ImageJob> {
+fn json_edit(body: &Value, inputs: &InputFiles) -> ApiResult<ImageJob> {
     let mut job = ImageJob::parse(&|k| body.get(k).cloned())?;
     job.control = control::Controls::json(body, inputs)?;
     let (key, input) = match (body["image"].is_null(), body["images"].is_null()) {
@@ -647,7 +647,7 @@ pub(super) fn image_edits(api: &Arc<Api>, inference: &mut Inference<'_>) -> ApiR
     if req.content_type.as_deref().is_none_or(|ct| ct.starts_with("application/json")) {
         return run_images(
             api,
-            json_edit(&super::json_body(req)?, &inference.images)?,
+            json_edit(&super::json_body(req)?, &inference.inputs)?,
             "image_edit",
             &mut inference.files,
         );
@@ -2400,7 +2400,7 @@ mod tests {
         let blue = crate::b64::encode(&crate::png::encode_rgb(1, 1, &[0, 0, 255]));
         let url = format!("data:image/png;base64,{blue}");
         let body = json!({"model":"q","prompt":"edit","images":[{"b64_json":red},{"image_url":url},red],"mask":{"url":url}});
-        let job = json_edit(&body, &ImageInputs::default()).unwrap();
+        let job = json_edit(&body, &InputFiles::default()).unwrap();
         assert_eq!(job.images.len(), 3);
         assert_eq!(job.images[0].data, [255, 0, 0]);
         assert_eq!(job.images[1].data, [0, 0, 255]);
@@ -2420,11 +2420,7 @@ mod tests {
         ] {
             let mut body = json!({"model":"q","prompt":"edit"});
             body.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
-            assert_eq!(
-                json_edit(&body, &ImageInputs::default()).err().unwrap().param,
-                Some(param),
-                "{body}"
-            );
+            assert_eq!(json_edit(&body, &InputFiles::default()).err().unwrap().param, Some(param), "{body}");
         }
     }
 

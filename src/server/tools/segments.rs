@@ -112,7 +112,7 @@ impl Request {
 }
 
 pub(in crate::server) fn run(api: &Arc<Api>, inference: &mut files::Inference<'_>) -> ApiResult<Output> {
-    let f = Fields::parse(inference.req, "file")?;
+    let f = Fields::parse(inference.req, &inference.inputs, "file")?;
     let id = f.get("model").ok_or_else(|| ApiError::bad("model is required").param("model"))?;
     let file = f.file.as_ref().ok_or_else(|| ApiError::bad("file is required").param("file"))?;
     let r = Request::parse(&f)?;

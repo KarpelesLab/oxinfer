@@ -2221,7 +2221,7 @@ impl Api {
             // Expand file IDs at most once, and only for a worker that
             // needs an ordinary inline request on the wire.
             if expanded.is_none() {
-                expanded = inference.images.for_peer(req, self.opts.max_body)?;
+                expanded = inference.inputs.for_peer(req, self.opts.max_body)?;
             }
             let guard = self.peers.begin(plan, at);
             match self.peers.forward(plan, at, expanded.as_ref().unwrap_or(req), path, rest(self)) {
@@ -2536,15 +2536,15 @@ impl Api {
             "/v1/audio/translations" if post => media::transcriptions(self, req, true),
             "/v1/audio/speech" if post => media::speech(self, &json_body(req)?),
             "/v1/audio/voices" if get => speech::voices(self, req),
-            "/v1/audio/isolations" if post => tools::isolations(self, req),
+            "/v1/audio/isolations" if post => tools::isolations(self, inference),
             "/v1/audio/segments" if post => tools::segments(self, inference),
             "/v1/audio/separations" if post => tools::separations(self, inference),
             "/v1/images/world" if post => world::export(self, &json_body(req)?),
-            "/v1/images/depth" if post => tools::depth(self, req),
-            "/v1/images/segment" if post => tools::segment(self, req),
-            "/v1/ocr" if post => tools::ocr(self, req),
+            "/v1/images/depth" if post => tools::depth(self, inference),
+            "/v1/images/segment" if post => tools::segment(self, inference),
+            "/v1/ocr" if post => tools::ocr(self, inference),
             "/v1/cua/act" if post => tools::cua_act(self, json_body(req)?),
-            "/v1/videos/depth" if post => tools::depth_video(self, req),
+            "/v1/videos/depth" if post => tools::depth_video(self, inference),
             "/v1/videos" | "/v1/videos/generations" if post => video::create(self, req),
             "/v1/videos" if get => video::list(self, req),
             p if p.starts_with("/v1/videos/") && p != "/v1/videos/generations" => video::route(self, req, &p["/v1/videos/".len()..]),

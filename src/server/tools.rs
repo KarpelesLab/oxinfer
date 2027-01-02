@@ -49,7 +49,7 @@ struct Fields<'a> {
 }
 
 impl<'a> Fields<'a> {
-    fn parse(req: &'a ApiRequest, file_key: &str) -> ApiResult<Self> {
+    fn parse(req: &'a ApiRequest, inputs: &'a super::files::InputFiles, file_key: &str) -> ApiResult<Self> {
         if req.content_type.as_deref().is_some_and(|c| c.starts_with("multipart/")) {
             let parts = multipart(req.content_type.as_deref(), &req.body)?;
             let file = parts.iter().position(|p| p.name == file_key || p.name == "file");
@@ -71,6 +71,10 @@ impl<'a> Fields<'a> {
         for (k, v) in o {
             if k == file_key || k == "file" {
                 let s = v.as_str().ok_or_else(|| ApiError::bad(format!("{k}: expected a base64 string")))?;
+                if let Some(part) = inputs.part(s, &k) {
+                    file = Some(part);
+                    continue;
+                }
                 let (mime, data) = match s.strip_prefix("data:").and_then(|r| r.split_once(',')) {
                     Some((head, d)) => (Some(head.trim_end_matches(";base64").to_string()), d),
                     None => (None, s),
@@ -127,8 +131,8 @@ fn audio(file: &Part<'_>) -> ApiResult<(Vec<Vec<f32>>, u32)> {
 /// background with the figures), `output` (`voice`, the default, or `background`: what the
 /// voice was taken from), `output_sample_rate` (default 48000; 0 keeps the input's), and the
 /// isolation options ([`crate::voice_isolator::IsolateOptions::KEYS`]).
-pub(super) fn isolations(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
-    let f = Fields::parse(req, "file")?;
+pub(super) fn isolations(api: &Arc<Api>, inference: &mut super::files::Inference<'_>) -> ApiResult<Output> {
+    let f = Fields::parse(inference.req, &inference.inputs, "file")?;
     let model = f
         .get("model")
         .ok_or_else(|| ApiError::bad("model is required").param("model"))?
@@ -236,8 +240,8 @@ pub(super) fn isolations(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> 
 /// Text-prompted SAM3 segmentation. All coordinates are in the original,
 /// EXIF-oriented image. JSON returns each mask as a one-bit PNG. The two
 /// image responses combine matches into a mask or a transparent cutout.
-pub(super) fn segment(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
-    let f = Fields::parse(req, "image")?;
+pub(super) fn segment(api: &Arc<Api>, inference: &mut super::files::Inference<'_>) -> ApiResult<Output> {
+    let f = Fields::parse(inference.req, &inference.inputs, "image")?;
     let model = f.get("model").ok_or_else(|| ApiError::bad("model is required").param("model"))?;
     let prompt = f
         .get("prompt")
@@ -329,8 +333,8 @@ pub(super) fn segment(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
 /// `response_format` (`json`, the default: the figures with the base64 color preview `png`,
 /// 16-bit `png16` and, with `include_depth`, the float32 depth `depth` (little-endian, meters);
 /// `png`: the color preview alone; `png16`: the 16-bit PNG alone; `f32`: the raw depth alone).
-pub(super) fn depth(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
-    let f = Fields::parse(req, "image")?;
+pub(super) fn depth(api: &Arc<Api>, inference: &mut super::files::Inference<'_>) -> ApiResult<Output> {
+    let f = Fields::parse(inference.req, &inference.inputs, "image")?;
     let model = f
         .get("model")
         .ok_or_else(|| ApiError::bad("model is required").param("model"))?
@@ -423,8 +427,8 @@ pub(super) fn depth(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
 /// (default: estimated over the first window), `response_format` (`json`, the default: the
 /// figures of each frame, with `include_depth` the float32 depth of every frame, little-endian,
 /// frame after frame, base64; `mp4`: the color preview; `f32`: the depth of every frame).
-pub(super) fn depth_video(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
-    let f = Fields::parse(req, "video")?;
+pub(super) fn depth_video(api: &Arc<Api>, inference: &mut super::files::Inference<'_>) -> ApiResult<Output> {
+    let f = Fields::parse(inference.req, &inference.inputs, "video")?;
     let model = f
         .get("model")
         .ok_or_else(|| ApiError::bad("model is required").param("model"))?
@@ -543,8 +547,8 @@ pub(super) fn depth_video(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output>
 /// tables, the model loaded with `layoutnet`), and the page options
 /// ([`crate::ocria::OcrRunOptions::KEYS`]: `plain`, `det_long_side`, `det_thresh`, the switches,
 /// `structure`, `dpi`).
-pub(super) fn ocr(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
-    let f = Fields::parse(req, "image")?;
+pub(super) fn ocr(api: &Arc<Api>, inference: &mut super::files::Inference<'_>) -> ApiResult<Output> {
+    let f = Fields::parse(inference.req, &inference.inputs, "image")?;
     let model = f
         .get("model")
         .ok_or_else(|| ApiError::bad("model is required").param("model"))?

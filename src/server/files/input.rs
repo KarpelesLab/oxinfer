@@ -10,7 +10,7 @@ struct Resolver<'a> {
     req: &'a ApiRequest,
     remaining: usize,
     count: usize,
-    images: Option<&'a mut ImageInputs>,
+    inputs: Option<&'a mut InputFiles>,
 }
 
 fn invalid() -> ApiError {
@@ -45,16 +45,17 @@ fn id(v: &Value) -> ApiResult<Option<&str>> {
 
 const IMAGE_FIELDS: &[&str] = &["image", "images", "mask", "control_image"];
 
-/// JSON image requests carry their already-authorized bytes alongside
+/// Eligible JSON media requests carry their already-authorized bytes alongside
 /// the request. Only a remote inference worker needs the inline form.
 #[derive(Default)]
-pub(in crate::server) struct ImageInputs {
+pub(in crate::server) struct InputFiles {
+    fields: &'static [&'static str],
     files: HashMap<String, Content>,
     id_bytes: usize,
     inline_bytes: usize,
 }
 
-impl ImageInputs {
+impl InputFiles {
     fn record(&mut self, id: &str, file: Content) -> String {
         self.id_bytes += id.len();
         // MIME and base64 use no JSON escapes. Apply the same body limit
@@ -65,9 +66,20 @@ impl ImageInputs {
     }
 
     pub(in crate::server) fn bytes(&self, id: &str) -> Option<&[u8]> {
-        // Avoid hashing a large inline image in a mixed request.
+        // Avoid hashing a large inline value in a mixed request.
         node_of(id)?;
         self.files.get(id).map(|f| f.bytes.as_slice())
+    }
+
+    pub(in crate::server) fn part(&self, id: &str, name: &str) -> Option<media::Part<'_>> {
+        node_of(id)?;
+        let file = self.files.get(id)?;
+        Some(media::Part {
+            name: name.into(),
+            filename: None,
+            content_type: Some(file.mime.clone()),
+            data: Cow::Borrowed(file.bytes.as_slice()),
+        })
     }
 
     pub(in crate::server) fn for_peer(&self, req: &ApiRequest, limit: usize) -> ApiResult<Option<ApiRequest>> {
@@ -75,7 +87,7 @@ impl ImageInputs {
             return Ok(None);
         }
         let mut body = json_body(req)?;
-        for &key in IMAGE_FIELDS {
+        for &key in self.fields {
             if let Some(value) = body.get_mut(key) {
                 media_slot(value, |id| self.files.get(id).map(Content::encoded).ok_or_else(invalid))?;
             }
@@ -160,8 +172,8 @@ impl Resolver<'_> {
 
     fn encoded(&mut self, id: &str) -> ApiResult<String> {
         let file = self.get(id)?;
-        match &mut self.images {
-            Some(images) => Ok(images.record(id, file)),
+        match &mut self.inputs {
+            Some(inputs) => Ok(inputs.record(id, file)),
             None => Ok(file.encoded()),
         }
     }
@@ -464,16 +476,30 @@ fn mode(current: &mut Option<String>, next: &str) -> ApiResult<()> {
 pub(super) struct Prepared {
     pub request: Option<ApiRequest>,
     pub save: Option<Owner>,
-    pub images: ImageInputs,
+    pub inputs: InputFiles,
     pub job: Option<jobs::Options>,
 }
 
 pub(super) fn prepare(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult<Prepared> {
-    let mut images = ImageInputs::default();
+    let mut inputs = InputFiles::default();
     let Some(fields) = fields(path) else {
         return Ok(Prepared::default());
     };
-    let image = matches!(path, "/v1/images/generations" | "/v1/images/edits");
+    // Only endpoints that can consume borrowed bytes locally. Keep exactly
+    // the same slots for expansion when a peer takes the request.
+    let borrow = matches!(
+        path,
+        "/v1/images/generations"
+            | "/v1/images/edits"
+            | "/v1/images/depth"
+            | "/v1/images/segment"
+            | "/v1/ocr"
+            | "/v1/videos/depth"
+            | "/v1/audio/isolations"
+            | "/v1/audio/separations"
+            | "/v1/audio/segments"
+    );
+    inputs.fields = fields;
     let mut job = None;
     let mut setting = None;
     let mut query = Vec::new();
@@ -502,7 +528,7 @@ pub(super) fn prepare(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult
             req,
             remaining: api.opts.max_body,
             count: 0,
-            images: image.then_some(&mut images),
+            inputs: borrow.then_some(&mut inputs),
         };
         if multipart {
             let mut parts = media::multipart(req.content_type.as_deref(), &req.body)?;
@@ -561,15 +587,15 @@ pub(super) fn prepare(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult
         return Ok(Prepared {
             request: None,
             save: out,
-            images,
+            inputs,
             job,
         });
     }
     let mut sub = if let Some((ct, bytes)) = replacement {
         if bytes
             .len()
-            .checked_sub(images.id_bytes)
-            .and_then(|len| len.checked_add(images.inline_bytes))
+            .checked_sub(inputs.id_bytes)
+            .and_then(|len| len.checked_add(inputs.inline_bytes))
             .is_none_or(|size| size > api.opts.max_body)
         {
             return Err(too_large());
@@ -584,7 +610,7 @@ pub(super) fn prepare(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult
     Ok(Prepared {
         request: Some(sub),
         save: out,
-        images,
+        inputs,
         job,
     })
 }

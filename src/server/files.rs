@@ -396,14 +396,14 @@ pub(super) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult<O
 mod input;
 pub(super) mod jobs;
 mod output;
-pub(super) use input::ImageInputs;
+pub(super) use input::InputFiles;
 pub(super) use output::Batch;
 
 /// Only the authenticated gateway can create output files. A peer or a
 /// retried worker receives just the ordinary inference request.
 pub(super) struct Inference<'a> {
     pub req: &'a ApiRequest,
-    pub images: ImageInputs,
+    pub inputs: InputFiles,
     pub files: Option<Batch>,
 }
 
@@ -411,7 +411,7 @@ impl<'a> Inference<'a> {
     pub fn plain(req: &'a ApiRequest) -> Self {
         Self {
             req,
-            images: Default::default(),
+            inputs: Default::default(),
             files: None,
         }
     }
@@ -429,7 +429,7 @@ pub(super) fn infer(
     let input::Prepared {
         request: prepared,
         save,
-        images,
+        inputs,
         job,
     } = input::prepare(api, req, path)?;
     if let Some(options) = job {
@@ -437,7 +437,7 @@ pub(super) fn infer(
             api,
             prepared.expect("job fields removed"),
             path,
-            images,
+            inputs,
             save.expect("job owner checked"),
             options,
             user,
@@ -445,7 +445,7 @@ pub(super) fn infer(
     }
     let mut inference = Inference {
         req: prepared.as_ref().unwrap_or(req),
-        images,
+        inputs,
         files: save.map(|who| Batch::new(api, who)),
     };
     let out = run(&mut inference)?;

@@ -153,7 +153,7 @@ fn image_inputs_borrow_authorized_bytes_and_only_expand_for_workers() {
     let input::Prepared {
         request: prepared,
         save,
-        images,
+        inputs: images,
         ..
     } = input::prepare(&api, &request(&body), path).unwrap();
     assert!(save.is_some());
@@ -177,6 +177,38 @@ fn image_inputs_borrow_authorized_bytes_and_only_expand_for_workers() {
         inline
     );
     assert_eq!(input::prepare(&api, &request(&body), path).err().unwrap().status, 404);
+}
+
+#[test]
+fn tools_borrow_uploads_and_expand_only_media_for_a_peer() {
+    let dir = TestDir::new("borrow-media");
+    let api = server(&dir);
+    for (path, mime, field) in [
+        ("/v1/audio/isolations", "audio/wav", "file"),
+        ("/v1/audio/separations", "audio/wav", "file"),
+        ("/v1/audio/segments", "audio/wav", "file"),
+        ("/v1/images/depth", "image/png", "image"),
+        ("/v1/images/segment", "image/png", "image"),
+        ("/v1/ocr", "image/png", "file"),
+        ("/v1/videos/depth", "video/mp4", "video"),
+    ] {
+        let id = upload(&api, mime, b"xyz");
+        let key = if field == "file" { "file_id" } else { field };
+        let body = json!({(key):id,"prompt":id,"model":"local"});
+        let req = ApiRequest::post_json(path, &body.to_string()).with_authorization("Bearer boot");
+        let input::Prepared { request, inputs, .. } = input::prepare(&api, &req, path).unwrap();
+        let req = request.unwrap();
+        let part = inputs.part(&id, field).unwrap();
+        assert_eq!(part.content_type.as_deref(), Some(mime));
+        let stored = api.files.entries().items[&id].data.clone().unwrap();
+        assert!(std::ptr::eq(part.data.as_ref(), stored.as_slice()));
+        let peer = inputs.for_peer(&req, api.opts.max_body).unwrap().unwrap();
+        assert_eq!(
+            json_body(&peer).unwrap(),
+            json!({(field):format!("data:{mime};base64,eHl6"),"prompt":id,"model":"local"})
+        );
+        assert_eq!(inputs.for_peer(&req, peer.body.len() - 1).err().unwrap().status, 413);
+    }
 }
 
 #[test]
