@@ -6193,12 +6193,14 @@ now ([cohere-transcribe.md](cohere-transcribe.md)).
 CPU prefill matmuls (more than `decode_max_tokens` tokens; decoding is unchanged) pick their
 kernel with the engine option `prefill_gemm` (`--prefill-gemm`, `OXINFER_PREFILL_GEMM`):
 
-- `auto` (default): `fast` while a language model processes a prompt (`generate::prefill`, the
-  DSpark and MTP decoders' prefill, and the pool jobs they start: `kernels::lm_prefill`), i.e.
-  llama.cpp's int8 activation rounding, with the SME tiles beside it where present (`int8` on
-  aarch64 without SME and on x86-64 with AVX-512 VNNI, `f32` elsewhere); `exact` everywhere else
-  (vision and audio towers, diffusion models and their text encoders, embeddings), whose results
-  some features rely on (batched Whisper equal to single windows) or amplify (diffusion).
+- `auto` (default) selects `fast` for language model prompts in `kernels::lm_prefill`,
+  including the DSpark and MTP decoders and the pool jobs they start. It uses int8
+  activation rounding alongside SME tiles where present. The int8 path runs on
+  aarch64 and on x86-64 with AVX-512 VNNI or AVX-VNNI. Other CPUs use `f32`.
+  Models can [override the prompt default](cpu-prefill.md). Vision and audio
+  towers, diffusion models and their text encoders, and embeddings use `exact`.
+  This preserves features such as identical batched and single-window Whisper
+  results and avoids amplifying rounding differences in diffusion.
 - `exact`: the opt-out: `sme` where the CPU has the Scalable Matrix Extension (Apple M4 and
   later), else `f32`; the same results as the f32 GEMM.
 - `sme`: f32 GEMM on the SME tiles. Weights are dequantized to f32 32 rows at a time as before,
@@ -6219,10 +6221,10 @@ kernel with the engine option `prefill_gemm` (`--prefill-gemm`, `OXINFER_PREFILL
 - `int8`: the same with the value plane only (the decode kernels' rounding, and llama.cpp's for
   its repacked formats). On aarch64 Linux it is cache-blocked by columns and runs on `SMMLA`
   where the CPU has i8mm, with the same bits (see
-  [DGX Spark CPU](#dgx-spark-cpu-november-2026)). Also on x86-64 with AVX-512 VNNI (`vpdpbusd`; see
-  [x86-64 CPU prefill](#x86-64-cpu-prefill-november-2026)), where `int8x2` and `int8x3` are
-  the same kernel with two and three planes since December 2026 (`hybrid` is `int8x2` there;
-  all of them are the f32 GEMM on a CPU without VNNI).
+  [DGX Spark CPU](#dgx-spark-cpu-november-2026)). On x86-64 the
+  [512-bit](#x86-64-cpu-prefill-november-2026) and [256-bit](cpu-prefill.md)
+  VNNI kernels both support `int8x2` and `int8x3` with two and three planes.
+  Here `hybrid` selects `int8x2`. CPUs without either VNNI extension use the f32 GEMM.
 - `f32`: dequantized weights times f32 activations on the NEON / AVX2 FMA GEMM (the previous
   path).
 
@@ -7608,7 +7610,7 @@ Measured and not kept (before round 3 was merged, except the first):
   (`prefill_chunk`).
 - An AVX2 `maddubs` version of the int8 GEMM was not built: without VNNI a product of 32 pairs
   takes a sign, a `maddubs`, a `madd` and an add where the FMA GEMM takes one instruction per 8,
-  so the x86-64 CPUs without AVX-512 VNNI keep the f32 GEMM.
+  so x86-64 CPUs without either AVX-512 VNNI or [AVX-VNNI](cpu-prefill.md) keep the f32 GEMM.
 - Reading the Gated DeltaNet states once per decoded token was not done: merging a token's
   second pass with the next token's first across decode steps would defer the state update to
   the next step and compute the output another way, which changes the bits.
