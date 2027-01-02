@@ -2802,14 +2802,21 @@ memory first within a type); `OXINFER_VULKAN_DEVICE=N` picks the device listed a
   Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL,
   IQ4_XS and MXFP4 directly. A mixed file such as Q4_K_M keeps each matrix in its
   own format. Each IQ1–3 buffer includes a 1–16 KiB lookup table. The GPU expands
-  eight weights per lane at the point of use. This covers individual matrix
-  products. Routing and fused MoE layers still use the host.
+  eight weights per lane at the point of use.
   The upload restores CPU-interleaved rows in
   chunks of up to 32 MiB. The CPU retains its interleaved copy. Other types and
   matrices with external scales use the host path.
+- **Routed GGUF experts.** Discrete GPUs and the GB10 try to keep the experts
+  resident for prompts and generation, except on short one-shot jobs as for whole
+  decode steps below. The host picks the experts. One submission per layer computes
+  the gate and up products, activation, down product and weighted sum. Expert banks
+  must fit the device's buffer and memory limits. Unsupported layers, streamed
+  weights, expert neuron edits and active expert adapters keep their existing paths.
+  Set `OXINFER_VULKAN_MOE=0` to disable the resident banks or `1` to try them on
+  another device or a short job. See `--profile` for the number of expert submissions.
 - **Generation.** For 1–15 tokens, `gemv.comp` assigns 32 lanes to a dot product and
   reduces their partial sums in f32. Each group computes eight rows for one token.
-  The minimum resident matrix size defaults to 2,097,152 elements on discrete GPUs and
+  The minimum resident matrix size defaults to 524,288 elements on discrete GPUs and
   33,554,432 on integrated and software devices. Set `OXINFER_VULKAN_GEMV_MIN` to a
   number of elements to tune it. `--gpu-decode off` or `OXINFER_GPU_DECODE=0` disables
   this path. The first use includes uploading the weights, so very short replies can
