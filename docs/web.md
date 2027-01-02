@@ -172,8 +172,12 @@ with its original media. After a successful change, **Show original** and
 **Show revision** switch between versions locally, including any later turns
 and tool results. The tab keeps one alternative until you continue the
 conversation or make another change. Your draft stays in the composer.
-Each reply shows the time to the first token and
-total elapsed time as seen by the browser, including network and upload time.
+Each reply shows the time to the first token and total elapsed time as seen
+by the browser, including network and upload time. **Last reply** counts
+only new prompt tokens toward the prefill rate when the server reports
+cache reuse. It shows a decode rate from the second token onward. A reply
+also indicates if it hit the token limit or the server reported running
+part of it on the CPU because the device ran short of memory.
 On narrow screens, tap the model name to see settings, or **Hardware and models**
 to check disk space, accelerators and loaded models.
 

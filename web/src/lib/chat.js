@@ -162,6 +162,9 @@ export class HttpChat {
     this.stopped = false;
     const turn = [];
     let promptTokens = 0;
+    let cachedTokens = null;
+    let hostFallback = '';
+    let finish;
     let tokens = 0;
     let usageTokens = 0;
     let firstAt = 0;
@@ -205,8 +208,15 @@ export class HttpChat {
           this.ctl.signal,
         );
         pending = false;
+        finish = r.finish;
         if (r.usage) {
-          if (round === 0) promptTokens = r.usage.prompt_tokens;
+          // Later rounds count the same conversation again, plus tool results.
+          if (round === 0) {
+            promptTokens = r.usage.prompt_tokens ?? 0;
+            const cached = r.usage.prompt_tokens_details?.cached_tokens;
+            if (Number.isSafeInteger(cached) && cached >= 0 && cached <= promptTokens) cachedTokens = cached;
+          }
+          if (typeof r.usage.host_fallback === 'string') hostFallback ||= r.usage.host_fallback;
           usageTokens += r.usage.completion_tokens || 0;
         }
         const assistant = reply();
@@ -250,14 +260,18 @@ export class HttpChat {
     }
     const t2 = performance.now();
     const t1 = firstAt || t2;
+    const generated = usageTokens || tokens;
+    const fresh = promptTokens - (cachedTokens ?? 0);
     return {
-      promptTokens,
+      promptTokens, cachedTokens, hostFallback, finish,
       firstTokenMs: firstAt ? firstAt - t0 : null,
       elapsedMs: t2 - t0,
       committed: turn.length > 1,
-      prefill: promptTokens / Math.max(1e-3, (t1 - t0) / 1e3),
-      tokens: usageTokens || tokens,
-      decode: (usageTokens || tokens) / Math.max(1e-3, (t2 - t1) / 1e3),
+      prefill: fresh / Math.max(1e-3, (t1 - t0) / 1e3),
+      tokens: generated,
+      // The first token already arrived at t1. A one-token reply has
+      // no inter-token interval from which to estimate the decode rate.
+      decode: firstAt ? Math.max(0, generated - 1) / Math.max(1e-3, (t2 - t1) / 1e3) : 0,
       stopped: this.stopped,
     };
   }

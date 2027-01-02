@@ -351,7 +351,9 @@ async function submit(text, index = null) {
       stats.value = st;
       reply.stats = st;
     }
-    props.log(`[prefill ${st.promptTokens} tok at ${st.prefill.toFixed(1)} tok/s | decode ${st.tokens} tok at ${st.decode.toFixed(1)} tok/s]`);
+    const cache = st.cachedTokens == null ? '' : ` (${st.cachedTokens} cached)`;
+    const speed = st.decode ? ` at ${st.decode.toFixed(1)} tok/s` : '';
+    props.log(`[prefill ${st.promptTokens} tok${cache} at ${st.prefill.toFixed(1)} tok/s | decode ${st.tokens} tok${speed}]`);
     if (props.auto) props.log(`[output] ${reply.text.replace(/\n/g, '\\n')}`);
   } catch (e) {
     if (!current()) return;
@@ -498,9 +500,14 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         <h2 id="speed-h">Last reply</h2>
         <dl class="speed">
           <dt>Prompt</dt>
-          <dd>{{ stats.promptTokens }} tokens at {{ stats.prefill.toFixed(0) }} per second</dd>
+          <dd v-if="!native">{{ stats.promptTokens }} tokens at {{ stats.prefill.toFixed(0) }} per second</dd>
+          <dd v-else>{{ stats.promptTokens || '—' }}<template v-if="stats.promptTokens"> tokens<template v-if="stats.cachedTokens != null"> · {{ stats.cachedTokens }} cached</template></template></dd>
+          <template v-if="native && stats.prefill && stats.firstTokenMs != null">
+            <dt>Prefill</dt>
+            <dd title="New prompt tokens divided by time to first token, including upload and network time.">{{ stats.prefill.toFixed(0) }} new tokens/s</dd>
+          </template>
           <dt>Reply</dt>
-          <dd>{{ stats.tokens }} tokens at {{ stats.decode.toFixed(1) }} per second{{ stats.stopped ? ', stopped' : '' }}</dd>
+          <dd>{{ stats.tokens }} {{ stats.tokens === 1 ? 'token' : 'tokens' }}<template v-if="stats.decode"> at {{ stats.decode.toFixed(1) }} per second</template>{{ stats.stopped ? ', stopped' : '' }}</dd>
         </dl>
       </section>
 
@@ -633,10 +640,13 @@ defineExpose({ newConversation, send, draft, messages, useTools });
               </p>
               <p v-if="m.stats" class="metrics">
                 <span v-if="m.stats.stopped">Stopped</span>
+                <span v-else-if="m.stats.finish === 'length'">Token limit reached</span>
+                <span v-if="m.stats.cachedTokens">{{ m.stats.cachedTokens }} of {{ m.stats.promptTokens }} prompt tokens cached</span>
                 <span v-if="m.stats.firstTokenMs != null">First token {{ (m.stats.firstTokenMs / 1000).toFixed(2) }} s</span>
-                <span v-if="m.stats.tokens">{{ m.stats.tokens }} tokens · {{ m.stats.decode.toFixed(1) }} tok/s</span>
+                <span v-if="m.stats.tokens">{{ m.stats.tokens }} {{ m.stats.tokens === 1 ? 'token' : 'tokens' }}<template v-if="m.stats.decode"> · {{ m.stats.decode.toFixed(1) }} tok/s</template></span>
                 <span v-if="m.stats.elapsedMs != null">{{ (m.stats.elapsedMs / 1000).toFixed(2) }} s total</span>
               </p>
+              <p v-if="m.stats?.hostFallback" class="fallback">Part of this reply ran on the CPU because device memory was short. {{ m.stats.hostFallback }}</p>
             </template>
           </article>
         </template>
@@ -712,6 +722,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
 .turn-header .who { margin-right: auto; overflow-wrap: anywhere; }
 .versions { display: flex; align-items: baseline; flex-wrap: wrap; gap: .25rem .8rem; color: var(--muted); font-size: .9rem; }
 .metrics { margin: .6rem 0 0; color: var(--muted); font-size: .82rem; font-variant-numeric: tabular-nums; }
+.fallback { margin: .5rem 0 0; font-size: .9rem; border-left: 3px solid var(--copper); padding-left: .7rem; overflow-wrap: anywhere; }
 .composer { position: relative; }
 .context-count { display: flex; flex-wrap: wrap; align-items: center; gap: 0.2rem 0.8rem; font-size: 0.88rem; }
 .context-count meter { width: 6rem; max-width: 100%; }

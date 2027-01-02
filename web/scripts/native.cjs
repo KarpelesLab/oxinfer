@@ -104,6 +104,10 @@ async function smoke(page, url) {
     switch (pathname) {
       case '/v1/chat/completions':
         if (body.audio) return send({ choices: [{ message: { audio: { ...file('reply', 'audio/wav'), transcript: 'Welcome!' } } }] });
+        if (body.model === 'judge') return route.fulfill(sse([
+          { choices: [{ delta: { content: 'Answer.' }, finish_reason: 'length' }] },
+          { choices: [], usage: { prompt_tokens: 128, prompt_tokens_details: { cached_tokens: 105 }, completion_tokens: 2, host_fallback: 'KV cache' } },
+        ]));
         return route.fulfill(sse([{ choices: [{ delta: { content: 'Answer.' }, finish_reason: 'stop' }] }]));
       case '/v1/audio/transcriptions':
         await holdTranscript;
@@ -303,6 +307,9 @@ async function smoke(page, url) {
   await button('Send').click();
   await button('Stop').waitFor({ state: 'hidden' });
   assert.equal(requests['/v1/chat/completions'].response_format.type, 'json_schema');
+  await page.getByText('105 of 128 prompt tokens cached').waitFor();
+  await page.getByText('Token limit reached').waitFor();
+  await page.getByText(/ran on the CPU.*KV cache/).waitFor();
 
   const original = requests['/v1/chat/completions'];
   assert.deepEqual(original, { ...countBody, max_tokens: 272, stream: true, stream_options: { include_usage: true, progress: true } });

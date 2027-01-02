@@ -210,7 +210,16 @@ for (const stop of [true, false]) {
   let rounds = 0;
   const calls = Array(2).fill({ name: 'test', arguments: '{}' });
   const http = new HttpChat({
-    async chatStream() { return { toolCalls: ++rounds === 1 ? calls : [] }; },
+    async chatStream() {
+      if (++rounds === 1) return {
+        toolCalls: calls, finish: 'tool_calls',
+        usage: { prompt_tokens: 200, prompt_tokens_details: { cached_tokens: 180 }, completion_tokens: 9 },
+      };
+      return {
+        toolCalls: [], finish: 'length',
+        usage: { prompt_tokens: 245, prompt_tokens_details: { cached_tokens: 205 }, host_fallback: 'KV cache', completion_tokens: 12 },
+      };
+    },
   }, 'm');
   const wasm = new WasmChat({
     setTools: noop, setSampling: noop, setNoRepeatNgram: noop,
@@ -233,6 +242,13 @@ for (const stop of [true, false]) {
       onNextReply() { next++; },
     });
     assert.equal(stats.stopped, stop);
+    if (chat === http) {
+      assert.equal(stats.promptTokens, 200);
+      assert.equal(stats.cachedTokens, 180);
+      assert.equal(stats.tokens, stop ? 9 : 21);
+      assert.equal(stats.hostFallback, stop ? '' : 'KV cache');
+      assert.equal(stats.finish, stop ? 'tool_calls' : 'length');
+    }
     assert.equal(rounds, stop ? 1 : 2);
     assert.equal(tools, stop ? 1 : 2);
     assert.equal(next, stop ? 0 : 1);
@@ -244,6 +260,18 @@ for (const stop of [true, false]) {
   assert.equal(http.checkpoint(), 2);
   restore();
   assert.deepEqual(http.messages, history);
+}
+for (const cached of [null, 0, 9, 10, 11, -1, '4']) {
+  const chat = new HttpChat({
+    async chatStream(_, hooks) {
+      hooks.delta({ content: 'OK', reasoning: '' });
+      return { toolCalls: [], usage: { prompt_tokens: 10, prompt_tokens_details: { cached_tokens: cached }, completion_tokens: 1 } };
+    },
+  }, 'm');
+  const stats = await chat.send('hi', {}, { onText: noop });
+  assert.equal(stats.cachedTokens, [0, 9, 10].includes(cached) ? cached : null);
+  assert.equal(stats.prefill, (10 - (stats.cachedTokens ?? 0)) / Math.max(1e-3, stats.firstTokenMs / 1e3));
+  assert.equal(stats.decode, 0);
 }
 // The panorama adapter is part of the registered model, never a request
 // field. Only text and perspective photo inputs set the output dimensions.
