@@ -2,7 +2,9 @@
 rustflags = ["-C", "target-cpu=native"]
 
 [target.aarch64-unknown-linux-gnu]
-rustflags = ["-C", "target-feature=+neon,+dotprod,+fp16,+i8mm"]
+# Keep i8mm optional. Enabling it globally makes Rust's feature check
+# constant true even on SDOT-only CPUs. The SMMLA kernels opt in locally.
+rustflags = ["-C", "target-feature=+neon,+dotprod,+fp16"]
 
 # wasm: simd128 is a compile-time choice (every current engine has it); the threads target also
 # needs a declared maximum for its shared memory (defaults to 1 GiB, too small for most models).
