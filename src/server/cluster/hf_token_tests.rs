@@ -172,3 +172,43 @@ fn a_cleared_token_does_not_come_back() {
         has(&a).as_deref() == Some(OTHER) && has(&b).as_deref() == Some(OTHER)
     });
 }
+
+/// The CivitAI API key goes round a cluster as the Hugging Face token does, beside it: set on
+/// one member it is the other's, in its own store file; cleared on the other, it is cleared on
+/// both; the Hugging Face token is not touched by either.
+#[test]
+fn the_civitai_key_of_a_cluster() {
+    const KEY: &str = "testNotARealCivitaiKeyGGGGGGGG0007";
+    const KEY_PATH: &str = "/v1/settings/civitai-key";
+    let key_of = |n: &Node| n.api.civitai_key.stored();
+    let tmp = super::super::super::keys::tests::TempDir::new("cluster-civitai-key");
+    let (a, b) = (keyed_in(&tmp.0, "a", |_| {}), keyed_in(&tmp.0, "b", |_| {}));
+    b.join(&a);
+    everyone_sees_everyone(&[&a, &b]);
+    set(&a, FAKE);
+    let body = json!({"token": KEY, "validate": false}).to_string();
+    let (status, v) = request_as(a.addr(), "PUT", KEY_PATH, &body, None);
+    assert_eq!(status, 200, "{v}");
+    assert!(!v.to_string().contains(KEY), "{v}");
+    wait_for("b takes the key set on a", || key_of(&b).as_deref() == Some(KEY));
+    wait_for("b wrote it", || {
+        std::fs::read_to_string(b.dir.join("keys/civitai-key.json")).is_ok_and(|t| t.contains(KEY))
+    });
+    wait_for("b has the token too", || has(&b).as_deref() == Some(FAKE));
+    assert!(!std::fs::read_to_string(b.dir.join("keys/hf-token.json")).unwrap().contains(KEY));
+    let (status, s) = request_as(b.addr(), "GET", KEY_PATH, "", None);
+    assert_eq!(status, 200, "{s}");
+    assert_eq!(
+        (&s["stored"]["set"], &s["stored"]["source"], &s["stored"]["hint"]),
+        (&json!(true), &json!("cluster"), &json!("0007")),
+        "{s}"
+    );
+    assert!(!s.to_string().contains(KEY));
+    wait_for("the members say which write only", || {
+        !a.api.cluster.gossip_to(&b.id()).to_string().contains(KEY) && !b.api.cluster.gossip_to(&a.id()).to_string().contains(KEY)
+    });
+    let (status, v) = request_as(b.addr(), "DELETE", KEY_PATH, "", None);
+    assert_eq!(status, 200, "{v}");
+    wait_for("both have no key", || key_of(&a).is_none() && key_of(&b).is_none());
+    assert_eq!((has(&a).as_deref(), has(&b).as_deref()), (Some(FAKE), Some(FAKE)));
+}

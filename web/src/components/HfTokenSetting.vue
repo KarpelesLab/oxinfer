@@ -1,10 +1,43 @@
 <script setup>
-// The Hugging Face token of the server (docs/server.md, "The Hugging Face token"): what its
-// downloads of gated and private repositories are made with, on every member of its cluster.
-// A view of /v1/settings/hf-token, for an admin. The server never answers the token: this
-// page shows whether one is set and its last four characters.
+// A credential the server stores for its downloads, on every member of its cluster: the Hugging
+// Face token (docs/server.md, "The Hugging Face token": gated and private repositories) or, with
+// kind="civitai", the CivitAI API key ("The CivitAI API key": LoRA files CivitAI gives to a
+// logged-in account only). A view of /v1/settings/hf-token or /v1/settings/civitai-key, for an
+// admin. The server never answers the credential: this page shows whether one is set and its
+// last four characters.
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { store, fmtAgo } from '../lib/native.js';
+
+const props = defineProps({ kind: { type: String, default: 'hf' } });
+const KINDS = {
+  hf: {
+    setting: 'hf-token',
+    title: 'Hugging Face token',
+    word: 'token',
+    label: 'Token',
+    env: 'HF_TOKEN',
+    placeholder: 'hf_…',
+    purpose: 'For gated and private repositories: downloads are made with it',
+    after: ' Accept each model’s license on huggingface.co with the token’s account.',
+    knows: 'The hub knows it as',
+    lost: 'Gated and private repositories can no longer be downloaded',
+    how: 'A read token from huggingface.co/settings/tokens is enough. The server asks the hub whose it is',
+  },
+  civitai: {
+    setting: 'civitai-key',
+    title: 'CivitAI API key',
+    word: 'key',
+    label: 'Key',
+    env: 'CIVITAI_TOKEN',
+    placeholder: '',
+    purpose: 'For LoRA files named civitai:MODEL@VERSION that CivitAI gives to a logged-in account only: downloads are made with it',
+    after: '',
+    knows: 'CivitAI knows it as',
+    lost: 'Files CivitAI gives to a logged-in account only can no longer be downloaded',
+    how: 'Create an API key at civitai.com/user/account. The server asks CivitAI whose it is',
+  },
+};
+const k = KINDS[props.kind] || KINDS.hf;
 
 const state = ref(null);
 // The server has no such setting (an older release): nothing is shown.
@@ -24,7 +57,7 @@ const plain = computed(() => location.protocol !== 'https:' && !['localhost', '1
 async function load() {
   if (document.hidden || absent.value) return;
   try {
-    state.value = await store.api.hfToken();
+    state.value = await store.api.credential(k.setting);
   } catch (e) {
     if (e.status === 404) absent.value = true;
     else if (!state.value) error.value = `The setting could not be read (${e.message}).`;
@@ -32,7 +65,7 @@ async function load() {
 }
 
 function said(v) {
-  if (v.validated && v.stored?.account) return `Saved. The hub knows it as ${v.stored.account}.`;
+  if (v.validated && v.stored?.account) return `Saved. ${k.knows} ${v.stored.account}.`;
   return v.note ? `Saved, ${v.note}.` : 'Saved.';
 }
 
@@ -43,7 +76,7 @@ async function save() {
   error.value = '';
   notice.value = '';
   try {
-    state.value = await store.api.setHfToken(t);
+    state.value = await store.api.setCredential(k.setting, t);
     token.value = '';
     notice.value = said(state.value);
   } catch (e) {
@@ -55,12 +88,12 @@ async function save() {
 
 async function clear() {
   const where = others.value ? 'this server and every other member of the cluster' : 'this server';
-  if (!window.confirm(`Clear the Hugging Face token? Gated and private repositories can no longer be downloaded by ${where}.`)) return;
+  if (!window.confirm(`Clear the ${k.title}? ${k.lost} by ${where}.`)) return;
   busy.value = 'clear';
   error.value = '';
   notice.value = '';
   try {
-    state.value = await store.api.clearHfToken();
+    state.value = await store.api.clearCredential(k.setting);
     notice.value = 'Cleared.';
   } catch (e) {
     error.value = e.message;
@@ -85,9 +118,9 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section v-if="!absent" class="hf" aria-labelledby="hf-h">
-    <h2 id="hf-h">Hugging Face token</h2>
-    <p class="hint">For gated and private repositories: downloads are made with it{{ others ? `, on this server and the ${others} other member${others === 1 ? '' : 's'} of the cluster` : '' }}. Accept each model's license on huggingface.co with the token's account.</p>
+  <section v-if="!absent" class="hf" :aria-labelledby="`${k.setting}-h`">
+    <h2 :id="`${k.setting}-h`">{{ k.title }}</h2>
+    <p class="hint">{{ k.purpose }}{{ others ? `, on this server and the ${others} other member${others === 1 ? '' : 's'} of the cluster` : '' }}.{{ k.after }}</p>
 
     <p v-if="state" class="state" role="status">
       <template v-if="stored.set">
@@ -101,11 +134,11 @@ onUnmounted(() => {
         <span v-if="stored.updated" class="when"> cleared {{ fmtAgo(stored.updated) }}</span>
       </template>
     </p>
-    <p v-if="state?.env" class="hint warn-text">This member uses its own <span class="mono">HF_TOKEN</span> from the environment<span v-if="state.hint"> (ends in <span class="mono">{{ state.hint }}</span>)</span>, which goes before the token set here{{ others ? '; the other members use the one set here' : '' }}.</p>
-    <p v-if="state && !state.downloads" class="hint">This server was built without the hub client: it keeps the token for the cluster and downloads nothing itself.</p>
+    <p v-if="state?.env" class="hint warn-text">This member uses its own <span class="mono">{{ k.env }}</span> from the environment<span v-if="state.hint"> (ends in <span class="mono">{{ state.hint }}</span>)</span>, which goes before the {{ k.word }} set here{{ others ? '; the other members use the one set here' : '' }}.</p>
+    <p v-if="state && !state.downloads" class="hint">This server was built without the hub client: it keeps the {{ k.word }} for the cluster and downloads nothing itself.</p>
 
     <form @submit.prevent="save">
-      <label class="block">{{ stored.set ? 'Replace it' : 'Token' }}<input v-model="token" class="field" type="password" maxlength="512" placeholder="hf_…" spellcheck="false" autocomplete="off" autocapitalize="off" :disabled="readOnly" /></label>
+      <label class="block">{{ stored.set ? 'Replace it' : k.label }}<input v-model="token" class="field" type="password" maxlength="512" :placeholder="k.placeholder" spellcheck="false" autocomplete="off" autocapitalize="off" :disabled="readOnly" /></label>
       <div class="acts">
         <button type="submit" class="primary" :disabled="readOnly || !token.trim() || busy === 'save'">{{ busy === 'save' ? 'Checking…' : 'Save' }}</button>
         <button v-if="stored.set" type="button" class="quiet" :disabled="readOnly || busy === 'clear'" @click="clear">{{ busy === 'clear' ? 'Clearing…' : 'Clear' }}</button>
@@ -113,8 +146,8 @@ onUnmounted(() => {
     </form>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <p v-else-if="notice" class="hint" role="status">{{ notice }}</p>
-    <p v-if="plain" class="hint warn-text">This page is not on HTTPS: a token typed here crosses the network unencrypted on its way to the server.</p>
-    <p class="hint">A read token from huggingface.co/settings/tokens is enough. The server asks the hub whose it is, then stores it in a file only its user can read; it is never shown again{{ others ? ', and travels between the members only over the cluster’s own encrypted links' : '' }}.</p>
+    <p v-if="plain" class="hint warn-text">This page is not on HTTPS: a {{ k.word }} typed here crosses the network unencrypted on its way to the server.</p>
+    <p class="hint">{{ k.how }}, then stores it in a file only its user can read; it is never shown again{{ others ? ', and travels between the members only over the cluster’s own encrypted links' : '' }}.</p>
   </section>
 </template>
 

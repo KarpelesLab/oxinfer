@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod audit;
+mod civitai;
 mod integrity;
 mod lock;
 mod net;
@@ -143,6 +144,13 @@ pub fn resolve_for(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral
     }
     if let Some(model) = crate::gguf::local_model(p)? {
         return Ok(model);
+    }
+    if civitai::parse(spec).is_some() {
+        bail!(
+            "{spec}: a CivitAI file is a LoRA here (--lora {spec}). A CivitAI checkpoint is a single file, which the Stable \
+             Diffusion loader does not read: use a diffusers conversion of it from Hugging Face (docs/stable-diffusion.md, \
+             \"Community checkpoints\")"
+        );
     }
     if crate::groova::is_repo(spec) {
         bail!("{}", crate::groova::STATUS);
@@ -260,6 +268,10 @@ pub fn resolve_file(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     let p = Path::new(spec);
     if p.is_file() {
         return Ok(p.to_path_buf());
+    }
+    // A file of CivitAI (`civitai:MODEL[@VERSION]`, an AIR, a page URL).
+    if let Some(r) = civitai::parse(spec) {
+        return civitai::resolve(spec, r, cache_dir);
     }
     if let Some((repo, quant)) = spec.split_once(':')
         && repo.split('/').count() == 2
@@ -1432,6 +1444,9 @@ fn url_path(s: &str) -> String {
     out
 }
 
+pub use civitai::{check_key as check_civitai_key, env_key as civitai_env_key, set_stored_key as set_stored_civitai_key};
+#[cfg(test)]
+pub(crate) use civitai::{with_host as with_civitai_host, with_server as with_civitai_server};
 #[cfg(test)]
 pub(crate) use token::{TEST_LOCK as TOKEN_TEST_LOCK, testing as token_testing, with_endpoint};
 pub use token::{TokenCheck, check_token, env_token, set_stored_token};
@@ -2760,7 +2775,8 @@ fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &S
     // One download from `url`, checked: an error that is `not_the_content` when what came does
     // not have the sum, and nothing of it is then kept.
     let download = |url: &str| -> Result<rsurl::DownloadOutcome> {
-        let request = net::request(&cfg, url, cfg.is_hf(url))?;
+        // (The token of a hub goes to that hub alone; a redirect to another host gets none.)
+        let request = civitai::authorize(net::request(&cfg, url, cfg.is_hf(url))?, url);
         match sum {
             // rsurl checks a SHA-256 itself; any other sum is checked here, on a download made
             // beside the lock file (the one place of this folder that is not the repository's)
@@ -2807,6 +2823,14 @@ fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &S
         out = download(from);
     }
     let out = out.map_err(|e| match e.downcast_ref::<rsurl::Error>() {
+        Some(rsurl::Error::Status {
+            code: code @ (401 | 403), ..
+        }) if civitai::denied("", from, *code).is_some() => {
+            anyhow!(
+                "download {}",
+                civitai::denied(&format!("{repo}/{name}"), from, *code).unwrap_or_default()
+            )
+        }
         // The hub lists a gated repository to anyone and refuses its files.
         Some(rsurl::Error::Status {
             code: code @ (401 | 403), ..

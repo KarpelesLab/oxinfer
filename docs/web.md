@@ -560,6 +560,10 @@ this member uses its own. The page warns when it is not on HTTPS and not on this
 since the token typed there crosses the network unencrypted. The fields are disabled on a
 read-only server, and the section is absent on a server of a release without the setting.
 
+*CivitAI API key*, under it, is the same panel for the server's
+[CivitAI API key](server.md#the-civitai-api-key) (`/v1/settings/civitai-key`): the key LoRA
+files named `civitai:MODEL@VERSION` are downloaded with when CivitAI wants a login.
+
 User keys can access Connect apps and the inference views for available
 models. The server restricts model and client configuration changes to
 administrators. The user interface hides the catalog, load and unload

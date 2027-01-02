@@ -2766,6 +2766,8 @@ impl Cluster {
         if let Some(api) = self.api() {
             v["keys"] = api.keys.gossip_for(to);
             v["hf_token"] = api.hf_token.gossip_for(to);
+            // (The CivitAI API key, by the same rules.)
+            v["civitai_key"] = api.civitai_key.gossip_for(to);
         }
         v
     }
@@ -2800,6 +2802,9 @@ impl Cluster {
         // The Hugging Face token: the newest write is every member's.
         if let (Some(t), Some(api)) = (v.get("hf_token"), self.api()) {
             api.hf_token.merge(from, t);
+        }
+        if let (Some(t), Some(api)) = (v.get("civitai_key"), self.api()) {
+            api.civitai_key.merge(from, t);
         }
         // The member says whether it can dial this node (in its answer to this node's poll):
         // when it cannot, this node keeps reverse links open to it.

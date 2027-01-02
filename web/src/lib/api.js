@@ -246,16 +246,17 @@ export class HttpApi {
   revokeKey(key) {
     return this.post('v1/keys/revoke', { key });
   }
-  /// The Hugging Face token's state (GET /v1/settings/hf-token): never the token.
-  hfToken() {
-    return this.get('v1/settings/hf-token');
+  /// A stored credential's state (GET /v1/settings/hf-token or /v1/settings/civitai-key): never
+  /// the credential. `name` is 'hf-token' or 'civitai-key'.
+  credential(name) {
+    return this.get(`v1/settings/${name}`);
   }
-  /// Sets the token, for every member of the cluster: the state, with what the hub said of it.
-  async setHfToken(token) {
-    return (await this.raw('v1/settings/hf-token', { method: 'PUT', json: { token } })).json();
+  /// Sets it, for every member of the cluster: the state, with what its service said of it.
+  async setCredential(name, token) {
+    return (await this.raw(`v1/settings/${name}`, { method: 'PUT', json: { token } })).json();
   }
-  async clearHfToken() {
-    return (await this.raw('v1/settings/hf-token', { method: 'DELETE' })).json();
+  async clearCredential(name) {
+    return (await this.raw(`v1/settings/${name}`, { method: 'DELETE' })).json();
   }
   /// The status page: requests in flight, models, resources, prompt caches.
   activity(signal) {

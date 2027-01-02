@@ -74,7 +74,7 @@ fn the_store_keeps_the_token_and_its_clearing() {
     assert_eq!(t.status()["stored"]["set"], json!(false));
 
     t.write(Some(FAKE.into()), Some("somebody".into()), "a test").unwrap();
-    let file = store_file(&dir);
+    let file = store_file(&HF, &dir);
     #[cfg(unix)]
     assert_eq!((mode(&dir), mode(&file)), (0o700, 0o600));
     let names: Vec<String> = std::fs::read_dir(&dir)
@@ -130,7 +130,7 @@ fn the_store_keeps_the_token_and_its_clearing() {
 
     // A file that is not a store: said without its text, and replaced by the next write.
     std::fs::write(&file, format!("not json {FAKE}")).unwrap();
-    let e = format!("{:#}", read_store(&file).unwrap_err());
+    let e = format!("{:#}", read_store(&HF, &file).unwrap_err());
     assert!(e.contains("not a store") && !e.contains(FAKE), "{e}");
     let broken = HfToken::open(Some(dir.clone()), false);
     assert_eq!(broken.stored(), None);
@@ -492,4 +492,92 @@ fn downloads_are_made_with_the_stored_token() {
         assert!(auth.is_none());
     }
     crate::hf::set_stored_token(None);
+}
+
+const CIVITAI_PATH: &str = "/v1/settings/civitai-key";
+const CIVITAI_FAKE: &str = "testNotARealCivitaiKeyEEEEEEEE0005";
+
+/// The CivitAI API key is a setting of its own, by the rules of the Hugging Face token: its
+/// endpoint, its store file, CivitAI asked whose it is, a refusal that stores nothing; neither
+/// setting shows in the other.
+#[cfg(feature = "hf")]
+#[test]
+fn the_civitai_key_is_a_setting_of_its_own() {
+    use crate::hf::token_testing::{authorization, hub};
+    let tmp = TempDir::new("civitai-key");
+    let a = api(&format!("keys_dir={}", tmp.0.display()));
+    let body = json!({"token": CIVITAI_FAKE}).to_string();
+
+    let (url, heads) = hub("200 OK", r#"{"id":12,"username":"somebody"}"#);
+    let (status, v) = crate::hf::with_civitai_host(&url, None, || call(&a, "PUT", CIVITAI_PATH, &body, None));
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        (&v["validated"], &v["stored"]["account"], &v["stored"]["set"], &v["stored"]["hint"]),
+        (&json!(true), &json!("somebody"), &json!(true), &json!("0005")),
+        "{v}"
+    );
+    assert!(!v.to_string().contains(CIVITAI_FAKE), "{v}");
+    let head = heads.lock().unwrap().pop().unwrap();
+    assert!(head.starts_with("GET /api/v1/me "), "{head}");
+    assert_eq!(authorization(&head), Some(format!("Bearer {CIVITAI_FAKE}")));
+    assert_eq!(a.civitai_key.stored().as_deref(), Some(CIVITAI_FAKE));
+    assert_eq!(a.hf_token.stored(), None);
+    assert_eq!(call(&a, "GET", PATH, "", None).1["stored"]["set"], json!(false));
+    let file = tmp.0.join("civitai-key.json");
+    assert!(std::fs::read_to_string(&file).unwrap().contains(CIVITAI_FAKE));
+    #[cfg(unix)]
+    assert_eq!(mode(&file), 0o600);
+    assert!(!tmp.0.join("hf-token.json").exists());
+    // A server that starts on the store has it.
+    let again = HfToken::open_for(&CIVITAI, Some(tmp.0.clone()), false);
+    assert_eq!(again.stored().as_deref(), Some(CIVITAI_FAKE));
+
+    // Refused by CivitAI: not stored, and said as CivitAI's.
+    let (url, _) = hub("401 Unauthorized", r#"{"error":"Unauthorized"}"#);
+    let other = json!({"token": "testNotARealCivitaiKeyFFFFFFFF0006"}).to_string();
+    let (status, v) = crate::hf::with_civitai_host(&url, None, || call(&a, "PUT", CIVITAI_PATH, &other, None));
+    assert_eq!((status, code(&v)), (400, "civitai_key_refused"), "{v}");
+    let said = v.to_string();
+    assert!(
+        said.contains("CivitAI refuses this key") && said.contains("civitai.com/user/account"),
+        "{v}"
+    );
+    assert_eq!(a.civitai_key.stored().as_deref(), Some(CIVITAI_FAKE));
+
+    assert_eq!(call(&a, "DELETE", CIVITAI_PATH, "", None).0, 200);
+    assert_eq!(a.civitai_key.stored(), None);
+    assert_eq!(call(&a, "GET", CIVITAI_PATH, "", None).1["stored"]["set"], json!(false));
+}
+
+/// A file of CivitAI is asked for with the key the server stores, and a refusal says where the
+/// key is set.
+#[cfg(feature = "hf")]
+#[test]
+fn civitai_files_are_asked_for_with_the_stored_key() {
+    use crate::hf::token_testing::{authorization, hub};
+    let tmp = TempDir::new("civitai-key-downloads");
+    let a = api("");
+    a.civitai_key.installs();
+    let (url, heads) = hub("401 Unauthorized", r#"{"error":"Unauthorized"}"#);
+    let ask = || {
+        let e = crate::hf::with_civitai_server(&url, || crate::hf::resolve_file("civitai:@9", Some(&tmp.0)).unwrap_err());
+        (format!("{e:#}"), authorization(&heads.lock().unwrap().pop().unwrap()))
+    };
+    let env = crate::hf::civitai_env_key().is_some();
+    let (e, auth) = ask();
+    assert!(e.contains("/v1/settings/civitai-key") && e.contains("Server > API keys"), "{e}");
+    if !env {
+        assert!(auth.is_none() && e.contains("no API key was sent"), "{e}");
+    }
+    assert_eq!(call(&a, "PUT", CIVITAI_PATH, &unchecked(CIVITAI_FAKE), None).0, 200);
+    let (e, auth) = ask();
+    assert!(e.contains("an API key was sent") && !e.contains(CIVITAI_FAKE), "{e}");
+    if !env {
+        assert_eq!(auth, Some(format!("Bearer {CIVITAI_FAKE}")));
+    }
+    assert_eq!(call(&a, "DELETE", CIVITAI_PATH, "", None).0, 200);
+    if !env {
+        assert!(ask().1.is_none());
+    }
+    crate::hf::set_stored_civitai_key(None);
 }

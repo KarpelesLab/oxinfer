@@ -1754,6 +1754,12 @@ on its old store), and by hand on three servers of one machine
 ([The Hugging Face token](server.md#the-hugging-face-token)). Not checked: two real machines,
 members whose clocks differ, a partition that heals.
 
+The [CivitAI API key](server.md#the-civitai-api-key) (`/v1/settings/civitai-key`, for LoRA files
+named `civitai:MODEL@VERSION`) goes round the cluster by the same exchange, as a record of its
+own beside the token's (`civitai_key` next to `hf_token` in what the members tell one another):
+the newest write of each is every member's, and clearing one leaves the other
+(`the_civitai_key_of_a_cluster`, members of one process).
+
 ### Versions and updates
 
 Every member says its oxinfer version and the range of cluster protocol versions it speaks

@@ -3084,6 +3084,45 @@ redirect to another host (the HTTP client drops `Authorization` there: read from
 source), Windows and macOS, two servers on one keys directory, a build without the `hf`
 feature beyond compiling.
 
+### The CivitAI API key
+
+LoRA files can be named by their CivitAI model and version
+([`--lora civitai:MODEL@VERSION`](stable-diffusion.md#loras-from-civitai)), and CivitAI gives
+many of them to a logged-in account only. The account's API key (civitai.com/user/account,
+*API Keys*) is a second setting of the same kind as the [Hugging Face token](#the-hugging-face-token),
+with the same rules throughout: an admin sets it while the server runs, in the web GUI
+(Server, API keys, *CivitAI API key*) or over HTTP, and every member of a
+[cluster](cluster.md#the-hugging-face-token-in-a-cluster) gets it.
+
+| Endpoint | |
+|---|---|
+| `GET /v1/settings/civitai-key` | the state, never the key: the same fields as `/v1/settings/hf-token` |
+| `PUT /v1/settings/civitai-key` | `{"token": "...", "validate": true}`: asks CivitAI whose the key is, stores it, tells the cluster. `POST` does the same |
+| `DELETE /v1/settings/civitai-key` | clears it, on every member |
+
+```sh
+curl -s -X PUT localhost:8080/v1/settings/civitai-key -H 'Content-Type: application/json' \
+  -d '{"token": "..."}'
+```
+
+What differs from the Hugging Face token:
+
+- The environment's key, which goes first on the member that has it, is `CIVITAI_TOKEN` (else
+  `CIVITAI_API_TOKEN`, else `CIVITAI_API_KEY`). A command line without a server has that one
+  only.
+- `validate` sends `GET /api/v1/me` to civitai.com with the key. A 401 or 403 is a `400` with
+  the code `civitai_key_refused`, and nothing is stored.
+- The store is `civitai-key.json`, beside `hf-token.json`; the log says `[civitai key: set
+  (ends in ...), by ...]`.
+- The key is sent to civitai.com only: a download there is a redirect to a signed URL of a
+  storage host, which gets no header of the server's.
+- A refused download (401, 403) says whether a key was sent and where one is set.
+
+Tested against local servers standing in for CivitAI (`server::hf_token::tests`,
+`server::cluster::tests::hf_token`, `hf::offline_tests`): no test and no run here had a real
+CivitAI key, so a `PUT` with `validate` and a download that needs a login were not made against
+civitai.com itself.
+
 ### Inference over homomorphic encryption (experimental)
 
 A server built with the `fhe` cargo feature and started with `--fhe` also serves `/v1/fhe`: a

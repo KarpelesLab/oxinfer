@@ -163,6 +163,7 @@ onUnmounted(() => {
       </section>
 
       <HfTokenSetting class="block-section" />
+      <HfTokenSetting kind="civitai" class="block-section" />
 
       <section v-if="revoked.length" class="block-section" aria-labelledby="ky-revoked-h">
         <h2 id="ky-revoked-h">Revoked <span class="count">{{ revoked.length }}</span></h2>

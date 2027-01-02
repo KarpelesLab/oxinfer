@@ -1201,3 +1201,115 @@ fn heretic_pipeline_composes_gguf_pair_with_base_transformer() {
     assert_eq!(hits.load(Ordering::SeqCst), before);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A CivitAI file: the version is looked up, its file fetched through the redirect to a storage
+/// host and checked; the account's key goes to CivitAI's host and not to the storage host; a
+/// version in the cache is served without a request, and a model named alone falls back to the
+/// cache's newest version when CivitAI does not answer.
+#[test]
+fn a_civitai_file_is_fetched_with_the_accounts_key_and_kept() {
+    let body: &'static [u8] = b"\x02\0\0\0\0\0\0\0{}a LoRA, as far as this test goes";
+    let sha = integrity::sum_of_bytes(body, &Sum::Sha256([0; 32])).hex().to_uppercase();
+    let keyed_blob = Arc::new(AtomicUsize::new(0));
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (keyed, is_down) = (keyed_blob.clone(), down.clone());
+    let (at, hits) = serve(move |head, s| {
+        let lower = head.to_ascii_lowercase();
+        let host = lower
+            .lines()
+            .find_map(|l| l.strip_prefix("host: "))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let port = host.rsplit_once(':').map_or("", |(_, p)| p).to_string();
+        let key = lower.contains("authorization: bearer key-1");
+        let version = |id: u64| {
+            serde_json::json!({
+                "id": id, "modelId": 7, "name": "v2", "baseModel": "SDXL 1.0", "trainedWords": ["ink"],
+                "model": {"name": "Ink", "type": "LORA"},
+                "files": [{"name": "ink.safetensors", "type": "Model", "primary": true, "hashes": {"SHA256": sha},
+                           "downloadUrl": format!("http://{host}/api/download/models/{id}")}]
+            })
+        };
+        if is_down.load(Ordering::SeqCst) {
+            return reply(s, "503 Service Unavailable", "", b"{}");
+        }
+        match path_of(head) {
+            "/api/v1/models/7" => {
+                let j = serde_json::json!({"name": "Ink", "type": "LORA", "modelVersions": [version(9), version(8)]});
+                reply(s, "200 OK", "", j.to_string().as_bytes())
+            }
+            "/api/v1/model-versions/9" => reply(s, "200 OK", "", version(9).to_string().as_bytes()),
+            "/api/v1/model-versions/8" => reply(s, "200 OK", "", version(8).to_string().as_bytes()),
+            "/api/download/models/9" | "/api/download/models/8" if !key => reply(s, "401 Unauthorized", "", b"{}"),
+            // The storage host: another name of this server.
+            "/api/download/models/9" | "/api/download/models/8" => reply(
+                s,
+                "307 Temporary Redirect",
+                &format!("Location: http://localhost:{port}/blob\r\n"),
+                b"",
+            ),
+            "/blob" => {
+                if lower.contains("authorization:") {
+                    keyed.fetch_add(1, Ordering::SeqCst);
+                }
+                reply(s, "200 OK", "", body)
+            }
+            _ => reply(s, "404 Not Found", "", b"{}"),
+        }
+    });
+    let (root, dir) = cache("civitai", "civitai/7");
+    let host = format!("http://{at}");
+    net::with_cfg(cfg_of(at), || {
+        // Without a key: what to do about it.
+        civitai::with_host(&host, None, || {
+            let e = format!("{:#}", resolve_file("civitai:7@9", Some(&root)).unwrap_err());
+            assert!(
+                e.contains("CIVITAI_TOKEN") && e.contains("logged-in") && e.contains("civitai-key"),
+                "{e}"
+            );
+            assert!(!dir.join("9/ink.safetensors").exists());
+        });
+        civitai::with_host(&host, Some("key-1"), || {
+            let p = resolve_file("civitai:7@9", Some(&root)).unwrap();
+            assert_eq!(p, dir.join("9/ink.safetensors"));
+            assert_eq!(std::fs::read(&p).unwrap(), body);
+            assert_eq!(keyed_blob.load(Ordering::SeqCst), 0, "the key went to the storage host");
+            assert!(dir.join("9/civitai.json").is_file());
+            // In the cache: no request, by any of its names.
+            let before = hits.load(Ordering::SeqCst);
+            for spec in ["civitai:7@9", "civitai:@9", "urn:air:sdxl:lora:civitai:7@9", &format!("{host}/x")] {
+                if let Some(r) = civitai::parse(spec) {
+                    assert_eq!(civitai::resolve(spec, r, Some(&root)).unwrap(), p, "{spec}");
+                }
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), before);
+            // The model alone is its newest version, which is asked for; an older one is its own.
+            assert_eq!(resolve_file("civitai:7", Some(&root)).unwrap(), p);
+            assert!(hits.load(Ordering::SeqCst) > before);
+            assert_eq!(resolve_file("civitai:7@8", Some(&root)).unwrap(), dir.join("8/ink.safetensors"));
+            // A version of another model than the one named.
+            let e = format!("{:#}", resolve_file("civitai:6@9", Some(&root)).unwrap_err());
+            assert!(e.contains("of model 7"), "{e}");
+            // CivitAI does not answer: the newest version of the cache; one it lacks is an error.
+            down.store(true, Ordering::SeqCst);
+            assert_eq!(resolve_file("civitai:7", Some(&root)).unwrap(), p);
+            assert!(resolve_file("civitai:7@5", Some(&root)).is_err());
+        });
+        down.store(false, Ordering::SeqCst);
+        std::fs::remove_dir_all(dir.join("8")).unwrap();
+    });
+    // Offline: the cache alone.
+    let mut c = cfg_of(at);
+    c.offline = true;
+    net::with_cfg(c, || {
+        civitai::with_host(&host, Some("key-1"), || {
+            assert_eq!(resolve_file("civitai:7", Some(&root)).unwrap(), dir.join("9/ink.safetensors"));
+            let e = format!("{:#}", resolve_file("civitai:7@8", Some(&root)).unwrap_err());
+            assert!(e.contains("offline") && e.contains("not in the cache"), "{e}");
+        });
+    });
+    // A model is not a file of CivitAI.
+    let e = format!("{:#}", resolve("civitai:7", Some(&root)).unwrap_err());
+    assert!(e.contains("--lora civitai:7"), "{e}");
+}

@@ -431,6 +431,53 @@ model bit for bit. In the library, `sd::Pipeline::load_with_loras(dir, &[LoraSpe
 report)` does the same (`examples/sd_lora.rs`); in the browser build, `web_sd_load` takes the
 LoRA files (`sdLoad(dir, [{ path, scale }])` in `oxinfer.js`).
 
+### LoRAs from CivitAI
+
+A LoRA can be named by where it is on CivitAI instead of a file, wherever a LoRA file is taken
+(`--lora`, a server's `lora=` and `lora.ID=`, `LoraSpec`, the FLUX, Moss Image and Qwen-Image
+pipelines' `--lora` too):
+
+```sh
+# a version of a model (the two numbers of its page's URL), at strength 0.9
+oxinfer --model frankjoshua/albedobaseXL_v21 --lora civitai:120096@135931:0.9 \
+    -p "pixel art, a lighthouse on a cliff at sunset" -o lighthouse.png
+# the model's newest version; its page's URL; its AIR
+oxinfer --model ... --lora civitai:120096
+oxinfer --model ... --lora 'https://civitai.com/models/120096?modelVersionId=135931'
+oxinfer --model ... --lora urn:air:sdxl:lora:civitai:120096@135931
+```
+
+The version is looked up with CivitAI's API, its primary safetensors file is fetched into the
+cache (`civitai--MODEL/VERSION/`) and checked against the SHA-256 CivitAI lists, and a line
+says what it is: its name, its kind and base model, and the trigger words its author gives,
+which go in the prompt (`[civitai:120096@135931: Pixel Art XL (v1.1), LORA for SDXL 1.0]`,
+with `; trigger words: ...` when there are any). A version that is in the cache is used without asking
+again, offline too; a model named without a version means its newest one, so CivitAI is asked
+each time and the cache's newest stands in when it does not answer. Pickle files (`.pt`,
+`.ckpt`) are never fetched, and a version its author offers for on-site generation only is
+refused with that reason.
+
+**The API key.** CivitAI gives many files to a logged-in account only (HTTP 401 without one).
+Create an API key at civitai.com/user/account and set `CIVITAI_TOKEN`; on a server an admin
+sets it once for every member of the cluster
+([The CivitAI API key](server.md#the-civitai-api-key)). The key is sent to civitai.com and to
+no other host.
+
+**What loads.** The file formats are the ones above: kohya / A1111 LoRA and LoCon, DoRA,
+LyCORIS LoHa and LoKr, for SD 1.x, 2.x and SDXL (which covers Illustrious, NoobAI and Pony
+LoRAs: they are SDXL). The LoRA must be for the base model's family: an SDXL LoRA on an SD 1.5
+checkpoint matches no layer and is an error. Textual inversions (embeddings), and checkpoints,
+which CivitAI has as single files, are not read from there: see
+[Community checkpoints](#community-checkpoints) for the latter.
+
+Checked against a local server standing in for CivitAI (`hf::offline_tests`, `hf::civitai`):
+the forms above, the choice of file, the redirect, the checksum, the key going to CivitAI's
+host alone, the cache. Against civitai.com itself (January 2, 2027): Pixel Art XL, which needs
+no login, fetched with its SHA-256 verified and merged into `frankjoshua/albedobaseXL_v13`
+(722 UNet modules, a 1024x1024 image in 20 steps on CUDA), and a file that needs a login
+refused with the message that says where the key is set. No run here had a CivitAI key: a
+download made with one was checked against the local server only.
+
 ### Generating a batch
 
 Call `Pipeline::generate_batch(&params, edit, count, progress)` to share the

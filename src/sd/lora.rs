@@ -49,6 +49,7 @@ impl LoraSpec {
     pub fn parse(s: &str) -> Result<Self> {
         if let Some((p, v)) = s.rsplit_once(':')
             && !p.is_empty()
+            && !civitai_id(p, v)
             && let Ok(scale) = v.parse::<f32>()
         {
             return Ok(Self {
@@ -64,6 +65,13 @@ impl LoraSpec {
             scale: 1.0,
         })
     }
+}
+
+/// Whether the `:N` that ends a `FILE[:SCALE]` argument is the id of a CivitAI model
+/// (`civitai:N`, an AIR ending in `:civitai:N`) and not a scale.
+fn civitai_id(file: &str, number: &str) -> bool {
+    let f = file.to_ascii_lowercase();
+    number.bytes().all(|b| b.is_ascii_digit()) && (f == "civitai" || (f.starts_with("urn:air:") && f.ends_with(":civitai")))
 }
 
 /// The model a LoRA module patches.
@@ -936,6 +944,18 @@ mod tests {
         let s = LoraSpec::parse("a/b.safetensors:0.8").unwrap();
         assert_eq!((s.path, s.scale), (PathBuf::from("a/b.safetensors"), 0.8));
         assert_eq!(LoraSpec::parse("org/repo/x.safetensors").unwrap().scale, 1.0);
+        // A CivitAI model's id is not a scale; a scale follows it as it follows a path.
+        for (spec, file, scale) in [
+            ("civitai:123", "civitai:123", 1.0),
+            ("civitai:123:0.8", "civitai:123", 0.8),
+            ("civitai:123@456:2", "civitai:123@456", 2.0),
+            ("urn:air:sdxl:lora:civitai:123", "urn:air:sdxl:lora:civitai:123", 1.0),
+            ("urn:air:sdxl:lora:civitai:123@456:0.5", "urn:air:sdxl:lora:civitai:123@456", 0.5),
+            ("styles/civitai:2", "styles/civitai", 2.0),
+        ] {
+            let s = LoraSpec::parse(spec).unwrap();
+            assert_eq!((s.path, s.scale), (PathBuf::from(file), scale), "{spec}");
+        }
         assert_eq!(
             LoraSpec::parse("C:\\x.safetensors").unwrap().path,
             PathBuf::from("C:\\x.safetensors")

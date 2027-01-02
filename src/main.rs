@@ -620,7 +620,8 @@ fn usage() -> ! {
          \x20                      (\"a\", \"b\").blend(0.7, 0.3), .and(); long prompts in 77-token chunks)\n\
          \x20                      or compel-truncate (compel's syntax, 77 tokens)\n\
          \x20 --lora FILE[:SCALE]  merge a LoRA (kohya or diffusers safetensors; repeatable; scale 1);\n\
-         \x20                      FILE may be org/repo/file.safetensors on Hugging Face\n\
+         \x20                      FILE may be org/repo/file.safetensors on Hugging Face, or\n\
+         \x20                      civitai:MODEL[@VERSION] / a civitai.com URL (CIVITAI_TOKEN)\n\
          \x20 --init-image FILE    edit this image (PNG/JPEG/WebP/...; --image works too): with an\n\
          \x20                      InstructPix2Pix model (timbrooks/instruct-pix2pix) the prompt is an\n\
          \x20                      instruction (\"make it snowy\"); otherwise image-to-image\n\

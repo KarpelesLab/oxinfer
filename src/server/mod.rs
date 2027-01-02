@@ -1279,6 +1279,8 @@ pub struct Api {
     keys: keys::Keys,
     /// The Hugging Face token an admin set ([`hf_token`]), stored beside the keys.
     hf_token: hf_token::HfToken,
+    /// The CivitAI API key an admin set, stored and shared as the Hugging Face token is.
+    civitai_key: hf_token::HfToken,
     /// The TLS of the listeners serving this API, once there are some ([`http::start`]).
     tls: std::sync::OnceLock<Arc<tls::Tls>>,
     /// For the tests: where this server's requests stop ([`watch::Hang`]).
@@ -1361,9 +1363,11 @@ impl Api {
             bail!("this build has no FHE support (it is experimental: build with the `fhe` cargo feature)");
         }
         let hf_token = hf_token::HfToken::open(opts.keys_dir.clone(), opts.log);
+        let civitai_key = hf_token::HfToken::open_for(&hf_token::CIVITAI, opts.keys_dir.clone(), opts.log);
         let api = Arc::new(Api {
             keys,
             hf_token,
+            civitai_key,
             #[cfg(feature = "fhe")]
             fhe: opts
                 .fhe
@@ -1415,7 +1419,8 @@ impl Api {
                 if api.keys.reload() {
                     api.tell_keys();
                 }
-                if api.hf_token.reload() {
+                // (Both are looked at: `|`, not `||`.)
+                if api.hf_token.reload() | api.civitai_key.reload() {
                     api.peers.nudge();
                 }
             }

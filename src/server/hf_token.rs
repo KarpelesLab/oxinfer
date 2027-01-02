@@ -30,6 +30,11 @@
 //!
 //! The token is in no answer, no log line and no error: the answers have [`hint`], the log has
 //! "set" or "cleared" with it.
+//!
+//! The CivitAI API key ([`CIVITAI`]: docs/server.md, "The CivitAI API key") is a second setting
+//! of the same kind, with the same rules: `/v1/settings/civitai-key`, `civitai-key.json`, the
+//! environment's `CIVITAI_TOKEN` first. It is what LoRA files named `civitai:MODEL[@VERSION]`
+//! are downloaded with when CivitAI gives them to a logged-in account only.
 
 use super::keys::{replace, retrying, stamp};
 use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Output};
@@ -44,6 +49,117 @@ use std::sync::{Mutex, MutexGuard};
 const MAX_TOKEN: usize = 512;
 /// A token shorter than this has no [`hint`]: four characters would be too much of it.
 const HINT_MIN: usize = 16;
+
+/// What a service said of a credential it was asked about.
+enum Asked {
+    /// It is this account's.
+    Account(String),
+    /// The service refuses it (the HTTP status).
+    Refused(u16),
+    /// It could not be asked: why.
+    Unknown(String),
+    /// This build has no client to ask with.
+    #[cfg(not(feature = "hf"))]
+    NoClient,
+}
+
+#[cfg(feature = "hf")]
+fn asked(c: crate::hf::TokenCheck) -> Asked {
+    match c {
+        crate::hf::TokenCheck::Account(name) => Asked::Account(name),
+        crate::hf::TokenCheck::Refused(status) => Asked::Refused(status),
+        crate::hf::TokenCheck::Unknown(why) => Asked::Unknown(why),
+    }
+}
+
+/// One credential the server stores for its downloads and shares with its cluster.
+pub(crate) struct Service {
+    /// As messages name it: "Hugging Face token".
+    name: &'static str,
+    /// As the log names it.
+    log: &'static str,
+    /// Its store file, in the key store's directory.
+    file: &'static str,
+    /// Its endpoint.
+    path: &'static str,
+    /// The error code of a credential the service refuses.
+    refused: &'static str,
+    /// Who is asked whose it is, and the endpoint asked.
+    who: &'static str,
+    asks: &'static str,
+    /// "token" or "key", and where a new one is copied from.
+    word: &'static str,
+    from: &'static str,
+    /// What the `token` of a request's body is, and an example of the body.
+    what: &'static str,
+    example: &'static str,
+    /// Gives it to this process's client, reads the environment's, asks the service.
+    install: fn(Option<String>),
+    env: fn() -> Option<String>,
+    check: fn(&str) -> Asked,
+}
+
+/// The Hugging Face token.
+pub(crate) static HF: Service = Service {
+    name: "Hugging Face token",
+    log: "hf token",
+    file: "hf-token.json",
+    path: "/v1/settings/hf-token",
+    refused: "hf_token_refused",
+    who: "the hub",
+    asks: "whoami",
+    word: "token",
+    from: "huggingface.co/settings/tokens",
+    what: "a Hugging Face access token (hf_..., from huggingface.co/settings/tokens)",
+    example: "{\"token\": \"hf_...\"}",
+    install: |_t| {
+        #[cfg(feature = "hf")]
+        crate::hf::set_stored_token(_t);
+    },
+    env: || {
+        #[cfg(feature = "hf")]
+        return crate::hf::env_token();
+        #[cfg(not(feature = "hf"))]
+        None
+    },
+    check: |_t| {
+        #[cfg(feature = "hf")]
+        return asked(crate::hf::check_token(_t));
+        #[cfg(not(feature = "hf"))]
+        Asked::NoClient
+    },
+};
+
+/// The CivitAI API key.
+pub(crate) static CIVITAI: Service = Service {
+    name: "CivitAI API key",
+    log: "civitai key",
+    file: "civitai-key.json",
+    path: "/v1/settings/civitai-key",
+    refused: "civitai_key_refused",
+    who: "CivitAI",
+    asks: "/api/v1/me",
+    word: "key",
+    from: "civitai.com/user/account",
+    what: "a CivitAI API key (from civitai.com/user/account)",
+    example: "{\"token\": \"...\"}",
+    install: |_t| {
+        #[cfg(feature = "hf")]
+        crate::hf::set_stored_civitai_key(_t);
+    },
+    env: || {
+        #[cfg(feature = "hf")]
+        return crate::hf::civitai_env_key();
+        #[cfg(not(feature = "hf"))]
+        None
+    },
+    check: |_t| {
+        #[cfg(feature = "hf")]
+        return asked(crate::hf::check_civitai_key(_t));
+        #[cfg(not(feature = "hf"))]
+        Asked::NoClient
+    },
+};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -164,8 +280,9 @@ impl State {
     }
 }
 
-/// The server's Hugging Face token.
+/// One credential of the server ([`Service`]): its Hugging Face token, its CivitAI API key.
 pub(crate) struct HfToken {
+    svc: &'static Service,
     /// The store's directory (None: kept in memory only).
     dir: Option<PathBuf>,
     st: Mutex<State>,
@@ -175,37 +292,39 @@ pub(crate) struct HfToken {
     install: AtomicBool,
 }
 
-fn store_file(dir: &Path) -> PathBuf {
-    dir.join("hf-token.json")
+fn store_file(svc: &Service, dir: &Path) -> PathBuf {
+    dir.join(svc.file)
 }
 
 /// The record of a store file (None: no file). A file that is not a store is an error, which
 /// names the file and nothing of what is in it.
-fn read_store(path: &Path) -> Result<Option<Record>> {
+fn read_store(svc: &Service, path: &Path) -> Result<Option<Record>> {
     let text = match retrying(|| std::fs::read_to_string(path)) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("the Hugging Face token's store {}", path.display())),
+        Err(e) => return Err(e).with_context(|| format!("the {}'s store {}", svc.name, path.display())),
     };
     // (Not serde's error: it quotes the text it could not read.)
     let rec = serde_json::from_str::<Value>(&text).ok().as_ref().and_then(Record::parse);
     Ok(Some(rec.with_context(|| {
         format!(
-            "the Hugging Face token's store {}: not a store (set the token again to replace it)",
-            path.display()
+            "the {}'s store {}: not a store (set the {} again to replace it)",
+            svc.name,
+            path.display(),
+            svc.word
         )
     })?))
 }
 
-fn write_store(dir: &Path, rec: &Record) -> Result<()> {
+fn write_store(svc: &Service, dir: &Path, rec: &Record) -> Result<()> {
     crate::snapshot::private_dir(dir)?;
-    let path = store_file(dir);
+    let path = store_file(svc, dir);
     let mut v = rec.stored();
     v["version"] = json!(1);
     v["origin"] = json!(if rec.local { "local" } else { "cluster" });
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = WRITES.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!("hf-token.json.{}.{n}.tmp", std::process::id()));
+    let tmp = dir.join(format!("{}.{}.{n}.tmp", svc.file, std::process::id()));
     let write = || -> Result<()> {
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create(true).truncate(true);
@@ -241,16 +360,22 @@ impl HfToken {
     /// is said on standard error and the server starts without a stored token (its downloads
     /// of gated repositories fail, and say where the token is set).
     pub fn open(dir: Option<PathBuf>, log: bool) -> HfToken {
+        Self::open_for(&HF, dir, log)
+    }
+
+    /// [`HfToken::open`] for the credential of `svc`.
+    pub fn open_for(svc: &'static Service, dir: Option<PathBuf>, log: bool) -> HfToken {
         let (mut rec, mut seen) = (None, None);
         if let Some(d) = &dir {
-            let path = store_file(d);
+            let path = store_file(svc, d);
             seen = stamp(&path);
-            match read_store(&path) {
+            match read_store(svc, &path) {
                 Ok(r) => rec = r,
                 Err(e) => eprintln!("[WARNING: {e:#}]"),
             }
         }
         let t = HfToken {
+            svc,
             dir,
             st: Mutex::new(State {
                 rec,
@@ -276,18 +401,15 @@ impl HfToken {
         if !self.install.load(Ordering::Relaxed) {
             return;
         }
-        #[cfg(feature = "hf")]
-        crate::hf::set_stored_token(st.rec.as_ref().and_then(|r| r.token.clone()));
-        #[cfg(not(feature = "hf"))]
-        let _ = st;
+        (self.svc.install)(st.rec.as_ref().and_then(|r| r.token.clone()));
     }
 
     /// Writes the record in memory to the store. When the file holds a newer write (another
     /// server on the same directory), that one is taken instead and nothing is written.
     fn save(&self, st: &mut State) -> Result<()> {
         let Some(dir) = &self.dir else { return Ok(()) };
-        let path = store_file(dir);
-        if let Ok(Some(theirs)) = read_store(&path)
+        let path = store_file(self.svc, dir);
+        if let Ok(Some(theirs)) = read_store(self.svc, &path)
             && theirs.stamp() > st.stamp()
         {
             st.rec = Some(theirs);
@@ -295,7 +417,7 @@ impl HfToken {
             return Ok(());
         }
         if let Some(rec) = &st.rec {
-            write_store(dir, rec)?;
+            write_store(self.svc, dir, rec)?;
         }
         st.seen = stamp(&path);
         Ok(())
@@ -306,14 +428,14 @@ impl HfToken {
     /// five seconds.
     pub fn reload(&self) -> bool {
         let Some(dir) = &self.dir else { return false };
-        let path = store_file(dir);
+        let path = store_file(self.svc, dir);
         let mut st = lock(&self.st);
         let at = stamp(&path);
         if at == st.seen {
             return false;
         }
         st.seen = at;
-        match read_store(&path) {
+        match read_store(self.svc, &path) {
             Ok(Some(r)) if r.stamp() > st.stamp() => {
                 self.said(&r, "read from the store");
                 st.rec = Some(r);
@@ -322,7 +444,7 @@ impl HfToken {
             }
             Ok(_) => false,
             Err(e) => {
-                eprintln!("[WARNING: {e:#}: the token in memory stays as it is]");
+                eprintln!("[WARNING: {e:#}: the {} in memory stays as it is]", self.svc.word);
                 false
             }
         }
@@ -336,9 +458,9 @@ impl HfToken {
             Some(t) => {
                 let h = hint(t);
                 let h = if h.is_empty() { String::new() } else { format!(" (ends in {h})") };
-                eprintln!("[hf token: set{h}, {how}]");
+                eprintln!("[{}: set{h}, {how}]", self.svc.log);
             }
-            None => eprintln!("[hf token: cleared, {how}]"),
+            None => eprintln!("[{}: cleared, {how}]", self.svc.log),
         }
     }
 
@@ -390,17 +512,14 @@ impl HfToken {
             }),
             None => json!({"set": false, "hint": "", "source": Value::Null, "updated": Value::Null, "account": Value::Null}),
         };
-        #[cfg(feature = "hf")]
-        let env = crate::hf::env_token();
-        #[cfg(not(feature = "hf"))]
-        let env: Option<String> = None;
+        let env = (self.svc.env)();
         let mut v = match &env {
             Some(e) => json!({"set": true, "hint": hint(e), "source": "env", "updated": Value::Null, "account": Value::Null}),
             None => stored.clone(),
         };
         v["env"] = json!(env.is_some());
         v["stored"] = stored;
-        v["file"] = json!(self.dir.as_ref().map(|d| store_file(d).display().to_string()));
+        v["file"] = json!(self.dir.as_ref().map(|d| store_file(self.svc, d).display().to_string()));
         v["downloads"] = json!(cfg!(feature = "hf"));
         v
     }
@@ -443,7 +562,7 @@ impl HfToken {
         st.rec = Some(rec);
         if let Err(e) = self.save(&mut st) {
             // (Held in memory all the same: only the file lacks it.)
-            eprintln!("[WARNING: the Hugging Face token's store: {e:#}]");
+            eprintln!("[WARNING: the {}'s store: {e:#}]", self.svc.name);
         }
         self.apply(&st);
         true
@@ -459,41 +578,41 @@ fn who(req: &ApiRequest) -> String {
     req.peer.clone().unwrap_or_else(|| "a request of this process".into())
 }
 
-/// Asks the hub whose `token` is: whether it said so, the account, and what to tell when it
-/// did not. A token the hub refuses is an error (it is not stored); a hub that cannot be asked
-/// does not keep the token from being stored.
-fn ask_hub(token: &str) -> ApiResult<(bool, Option<String>, Option<String>)> {
-    #[cfg(feature = "hf")]
-    match crate::hf::check_token(token) {
-        crate::hf::TokenCheck::Account(name) => Ok((true, Some(name), None)),
-        crate::hf::TokenCheck::Refused(status) => Err(ApiError::bad(format!(
-            "the hub refuses this token (HTTP {status} from its whoami): it was not stored. Copy it again from \
-             huggingface.co/settings/tokens, or send \"validate\": false to store it without asking"
+/// Asks the service whose `token` is: whether it said so, the account, and what to tell when it
+/// did not. A token the service refuses is an error (it is not stored); a service that cannot be
+/// asked does not keep the token from being stored.
+fn ask_hub(svc: &Service, token: &str) -> ApiResult<(bool, Option<String>, Option<String>)> {
+    match (svc.check)(token) {
+        Asked::Account(name) => Ok((true, Some(name), None)),
+        Asked::Refused(status) => Err(ApiError::bad(format!(
+            "{} refuses this {} (HTTP {status} from its {}): it was not stored. Copy it again from \
+             {}, or send \"validate\": false to store it without asking",
+            svc.who, svc.word, svc.asks, svc.from
         ))
         .param("token")
-        .code("hf_token_refused")),
-        crate::hf::TokenCheck::Unknown(why) => Ok((
+        .code(svc.refused)),
+        Asked::Unknown(why) => Ok((
             false,
             None,
-            Some(format!("stored without a check: the hub could not be asked whose it is ({why})")),
+            Some(format!(
+                "stored without a check: {} could not be asked whose it is ({why})",
+                svc.who
+            )),
         )),
-    }
-    #[cfg(not(feature = "hf"))]
-    {
-        let _ = token;
-        Ok((
+        #[cfg(not(feature = "hf"))]
+        Asked::NoClient => Ok((
             false,
             None,
             Some("stored without a check: this build has no hub client".to_string()),
-        ))
+        )),
     }
 }
 
-/// The `/v1/settings/hf-token` endpoint (None: another endpoint's path).
+/// The `/v1/settings/hf-token` and `/v1/settings/civitai-key` endpoints (None: another
+/// endpoint's path).
 pub(crate) fn route(api: &Api, req: &ApiRequest, path: &str) -> Option<ApiResult<Output>> {
-    if path != "/v1/settings/hf-token" {
-        return None;
-    }
+    let setting = [&api.hf_token, &api.civitai_key].into_iter().find(|t| t.svc.path == path)?;
+    let svc = setting.svc;
     let is = |m: &str| req.method.eq_ignore_ascii_case(m);
     // An admin on this server, as for the keys: its operator, not another member of its
     // cluster (whose record comes with the gossip), and not a reader of an open listener.
@@ -503,15 +622,15 @@ pub(crate) fn route(api: &Api, req: &ApiRequest, path: &str) -> Option<ApiResult
         }
         api.manage(req, write)?;
         if !api.admin_for(req) {
-            return Err(ApiError::new(403, format!("the Hugging Face token is an admin's: {}", api.read_only_why(req))).code("read_only"));
+            return Err(ApiError::new(403, format!("the {} is an admin's: {}", svc.name, api.read_only_why(req))).code("read_only"));
         }
         Ok(())
     };
-    let store_err = |e: anyhow::Error| ApiError::new(500, format!("the token was not stored: {e:#}"));
+    let store_err = |e: anyhow::Error| ApiError::new(500, format!("the {} was not stored: {e:#}", svc.word));
     Some((|| {
         if is("GET") {
             admin(false)?;
-            return json_ok(api.hf_token.status());
+            return json_ok(setting.status());
         }
         if is("PUT") || is("POST") {
             admin(true)?;
@@ -519,11 +638,11 @@ pub(crate) fn route(api: &Api, req: &ApiRequest, path: &str) -> Option<ApiResult
             let b = serde_json::from_slice::<Value>(&req.body)
                 .ok()
                 .filter(Value::is_object)
-                .ok_or_else(|| ApiError::bad("the body must be a JSON object: {\"token\": \"hf_...\"}"))?;
+                .ok_or_else(|| ApiError::bad(format!("the body must be a JSON object: {}", svc.example)))?;
             let token = b.get("token").and_then(Value::as_str).and_then(clean).ok_or_else(|| {
                 ApiError::bad(format!(
-                    "token: a Hugging Face access token (hf_..., from huggingface.co/settings/tokens): a string of at most \
-                         {MAX_TOKEN} characters without spaces"
+                    "token: {}: a string of at most {MAX_TOKEN} characters without spaces",
+                    svc.what
                 ))
                 .param("token")
             })?;
@@ -534,23 +653,23 @@ pub(crate) fn route(api: &Api, req: &ApiRequest, path: &str) -> Option<ApiResult
                     .ok_or_else(|| ApiError::bad("validate: true or false").param("validate"))?,
             };
             let (validated, account, note) = if validate {
-                ask_hub(&token)?
+                ask_hub(svc, &token)?
             } else {
                 (false, None, Some("stored without a check, as asked".to_string()))
             };
-            api.hf_token.write(Some(token), account, &who(req)).map_err(store_err)?;
+            setting.write(Some(token), account, &who(req)).map_err(store_err)?;
             // Told to the members at once, not at their next poll.
             api.peers.nudge();
-            let mut v = api.hf_token.status();
+            let mut v = setting.status();
             v["validated"] = json!(validated);
             v["note"] = json!(note);
             return json_ok(v);
         }
         if is("DELETE") {
             admin(true)?;
-            api.hf_token.write(None, None, &who(req)).map_err(store_err)?;
+            setting.write(None, None, &who(req)).map_err(store_err)?;
             api.peers.nudge();
-            return json_ok(api.hf_token.status());
+            return json_ok(setting.status());
         }
         Err(ApiError::new(405, format!("{} is not allowed on {path}", req.method)))
     })())
