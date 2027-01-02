@@ -728,53 +728,60 @@ impl Pipeline {
                 }
                 _ => noise.iter().map(|&v| v * init as f32).collect(),
             };
+            let mut solver = self.schedule.solver(p.sampler, &timesteps, &sigmas);
             for i in start..steps {
-                let (t, sigma, next) = (timesteps[i], sigmas[i], sigmas[i + 1]);
-                let s = Schedule::scale_input(sigma);
-                let xs: Vec<f32> = x.iter().map(|&v| v * s).collect();
-                let combined = extra.map(|(ex, ce)| concat_channels(&xs, lc, ex, ce, n));
-                let xin = combined.as_deref().unwrap_or(&xs);
-                fn item<'a>(x: &'a [f32], c: &'a Cond) -> unet::BatchItem<'a> {
-                    unet::BatchItem {
-                        latent: x,
-                        ctx: &c.ctx,
-                        added: c.added.as_deref(),
+                let mut first = i == start;
+                solver.advance(&mut x, i, &mut rng, &mut |raw, t, sigma| {
+                    if self.cancel.load(Relaxed) {
+                        bail!("cancelled");
                     }
-                }
-                // The guidance branches of the step, in one batch where the device runs whole passes.
-                let xin0 = match (&uncond, kind) {
-                    (Some(_), Some(EditKind::Instruct)) => Some(concat_channels(&xs, lc, &zeros, lc, n)),
-                    _ => None,
-                };
-                let mut items = vec![item(xin, &cond)];
-                if let Some(u) = &uncond {
-                    items.push(item(xin, u));
-                    if let Some(x0) = &xin0 {
-                        // Three passes: text + image, image only, neither (image latents zeroed).
-                        items.push(item(x0, u));
-                    }
-                }
-                let outs = self.unet.forward_batch(&items, lh, lw, t as f32, m);
-                tm.unet_calls += items.len();
-                let mut outs = outs.into_iter();
-                let mut out = outs.next().unwrap();
-                if uncond.is_some() {
-                    let un = outs.next().unwrap();
-                    if let Some(un0) = outs.next() {
-                        let img = un;
-                        for ((o, &im), &un) in out.iter_mut().zip(&img).zip(&un0) {
-                            *o = un + p.guidance * (*o - im) + image_guidance * (im - un);
-                        }
-                    } else {
-                        for (o, &n) in out.iter_mut().zip(&un) {
-                            *o = n + p.guidance * (*o - n);
+                    let s = Schedule::scale_input(sigma);
+                    let xs: Vec<f32> = raw.iter().map(|&v| v * s).collect();
+                    let combined = extra.map(|(ex, ce)| concat_channels(&xs, lc, ex, ce, n));
+                    let xin = combined.as_deref().unwrap_or(&xs);
+                    fn item<'a>(x: &'a [f32], c: &'a Cond) -> unet::BatchItem<'a> {
+                        unet::BatchItem {
+                            latent: x,
+                            ctx: &c.ctx,
+                            added: c.added.as_deref(),
                         }
                     }
-                }
-                if i == start {
-                    dump_chw("unet_out0.bin", &out, lh, lw, lc);
-                }
-                self.schedule.step(&mut x, &out, sigma, next, p.sampler, &mut rng);
+                    // The guidance branches of the step, in one batch where the device runs whole passes.
+                    let xin0 = match (&uncond, kind) {
+                        (Some(_), Some(EditKind::Instruct)) => Some(concat_channels(&xs, lc, &zeros, lc, n)),
+                        _ => None,
+                    };
+                    let mut items = vec![item(xin, &cond)];
+                    if let Some(u) = &uncond {
+                        items.push(item(xin, u));
+                        if let Some(x0) = &xin0 {
+                            // Three passes: text + image, image only, neither (image latents zeroed).
+                            items.push(item(x0, u));
+                        }
+                    }
+                    let outs = self.unet.forward_batch(&items, lh, lw, t as f32, m);
+                    tm.unet_calls += items.len();
+                    let mut outs = outs.into_iter();
+                    let mut out = outs.next().unwrap();
+                    if uncond.is_some() {
+                        let un = outs.next().unwrap();
+                        if let Some(un0) = outs.next() {
+                            let img = un;
+                            for ((o, &im), &un) in out.iter_mut().zip(&img).zip(&un0) {
+                                *o = un + p.guidance * (*o - im) + image_guidance * (im - un);
+                            }
+                        } else {
+                            for (o, &n) in out.iter_mut().zip(&un) {
+                                *o = n + p.guidance * (*o - n);
+                            }
+                        }
+                    }
+                    if first {
+                        first = false;
+                        dump_chw("unet_out0.bin", &out, lh, lw, lc);
+                    }
+                    Ok(out)
+                })?;
                 if let (Some(bm), Some(z)) = (blend_mask, &image_latents) {
                     // Keep the unmasked area: the input's latents noised to the next level.
                     let nsig = if i + 1 < steps { sigmas[i + 1] as f32 } else { 0.0 };
