@@ -1770,7 +1770,7 @@ fn dec_hc_up(g: &Graph) -> Vec<u8> {
     v
 }
 
-/// Decode plans (one-token and multi-token, not prefill): Qwen4-Exp's hyper-connection write
+/// Qwen4-Exp's hyper-connection write in prefill and decoding
 /// (`Op::HcPost`) and the per-stream RMSNorms of the next read right after it (one norm of each
 /// of the `hc` streams it wrote, in order, weights of one row each, no pre-scale) as one kernel,
 /// `dec_hc_post_norm` (a threadgroup a stream: the write's arithmetic, then `dec_rms_norm`'s on
@@ -5842,8 +5842,9 @@ impl MetalBackend {
         let glu_mv = if pf || fast { vec![false; g.ops.len()] } else { dec_glu_after(g) };
         // Decode plans: hyper-connection reads in one kernel.
         let hc_up = if pf { vec![0u8; g.ops.len()] } else { dec_hc_up(g) };
-        // Decode plans: hyper-connection writes with the next read's norms.
-        let hc_post = if pf { vec![0u8; g.ops.len()] } else { dec_hc_post_norm(g) };
+        // Each stream has independent token strides. In prefill, too, we can update
+        // the residual and produce its normalized values before the next projection.
+        let hc_post = dec_hc_post_norm(g);
         // Decode plans (but fast verification's): MoE blocks in three stages (and the order to
         // compile the ops in).
         let (moe, order) = if pf || fast {
