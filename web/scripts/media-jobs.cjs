@@ -13,7 +13,7 @@ const file = (id, content_type = 'image/png') => ({
 async function smoke(page, base) {
   page.setDefaultTimeout(7000);
   const errors = [], queries = [], requests = [];
-  let policy = 'restricted';
+  let policy = 'restricted', expired = false;
   const rows = new Map();
   const models = ['depth', 'segmentation', 'isolation', 'speech'].map(model);
   const speech = '/v1/audio/speech', isolate = '/v1/audio/isolations';
@@ -44,8 +44,13 @@ async function smoke(page, base) {
     if (pathname === '/v1/audio/voices') return send({ family: 'zonos', data: [{ id: 'tiny', name: 'Tiny' }] });
     if (pathname === '/v1/jobs') {
       queries.push(Object.fromEntries(searchParams));
-      const data = Array.from(rows.values()).reverse().filter(item => ['status', 'endpoint'].every(k => !searchParams.has(k) || searchParams.get(k) === item[k]));
-      return send({ object: 'list', data, has_more: false });
+      const all = Array.from(rows.values()).reverse().filter(item => ['status', 'endpoint', 'model', 'callback_status']
+        .every(k => !searchParams.has(k) || searchParams.get(k) === item[k]));
+      const after = searchParams.get('after');
+      if (after && expired) return send({ error: { message: 'Missing cursor' } }, 404);
+      const start = after ? all.findIndex(row => row.id === after) + 1 : 0;
+      const data = all.slice(start, start + Number(searchParams.get('limit')));
+      return send({ object: 'list', data, last_id: data.at(-1)?.id, has_more: start + data.length < all.length });
     }
     if (pathname.startsWith('/v1/jobs/')) {
       const [, , , key, action] = pathname.split('/');
@@ -60,7 +65,9 @@ async function smoke(page, base) {
         return send({ id: key, deleted: true });
       }
       if (row.status === 'queued') row.status = 'completed';
-      if (row.callback_status) row.callback_status = 'delivered';
+      row.elapsed_ms = 1650;
+      row.completed_at = 1800000002;
+      if (row.callback_status === 'pending') row.callback_status = 'delivered';
       return send({ ...row, result: row.status === 'completed' ? output[row.endpoint] : undefined });
     }
     if (output[pathname]) {
@@ -68,7 +75,7 @@ async function smoke(page, base) {
         { headers: { 'content-type': req.headers()['content-type'] } }).formData()) : req.postDataJSON();
       requests.push(body);
       const key = id(requests.length);
-      const row = { id: key, model: body.model ?? null, object: 'job', endpoint: pathname, status: 'queued', created_at: 1800000000 };
+      const row = { id: key, model: body.model ?? null, object: 'job', endpoint: pathname, status: 'queued', created_at: 1800000000, elapsed_ms: 157 };
       if (body.callback_url) row.callback_status = 'pending';
       rows.set(key, row);
       // Some jobs already finish before the client starts polling.
@@ -104,14 +111,18 @@ async function smoke(page, base) {
   await button('Build Offline HTML viewer').click();
   await text(id(1)).waitFor();
   await text('Notification pending').waitFor();
+  await text('157 ms elapsed').waitFor();
   assert.equal(requests[0].model, undefined);
   assert.equal(requests[0].async, true);
   assert.equal(requests[0].file_mode, 'reference');
   assert.equal(requests[0].callback_url, hook);
   assert.equal(await callback.count(), 0);
   await page.getByRole('link', { name: /Download world.html/ }).waitFor();
+  await text('1.65 s elapsed').waitFor();
   await openJobs.click();
   await link('Download world.html').waitFor();
+  await text('1.65 s elapsed').waitFor();
+  assert.equal(await page.locator('time').getAttribute('datetime'), new Date(1800000002000).toISOString());
   await text('Notification delivered').waitFor();
   assert.equal(await page.locator('iframe, object').count(), 0);
   assert.equal(queries.length, 0);
@@ -156,13 +167,43 @@ async function smoke(page, base) {
   await label('Task').selectOption(world);
   await label('Status').selectOption('completed');
   await recent.waitFor();
-  assert.deepEqual(queries.at(-1), { limit: '64', endpoint: world, status: 'completed' });
+  assert.deepEqual(queries.at(-1), { limit: '16', endpoint: world, status: 'completed' });
   assert.equal(await recent.locator('option').count(), 2);
   await recent.selectOption(id(1));
   await link('Download world.html').waitFor();
   assert(await page.locator('main').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   const state = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, location.href, history.state]));
   assert.doesNotMatch(state, /signature=|private=|job_|input\.png/);
+  const special = 'Case / X+1';
+  for (let n = 100; n < 120; n++) rows.set(id(n), { ...rows.get(id(1)), id: id(n), model: special, callback_status: 'failed' });
+  await label('Notification').selectOption('failed');
+  await label('Model ID').fill(special);
+  await recent.waitFor();
+  const expected = { limit: '16', endpoint: world, status: 'completed', callback_status: 'failed', model: special };
+  assert.deepEqual(queries.at(-1), expected);
+  assert.equal(await recent.locator('option').count(), 17);
+  assert(await button('Newer jobs').isDisabled());
+  await button('Older jobs').click();
+  await text('Page 2').waitFor();
+  assert.deepEqual(queries.at(-1), { ...expected, after: id(104) });
+  assert.equal(await recent.locator('option').count(), 5);
+  assert(await button('Older jobs').isDisabled());
+  await recent.selectOption(id(103));
+  await text('Notification failed').waitFor();
+  await button('Newer jobs').click();
+  await text('Page 1').waitFor();
+  assert.deepEqual(queries.at(-1), expected);
+  assert(await page.locator('main').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  expired = true;
+  await button('Older jobs').click();
+  await text('That page expired. Showing the newest matches.').waitFor();
+  assert.deepEqual(queries.at(-1), expected);
+  assert.equal(queries.at(-2).after, id(104));
+  expired = false;
+  for (let n = 100; n < 120; n++) rows.delete(id(n));
+  await button('Clear filters').click();
+  await recent.waitFor();
+  assert.deepEqual(queries.at(-1), { limit: '16' });
   await page.setViewportSize({ width: 1280, height: 800 });
   policy = 'disabled';
   await page.reload();

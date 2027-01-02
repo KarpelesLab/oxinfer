@@ -1,7 +1,8 @@
 <script setup>
 import CallbackStatus from './CallbackStatus.vue';
+import MediaJobTime from './MediaJobTime.vue';
 import { computed, inject, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
-import { fmtBytes, store } from '../lib/native.js';
+import { allModels, fmtBytes, store } from '../lib/native.js';
 import { callbackLabel, currentJob, running } from '../lib/jobs.js';
 import { expired, linkExpired } from '../lib/files.js';
 import { mediaJobId } from '../lib/backgroundJobs.js';
@@ -18,38 +19,71 @@ const statuses = { queued: 'Queued', in_progress: 'Running', completed: 'Complet
 const lookup = ref('');
 const endpoint = ref('');
 const status = ref('');
+const notification = ref('');
+const model = ref('');
 const listing = ref(false);
 const recent = shallowRef([]);
-const more = ref(false);
+const cursors = shallowRef([]);
+const next = ref('');
 const recentError = ref('');
+const notice = ref('');
+const modelNames = computed(() => [...new Set([
+  ...allModels().map(m => m.id), ...jobs.value.map(row => row.data.model), ...recent.value.map(j => j.model),
+].filter(Boolean))].sort());
+const filtered = computed(() => endpoint.value || status.value || notification.value || model.value);
 let controller;
-onBeforeUnmount(() => controller?.abort());
-
-async function list() {
+let debounce;
+function stopListing() {
+  clearTimeout(debounce);
   controller?.abort();
+  listing.value = false;
+}
+onBeforeUnmount(stopListing);
+
+async function list(path = [], restarted = false) {
+  stopListing();
   controller = new AbortController();
   const { signal } = controller;
   listing.value = true;
-  recentError.value = '';
-  const query = new URLSearchParams({ limit: 64 });
+  recentError.value = notice.value = next.value = '';
+  recent.value = [];
+  const query = new URLSearchParams({ limit: 16 });
   if (endpoint.value) query.set('endpoint', endpoint.value);
   if (status.value) query.set('status', status.value);
+  if (notification.value) query.set('callback_status', notification.value);
+  if (model.value) query.set('model', model.value);
+  if (path.length) query.set('after', path.at(-1));
   try {
     const page = await store.api.get('v1/jobs?' + query, { signal });
     if (signal.aborted) return;
+    const last = page.last_id || page.data.at(-1)?.id;
+    if (page.has_more && (!mediaJobId(last) || path.includes(last))) throw new Error('The server returned an invalid page of jobs.');
     recent.value = page.data.filter(item => mediaJobId(item.id)).map(item => currentJob(null, item));
-    more.value = page.has_more;
+    cursors.value = path;
+    next.value = page.has_more ? last : '';
+    if (restarted) notice.value = 'That page expired. Showing the newest matches.';
   } catch (e) {
-    if (!signal.aborted) recentError.value = e.message;
+    if (signal.aborted) return;
+    if (path.length && e.status === 404) return list([], true);
+    recentError.value = e.message;
   } finally {
     if (!signal.aborted) listing.value = false;
   }
+}
+function resetFilters() {
+  endpoint.value = status.value = notification.value = model.value = '';
 }
 function jobName(item) {
   const time = item.created_at && new Date(1000 * item.created_at).toLocaleTimeString();
   return [time, item.cancel_requested ? 'Cancelling' : statuses[item.status], jobLabel(item), callbackLabel(item), item.id.slice(-8)].filter(Boolean).join(' · ');
 }
-watch([endpoint, status], list);
+watch([endpoint, status, notification, model], ([, , , value], [, , , old]) => {
+  if (!value || value === old) return list();
+  // Avoid a request for each character of a model ID.
+  stopListing();
+  listing.value = true;
+  debounce = setTimeout(list, 300);
+});
 
 const opening = ref(false);
 const error = ref('');
@@ -100,7 +134,7 @@ function pauseOthers(event) {
     <div class="stack">
       <h2>Media jobs</h2>
       <p class="hint">Use <strong>Run in background</strong> in Depth, Segment, Image, OCR, Transcribe, Speak or Isolate. Reopen a job here with its ID, the same server and the same API key. Save outputs before the temporary files expire.</p>
-      <details class="more" @toggle="$event.target.open && list()">
+      <details class="more" @toggle="$event.target.open ? list() : stopListing()">
         <summary>Find recent jobs on this server</summary>
         <p class="hint">Clients sharing a key see the same list. Finished jobs expire after 30 minutes, when the list fills or on restart.</p>
         <div class="filters">
@@ -116,11 +150,33 @@ function pauseOthers(event) {
               <option v-for="(name, key) in statuses" :key="key" :value="key">{{ name }}</option>
             </select>
           </label>
+          <label class="block">Notification
+            <select class="field" v-model="notification" aria-label="Notification">
+              <option value="">All jobs</option>
+              <option value="pending">Pending</option>
+              <option value="delivered">Delivered</option>
+              <option value="failed">Failed</option>
+            </select>
+          </label>
+          <label class="block">Model ID
+            <input class="field" type="search" aria-label="Model ID" v-model.trim="model" list="job-models" autocomplete="off" autocapitalize="none"
+              spellcheck="false" placeholder="Exact ID, case-sensitive" @keydown.enter.prevent="list()" />
+            <datalist id="job-models"><option v-for="name in modelNames" :key="name" :value="name"></option></datalist>
+          </label>
         </div>
-        <button type="button" class="link" :disabled="listing" @click="list">{{ listing ? 'Checking…' : 'Refresh list' }}</button>
+        <div class="row-actions wrap">
+          <button type="button" class="link" :disabled="listing" @click="list()">{{ listing ? 'Checking…' : 'Refresh list' }}</button>
+          <button v-if="filtered" type="button" class="link" @click="resetFilters">Clear filters</button>
+          <span v-if="!listing && !recentError && (next || cursors.length)" class="row-actions wrap">
+            <button type="button" class="link" :disabled="!cursors.length" @click="list(cursors.slice(0, -1))">Newer jobs</button>
+            <span class="hint">Page {{ cursors.length + 1 }}</span>
+            <button type="button" class="link" :disabled="!next" @click="list([...cursors, next])">Older jobs</button>
+          </span>
+        </div>
+        <p v-if="notice" role="status" class="hint">{{ notice }}</p>
         <p v-if="recentError" class="error" role="alert">{{ recentError }}</p>
         <template v-else-if="!listing">
-          <label v-if="recent.length" class="block">Recent jobs · {{ recent.length }}{{ more ? '+' : '' }}
+          <label v-if="recent.length" class="block">Recent jobs · {{ recent.length }}{{ next ? '+' : '' }}
             <select class="field" aria-label="Recent jobs" :value="''" :disabled="opening"
               @change="lookup = $event.target.value; $event.target.value = ''; open()">
               <option disabled value="">Open a job…</option>
@@ -148,6 +204,7 @@ function pauseOthers(event) {
           <div class="row-actions wrap">
             <strong role="status">{{ cancelling ? 'Cancelling' : statuses[data.status] }}</strong>
             <CallbackStatus :job="data" />
+            <MediaJobTime :job="data" full />
             <template v-if="running(data)">
               <span v-if="data.stage">{{ data.stage }}</span>
               <span v-if="data.steps">{{ data.step || 0 }} of {{ data.steps }}</span>
@@ -199,7 +256,7 @@ function pauseOthers(event) {
 .record { padding: .9rem; background: var(--surface); border: 1px solid var(--line); border-radius: .65rem; }
 .row-actions.wrap { gap: .4rem 1rem; align-items: center; }
 .filters { display: flex; gap: .45rem .8rem; flex-wrap: wrap; margin-bottom: .5rem; }
-.filters label { flex: 1 1 12rem; min-width: 0; }
+.filters label { flex: 1 1 14rem; min-width: 0; }
 .lookup { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .6rem; }
 .lookup button, .hint { margin: 0; }
 .field { min-width: 0; text-overflow: ellipsis; }

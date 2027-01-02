@@ -1,5 +1,6 @@
 <script setup>
 import CallbackStatus from './CallbackStatus.vue';
+import MediaJobTime from './MediaJobTime.vue';
 import { computed, inject, ref, watch } from 'vue';
 import { callbackIssue, running, submissionError } from '../lib/jobs.js';
 import { store } from '../lib/native.js';
@@ -80,6 +81,7 @@ defineExpose({ enabled, ready, submit, detach });
         <strong role="status">{{ row.cancelling && running(row.data) ? 'Cancelling' : row.data.status === 'in_progress' ? row.data.stage || 'Running' : row.data.status }}</strong>
         <span v-if="running(row.data) && row.data.steps">{{ row.data.step || 0 }} of {{ row.data.steps }}</span>
         <CallbackStatus :job="row.data" />
+        <MediaJobTime :job="row.data" />
         <code>{{ row.id }}</code>
         <CopyText :text="row.id" label="Copy job ID" caption="Copy ID" />
         <button v-if="running(row.data)" class="link" type="button" :disabled="row.operation === 'cancel' || row.cancelling" @click="update(row, 'cancel')">Cancel job</button>

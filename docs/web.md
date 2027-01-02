@@ -570,8 +570,16 @@ Stay on the page to work with the result there or go to **Tools → Media
 jobs**. This tab tracks up to 32 jobs until reload. It checks progress
 while visible.
 
-Use **Find recent jobs on this server** to search by task or status, or
-**Open by ID** to retrieve one known result. This works across clients
+Use **Find recent jobs on this server** to filter by task, job status,
+exact model ID or notification status. For example, choose **Complete**
+and **Failed** under **Notification** to find results whose completion
+message did not arrive. Model IDs are case-sensitive. The list shows 16
+matches at a time, newest first. **Refresh list** returns to the newest
+page. If a page expires, the list restarts with the same filters.
+Elapsed time includes time in the queue and stops when the job ends.
+The completion date uses your browser’s time zone.
+
+Use **Open by ID** to retrieve one known result. This works across clients
 using the same API key on the same server. It also covers [image
 jobs](#background-image-jobs) and jobs submitted through the
 [media API](server.md#background-media-jobs). Keep job IDs and signed

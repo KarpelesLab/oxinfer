@@ -17,7 +17,7 @@ async function smoke(page, base) {
   });
   const image = n => ({ ...file(n), size: '1x1', seed_str: String(18446744073709551615n - BigInt(n)), node: 'worker', steps: 5, step_unit: 'denoising' });
   function finish(n, ...data) {
-    Object.assign(records.get(jobId(n)), { status: 'completed', result: { data } });
+    Object.assign(records.get(jobId(n)), { status: 'completed', result: { data }, elapsed_ms: 75000 });
   }
   page.on('pageerror', e => errors.push(e.message));
   await page.route(/\/(api|v1)\//, async route => {
@@ -114,6 +114,7 @@ async function smoke(page, base) {
   await text('Seed 18446744073709551615').waitFor();
   await button('Image 2').click();
   await result(1).waitFor();
+  await text('1 min 15 s elapsed').waitFor();
   await button('Run batch again').click();
   await text(jobId(2)).waitFor();
   const { callback_url, ...replay } = requests[0];
