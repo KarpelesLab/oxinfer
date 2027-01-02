@@ -11,6 +11,7 @@ import TranscriptResult from './TranscriptResult.vue';
 const props = defineProps({
   data: { type: [Object, Array], required: true },
   ocr: Boolean, image: String, name: String, player: Object, index: Number, secs: Number, format: String,
+  answer: Boolean, languages: Boolean, chooseLanguage: Function,
 });
 const descriptor = computed(() => props.data.file_id ? props.data : null);
 const file = shallowRef(null);
@@ -40,7 +41,7 @@ watch(descriptor, data => {
   if (!data) return;
   try {
     if (data.status === 'unavailable') throw new Error('This result file expired or was removed.');
-    const name = (props.ocr ? 'document.' : 'transcript.') + ext.value;
+    const name = (props.ocr ? 'document.' : props.languages ? 'languages.' : props.answer ? 'answer.' : 'transcript.') + ext.value;
     file.value = store.api.files.remember(data, { name });
   } catch (e) {
     error.value = e.message;
@@ -86,6 +87,7 @@ async function open() {
   <p v-if="error" role="alert" class="error">{{ error }}</p>
   <template v-if="result">
     <OcrResult v-if="ocr" :page="result" :image="image" />
-    <TranscriptResult v-else :data="result" :name="name" :player="player" :index="index" :secs="secs" :format="format" />
+    <TranscriptResult v-else :data="result" :name="name" :player="player" :index="index" :secs="secs" :format="format"
+      :answer="answer" :languages="languages" :choose-language="chooseLanguage" />
   </template>
 </template>

@@ -83,6 +83,8 @@ const CAP_LABEL = {
   inpainting: 'inpainting',
   control: 'control',
   'speech-to-text': 'transcribes',
+  'language-detection': 'language detection',
+  'audio-question-answering': 'audio questions',
   translation: 'translates',
   'text-to-speech': 'speaks',
   'text-to-audio': 'sound generation',

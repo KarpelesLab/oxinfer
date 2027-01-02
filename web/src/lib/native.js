@@ -160,7 +160,10 @@ const TOOLS = {
     control: 'control', 'layer-decomposition': 'separate layers RGBA', upscaling: 'upscale resolution', 'size-conditioning': 'SDXL framing',
   }],
   video: ['Video', 'movie', { 'text-to-video': 'generate', 'image-to-video': 'image frames', 'audio-input': 'audio', 'video-input': 'video references' }],
-  transcription: ['Transcribe', 'speech to text', { translation: 'translate', 'emotion-recognition': 'emotion classification' }],
+  transcription: ['Transcribe', 'speech to text', {
+    translation: 'translate', 'emotion-recognition': 'emotion classification',
+    'language-detection': 'identify spoken languages', 'audio-question-answering': 'ask about recordings',
+  }],
   speech: ['Speak', 'text to speech TTS', { 'voice-cloning': 'clone a voice', 'text-to-audio': 'generate sounds' }],
   vad: ['Speech regions', 'voice activity detection vad speech silence timing clips chunks gigaam'],
   separation: ['Separate', 'source separation audio music stems vocals drums bass instruments demucs'],
@@ -510,7 +513,7 @@ export function catalogGroup(m) {
 export function catalogGroups(m) {
   const groups = new Set([catalogGroup(m)]);
   const tasks = {
-    decisions: 'decision', 'speech-to-text': 'stt', 'text-to-speech': 'tts',
+    decisions: 'decision', 'speech-to-text': 'stt', 'language-detection': 'stt', 'audio-question-answering': 'stt', 'text-to-speech': 'tts',
     'text-to-audio': 'audio', 'speech-to-speech': 'audio', 'text-to-image': 'image',
     'emotion-recognition': 'audio', 'voice-isolation': 'audio', 'source-separation': 'audio', 'voice-activity-detection': 'audio', embeddings: 'embedding',
   };

@@ -4,6 +4,8 @@ export const textJobs = {
   '/v1/ocr': 'Text recognition',
   '/v1/audio/transcriptions': 'Transcription or emotion',
   '/v1/audio/translations': 'Speech translation',
+  '/v1/audio/languages': 'Spoken language identification',
+  '/v1/audio/answers': 'Audio questions',
 };
 export const labels = {
   ...textJobs,

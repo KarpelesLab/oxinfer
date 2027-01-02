@@ -579,6 +579,21 @@ Specify start and end times in seconds. Leaving the end blank includes
 the rest of the recording. Preview and transcript times refer to the
 selected range. Turn the option off to restore the whole recording.
 
+With a multilingual Whisper model, choose **Identify language** to see
+ranked language scores. You can request up to 100 matches. Save the scores
+as JSON or select **Use** beside a result to set the transcription language.
+This choice applies to the entire batch. For a mix of languages, leave the
+language blank so Whisper can identify each recording independently.
+
+For Nemotron Transcribe models with audio question answering, choose **Ask
+about the recording** and enter a question. A batch uses the same question
+for each recording. You can enable reasoning, supply a system prompt or
+adjust the prefill chunk size. The page preserves markup as plain text.
+Expand **Tokens and processing time** to inspect prompt, audio and generated
+token counts and the time spent on each stage. Save a single answer with its
+usage, or download a whole batch. Identification and questions also support
+[background jobs](#media-jobs).
+
 Select several recordings together in the file picker to process them
 in one request with the same settings. **Recording in batch** switches
 both the player and the result. You can save a transcript or emotion
@@ -608,7 +623,8 @@ processes together. Lower it to reduce peak memory. **Skip timings**
 keeps batch results smaller when all you need is text. Whisper, Cohere,
 Nemotron and ZONOS3-Small expose the sampling seed. ZONOS3-Small also
 offers Top P, Top K and a token limit for transcription and translation.
-Cohere Transcribe offers verbatim or clean text. GigaAM models with both
+Cohere Transcribe offers verbatim or clean text and token suppression.
+Cohere and Nemotron accept a limit of up to 4,096 new tokens. GigaAM models with both
 heads let you choose punctuated (`e2e`) or `raw` text. These choices depend
 on the selected model, including when its public name is an alias.
 
@@ -767,7 +783,8 @@ file in another tool. **Refresh job** renews download links while the
 files still exist.
 
 Reopened jobs show OCR text, line confidence and coordinates, speech
-transcripts, translations or emotion scores. You can still search
+transcripts, translations, emotion scores, detected languages or answers
+to questions about a recording. You can still search
 timings and save subtitles when available. The original recording or
 image stays in the tool that submitted the job, so playback and line
 overlays are available there. For text and JSON results over 512 KiB,

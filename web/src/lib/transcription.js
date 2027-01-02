@@ -1,4 +1,16 @@
 import { validSeed } from './seed.js';
+import { appendMedia } from './files.js';
+
+// Language detection, recognition and translation all accept the same
+// ordered multipart array, including a mix of file IDs and local clips.
+export async function appendRecordings(form, api, recordings, signal) {
+  for (const { blob, name } of recordings) {
+    const id = await api.files.input(blob, signal, name);
+    signal.throwIfAborted();
+    if (id) form.append('file', id);
+    else appendMedia(form, 'file', blob, name);
+  }
+}
 
 export const fallbackSettings = {
   temperatures: '0, 0.2, 0.4, 0.6, 0.8, 1',
@@ -25,7 +37,7 @@ export function usesBeam(d, whisper) {
 
 // The server has a shared multipart endpoint but separate decoders. Never
 // carry hidden options from a different checkpoint, task or batch mode.
-export function decodingOptions(d, { search, whisper, small, multiple, seedable }) {
+export function decodingOptions(d, { search, whisper, small, multiple, seedable, cohere, nemotron }) {
   const options = {};
   const fail = error => ({ error });
   if (whisper && d.temperatures.trim()) {
@@ -64,6 +76,8 @@ export function decodingOptions(d, { search, whisper, small, multiple, seedable 
     if (d.prefix.trim()) options.prefix = d.prefix.trim();
     if (d.condition_on_prev_tokens) options.condition_on_prev_tokens = true;
     if (!d.suppress_blank) options.suppress_blank = false;
+  }
+  if (whisper || cohere) {
     if (d.suppress === 'custom') {
       const ids = csv(d.suppress_tokens);
       if (!ids.every(v => /^\d+$/.test(v) && whole(Number(v), 0, 4294967295))) {
@@ -71,10 +85,13 @@ export function decodingOptions(d, { search, whisper, small, multiple, seedable 
       }
       options.suppress_tokens = ids.map(Number).join(',');
     } else if (d.suppress === 'none') options.suppress_tokens = '[]';
-    if (d.max_new_tokens !== '') {
-      if (!whole(d.max_new_tokens, 1, 448)) return fail('Choose 1 to 448 new tokens per window.');
-      options.max_new_tokens = d.max_new_tokens;
-    }
+  }
+  if ((whisper || cohere || nemotron) && d.max_new_tokens !== '') {
+    const limit = whisper ? 448 : 4096;
+    if (!whole(d.max_new_tokens, 1, limit)) return fail('Choose 1 to ' + limit + ' new tokens.');
+    options.max_new_tokens = d.max_new_tokens;
+  }
+  if (whisper) {
     if (multiple && d.batch_size !== '') {
       if (!whole(d.batch_size, 1, 32)) return fail('Choose 1 to 32 recordings to decode together.');
       options.batch_size = d.batch_size;

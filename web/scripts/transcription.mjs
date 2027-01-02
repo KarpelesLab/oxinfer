@@ -34,6 +34,10 @@ assert.deepEqual(parsed(advanced).options, {
 });
 assert.deepEqual(parsed(advanced, small).options, { temperature: 1, seed: advanced.seed, top_p: 0, top_k: 0, max_tokens: 16383 });
 assert.deepEqual(parsed(advanced, { seedable: true }).options, { temperature: 1, seed: advanced.seed });
+assert.deepEqual(parsed(advanced, { seedable: true, nemotron: true }).options, { temperature: 1, seed: advanced.seed, max_new_tokens: 448 });
+assert.deepEqual(parsed({ ...advanced, max_new_tokens: 4096 }, { seedable: true, cohere: true }).options,
+  { temperature: 1, seed: advanced.seed, max_new_tokens: 4096, suppress_tokens: '[]' });
+assert.ok(parsed({ max_new_tokens: 4097 }, { cohere: true }).error);
 assert.deepEqual(parsed(advanced, { search: true }).options, { temperature: 1, best_of: 2, length_penalty: 0 });
 assert.deepEqual(parsed({ batch_size: 9, beam_size: 2, temperatures: '.4,.6' }, { ...whisper, multiple: false }).options, { temperatures: '0.4,0.6' });
 console.log('Whisper search, fallback, token suppression, batch limits and ZONOS3 sampling passed.');

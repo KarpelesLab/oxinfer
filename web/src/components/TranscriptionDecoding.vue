@@ -3,7 +3,7 @@ import { computed } from 'vue';
 import { decodingDefaults, fallbackSettings, usesBeam } from '../lib/transcription.js';
 
 const d = defineModel({ required: true });
-const props = defineProps({ search: Boolean, whisper: Boolean, small: Boolean, multiple: Boolean, seedable: Boolean });
+const props = defineProps({ search: Boolean, whisper: Boolean, small: Boolean, multiple: Boolean, seedable: Boolean, cohere: Boolean, nemotron: Boolean });
 const schedule = computed(() => props.whisper && !!d.value.temperatures.trim());
 const beam = computed(() => props.search && usesBeam(d.value, props.whisper));
 function clearRetries() {
@@ -32,6 +32,7 @@ function clearRetries() {
       <label class="block">Sampling seed<input class="field" inputmode="numeric" v-model.trim="d.seed" placeholder="0" autocomplete="off" /></label>
       <p class="hint">The seed affects sampling above zero temperature.</p>
     </template>
+    <label v-if="cohere || nemotron" class="inline">Maximum new tokens <input v-model.number="d.max_new_tokens" class="num" type="number" min="1" max="4096" placeholder="auto" /></label>
     <template v-if="whisper">
       <label v-if="multiple" class="inline">Decode at once <input v-model.number="d.batch_size" class="num" type="number" min="1" max="32" placeholder="8" /></label>
       <p v-if="multiple" class="hint">Fewer simultaneous recordings need less memory.</p>
@@ -48,8 +49,10 @@ function clearRetries() {
       <label class="inline">Silence threshold <input v-model.number="d.no_speech_threshold" class="num" type="number" min="0" max="1" step="any" placeholder="off" /></label>
       <p class="hint">Skip passages above the silence threshold when the average log probability falls below its threshold.</p>
       <button type="button" class="link" @click="clearRetries">Clear retries and thresholds</button>
+    </template>
+    <template v-if="whisper || cohere">
       <h3>Token suppression</h3>
-      <label class="inline"><input v-model="d.suppress_blank" type="checkbox" /> Suppress initial blank or end</label>
+      <label v-if="whisper" class="inline"><input v-model="d.suppress_blank" type="checkbox" /> Suppress initial blank or end</label>
       <label class="block">Excluded tokens
         <select class="field" v-model="d.suppress">
           <option value="default">Model defaults</option>

@@ -238,7 +238,8 @@ function pauseOthers(event) {
             <button v-if="!running(data)" type="button" class="link" :disabled="!!job.operation" @click="remove(job)">Delete job record</button>
           </div>
         </section>
-        <TextJobResult v-if="textJobs[data.endpoint] && data.result" :key="selected" :data="data.result" :ocr="data.endpoint === '/v1/ocr'" />
+        <TextJobResult v-if="textJobs[data.endpoint] && data.result" :key="selected" :data="data.result" :ocr="data.endpoint === '/v1/ocr'"
+          :languages="data.endpoint === '/v1/audio/languages'" :answer="data.endpoint === '/v1/audio/answers'" />
         <DepthResult v-if="stats" :key="selected" format="json" :data="stats" />
         <SpeechRegions v-if="speech" :key="selected" :data="speech" />
         <p v-if="speechError" role="alert" class="error">{{ speechError }}</p>
