@@ -3192,9 +3192,18 @@ unsafe fn rows_k_inner<const TC: usize, const WIDE: bool, const VNNI256: bool>(
         }
         start += 2 * half;
     }
+    // Ordinary GGUF files can use a fixed stride for the whole range.
+    // For a file interleaved on another machine, undo the layout into
+    // one reusable row, avoiding a fresh allocation per output.
+    let stride = m.row_bytes();
+    let mut plain = if m.x4 { vec![0; stride] } else { Vec::new() };
     for r in start..r1 {
-        let row = m.plain_row(r);
-        let row = row.as_ptr();
+        let row = if m.x4 {
+            super::repack::plain_blocks(m.kind, &m.data, stride, r, 0, m.n_in / QK_K, &mut plain);
+            plain.as_ptr()
+        } else {
+            m.data[r * stride..(r + 1) * stride].as_ptr()
+        };
         // Keep the prefetch out of the short-row loop. As we consume
         // wide rows, fetch the corresponding groups of a later row.
         let stream = TC > 1 && !m.x4 && m.n_in >= 4096;
@@ -3408,15 +3417,29 @@ unsafe fn q4k_two_rows<const FIVE: bool>(a: *const u8, b: *const u8, n_in: usize
             prefetch_step(Some(pb), sb, tsz);
         }
         let (a, b) = (a.add(sb * tsz), b.add(sb * tsz));
-        let (da, ma, sca, na) = k_factors(a);
-        let (db, mb, scb, nb) = k_factors(b);
-        let scales = _mm512_cvtepu8_epi32(_mm_set_epi64x(scb as i64, sca as i64));
-        let mins = _mm512_cvtepu8_epi32(_mm_unpacklo_epi16(_mm_cvtsi64_si128(na as i64), _mm_cvtsi64_si128(nb as i64)));
+        // Decode both 16-byte headers together. After the f16 scale
+        // and minimum of each row, the next four words hold the low
+        // factors for A and B, then their minima. The final two words
+        // hold the low nibbles for sub-blocks 4..8.
+        let ha = _mm_loadu_si128(a.cast());
+        let hb = _mm_loadu_si128(b.cast());
+        let first = _mm_unpacklo_epi32(ha, hb);
+        let last = _mm_unpackhi_epi32(ha, hb);
+        let dm = _mm_cvtph_ps(first);
+        let sm = _mm_alignr_epi8::<8>(last, first);
+        let lo = _mm_and_si128(sm, _mm_set1_epi8(63));
+        let high = _mm_and_si128(_mm_srli_epi16::<2>(sm), _mm_set1_epi8(48));
+        let nibbles = _mm_unpackhi_epi64(last, _mm_srli_epi16::<4>(last));
+        let hi = _mm_or_si128(high, _mm_and_si128(nibbles, _mm_set1_epi8(15)));
+        let scales = _mm512_cvtepu8_epi32(_mm_unpacklo_epi32(lo, hi));
+        // k_pairs interleaves the two rows' sums in groups of two.
+        let order = _mm_setr_epi8(0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15);
+        let mins = _mm512_cvtepu8_epi32(_mm_shuffle_epi8(_mm_unpackhi_epi32(lo, hi), order));
         let w = [q4k_codes::<FIVE>(a), q4k_codes::<FIVE>(b)];
         let t = q4k_pair_terms(w, scales, mins, x, sb * QK_K, sb * QK_K);
         let dx = _mm_set1_ps(*x.kd.add(sb));
-        let add = _mm_mul_ps(_mm_setr_ps(da, db, 0., 0.), dx);
-        let sub = _mm_mul_ps(_mm_setr_ps(ma, mb, 0., 0.), dx);
+        let add = _mm_mul_ps(_mm_shuffle_ps::<0x88>(dm, dm), dx);
+        let sub = _mm_mul_ps(_mm_shuffle_ps::<0xdd>(dm, dm), dx);
         let s = _mm_fmadd_ps(t, add, acc);
         acc = _mm_fnmadd_ps(_mm_movehl_ps(t, t), sub, s);
     }
