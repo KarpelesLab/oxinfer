@@ -192,7 +192,7 @@ __device__ __forceinline__ void dmv_out(float* y, float a, float b, unsigned int
 }
 
 // DENSE_SWEEP: 0 for common kernels, 1 for Q4, 2 for affine Q4,
-// 3 for GB10 BF16. These constants are common to all four modules.
+// 3 for GB10 BF16, 4 for GB10 Q8.
 #define Q4A_PLANES 3
 #define DMVK_TILE 1024
 #define DMVK_NR 4
@@ -356,8 +356,8 @@ extern "C" __global__ void dmvk_f32_t(DW w, DW w2, const float* x, unsigned int 
 
 #endif // !DENSE_SWEEP
 
-#if __CUDA_ARCH__ == 1210 && (!DENSE_SWEEP || DENSE_SWEEP == 3)
-// GB10 native BF16 projections and float routers. Reduce up to 32
+#if __CUDA_ARCH__ == 1210 && (!DENSE_SWEEP || DENSE_SWEEP == 3 || DENSE_SWEEP == 4)
+// GB10 native BF16 and Q8 projections and float routers. Reduce up to 32
 // scores together. Keep the same order of additions as warp_sum by
 // exchanging the half the partner needs, one float at a time.
 template <int N>
@@ -375,17 +375,18 @@ __device__ __forceinline__ float dmv_sum(float* z, unsigned lane) {
     return z[0];
 }
 
-// The same groups of eight values per lane and the same sum of
-// chunks as dmv<F>. Input widths are multiples of 256. Each warp
+// The same chunks and the same sum as dmv<F>. Input widths are
+// multiples of 256 for floats and 512 for Q8. Each warp
 // computes NR rows for NT tokens, including both matrices of a pair.
 template <int F, int NR, int NT, int BW, bool PAIR = false>
 __device__ __forceinline__ void dmv_tiled(DW w, const float* x, unsigned xs, float* y, unsigned ys, unsigned no, unsigned ni,
                                            unsigned t, DW w2 = {}, unsigned mode = 0, const float* gate = nullptr, unsigned gs = 0) {
-    static_assert(CH<F>::N == 8 && (NT * NR == 8 || NT * NR == 16 || NT * NR % 32 == 0));
-    // At 32 tokens a single tile fills 32 KiB. Smaller groups
-    // load the next tile while the current one is consumed.
-    constexpr int NB = NT == 32 ? 1 : 2;
-    __shared__ float4 tile[NB][NT][2][32];
+    static_assert(NT * NR == 8 || NT * NR == 16 || NT * NR % 32 == 0);
+    // Keep at most 32 KiB of input per block. Smaller groups load
+    // the next tile while the current one is consumed.
+    constexpr int N = CH<F>::N, PARTS = N / 4, STRIDE = 32 * N;
+    constexpr int NB = NT * STRIDE * sizeof(float) == 32768 ? 1 : 2;
+    __shared__ float4 tile[NB][NT][PARTS][32];
     unsigned lane = threadIdx.x & 31;
     unsigned row = (blockIdx.x * (BW / 32) + (threadIdx.x >> 5)) * NR;
     unsigned t0 = blockIdx.y * NT, nt = min((unsigned)NT, t - t0);
@@ -395,13 +396,12 @@ __device__ __forceinline__ void dmv_tiled(DW w, const float* x, unsigned xs, flo
     const bool aligned = ((((size_t)x) | ((size_t)xs * 4)) & 15) == 0;
     auto stage = [&](unsigned i) {
 #pragma unroll
-        for (unsigned j = threadIdx.x; j < NT * 64; j += BW) {
-            // Separate the two halves of a chunk so a warp can read
-            // them consecutively. XOR the second half by four float4s
-            // so eight lanes writing the tile use all 32 banks.
-            unsigned tok = j / 64, col = j % 64, half = col & 1;
-            float4* dst = &tile[i % NB][tok][half][(col / 2) ^ (half * 4)];
-            const float* src = x + (size_t)min(tok, nt - 1) * xs + i * 256 + col * 4;
+        for (unsigned j = threadIdx.x; j < NT * (STRIDE / 4); j += BW) {
+            // Store the float4 vectors in separate planes. XOR the
+            // lane index so eight adjacent writers cover all 32 banks.
+            unsigned tok = j / (STRIDE / 4), col = j % (STRIDE / 4), part = col % PARTS;
+            float4* dst = &tile[i % NB][tok][part][(col / PARTS) ^ (part * (8 / PARTS))];
+            const float* src = x + (size_t)min(tok, nt - 1) * xs + i * STRIDE + col * 4;
             if (F == 4 || aligned) {
                 unsigned addr = (unsigned)__cvta_generic_to_shared(dst);
                 asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src) : "memory");
@@ -413,7 +413,7 @@ __device__ __forceinline__ void dmv_tiled(DW w, const float* x, unsigned xs, flo
     };
     if (NB == 2) stage(0);
 #pragma unroll 1
-    for (unsigned i = 0; i < ni / 256; i++) {
+    for (unsigned i = 0; i < ni / STRIDE; i++) {
         if (NB == 1) {
             __syncthreads();
             stage(i);
@@ -426,11 +426,19 @@ __device__ __forceinline__ void dmv_tiled(DW w, const float* x, unsigned xs, flo
         }
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
-        if (NB == 2 && i + 1 < ni / 256) stage(i + 1);
+        if (NB == 2 && i + 1 < ni / STRIDE) stage(i + 1);
 #pragma unroll
         for (int j = 0; j < NT; j++) {
-            float4 u = tile[i % NB][j][0][lane], v = tile[i % NB][j][1][lane ^ 4];
-            float q[8] = {u.x, u.y, u.z, u.w, v.x, v.y, v.z, v.w};
+            if (F == 1 && !PAIR && (unsigned)j >= nt) break;
+            float q[N];
+#pragma unroll
+            for (int g = 0; g < PARTS; g++) {
+                float4 v = tile[i % NB][j][g][lane ^ (g * (8 / PARTS))];
+                q[4 * g] = v.x;
+                q[4 * g + 1] = v.y;
+                q[4 * g + 2] = v.z;
+                q[4 * g + 3] = v.w;
+            }
 #pragma unroll
             for (int r = 0; r < NR; r++) {
                 a[j * NR + r] = __fadd_rn(a[j * NR + r], wc[r].dot(q));
@@ -464,13 +472,20 @@ extern "C" __global__ void __launch_bounds__(128, 4) droute8(const float* w, con
 #define DMVB(NAME, NT, NR, PAIR) \
 extern "C" __global__ void NAME(DW w, DW w2, const float* x, unsigned xs, float* y, unsigned ys, unsigned no, unsigned ni, \
                                 unsigned mode, const float* gate, unsigned gs, unsigned nt) { \
-    dmv_tiled<0, NR, NT, 256, PAIR>(w, x, xs, y, ys, no, ni, nt, w2, mode, gate, gs); \
+    dmv_tiled<DENSE_SWEEP == 4 ? 1 : 0, NR, NT, 256, PAIR>(w, x, xs, y, ys, no, ni, nt, w2, mode, gate, gs); \
 }
+#if DENSE_SWEEP == 4
+DMVB(dmvk2_q8, 2, 4, false)   DMVB(dmvk2p_q8, 2, 4, true)
+DMVB(dmvk4_q8, 4, 4, false)   DMVB(dmvk4p_q8, 4, 4, true)
+DMVB(dmvk8_q8, 8, 4, false)   DMVB(dmvk8p_q8, 8, 2, true)
+DMVB(dmvk16_q8, 16, 4, false) DMVB(dmvk16p_q8, 16, 2, true)
+#else
 DMVB(dmvk2_bf, 2, 4, false)   DMVB(dmvk2p_bf, 2, 4, true)
 DMVB(dmvk4_bf, 4, 4, false)   DMVB(dmvk4p_bf, 4, 4, true)
 DMVB(dmvk8_bf, 8, 4, false)   DMVB(dmvk8p_bf, 8, 4, true)
 DMVB(dmvk16_bf, 16, 4, false) DMVB(dmvk16p_bf, 16, 2, true)
 DMVB(dmvk32_bf, 32, 4, false) DMVB(dmvk32p_bf, 32, 2, true)
+#endif
 #endif
 #endif
 

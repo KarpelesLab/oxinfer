@@ -275,7 +275,8 @@ impl QwenModel<'_> {
     /// Number of independent sessions in a wide exact plan. Both GB10
     /// and M3 take 16 for Qwen3.5 MoE with Gated DeltaNet and MiniCPM5
     /// with sigmoid routing. GB10 also has 32-session kernels for Qwen4
-    /// and for dense stacks whose gates mostly use tiled GGUF or BF16 products.
+    /// and dense stacks whose gates mostly use tiled GGUF or BF16 products.
+    /// Native Q8 tiles on GB10 cover up to 16 sessions.
     fn gpu_rows_limit(&self, be: &dyn crate::gpu::Backend) -> usize {
         if self.stream.is_some() {
             return 8;
@@ -308,6 +309,7 @@ impl QwenModel<'_> {
                     }
                 }
                 crate::model::Weight::Bf16(..) if self.cfg.hidden_size.is_multiple_of(256) => tiled += 1,
+                crate::model::Weight::Q8(_) if self.cfg.hidden_size.is_multiple_of(512) => wide += 1,
                 _ => {}
             }
         }

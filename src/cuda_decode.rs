@@ -173,12 +173,13 @@ fn gemm_format(k: &super::GgKernels) -> bool {
     k.mvqt.is_null() || !mvqt_on() || *ALL.get_or_init(|| std::env::var("OXINFER_CUDA_MULTI_GEMM").is_ok_and(|v| v == "all"))
 }
 
-/// Native matvec kernels for a multi-token step. Both paths preserve
+/// Native matvec kernels for a multi-token step. All preserve
 /// the one-token products and reduction order.
 #[derive(Clone, Copy)]
 enum MvMulti {
     Standard([F; 3]),
     Bf16 { kernels: [F; 5], pair: bool },
+    Q8 { kernels: [F; 4], pair: bool },
 }
 
 impl MvMulti {
@@ -186,16 +187,18 @@ impl MvMulti {
         match self {
             Self::Standard(_) => 8,
             Self::Bf16 { .. } => 32,
+            Self::Q8 { .. } => 16,
         }
     }
 
-    /// Select the smallest tile that covers this group. For 16 or
-    /// 32 tokens the BF16 gate/up pairs take two rows per warp.
+    /// Select the smallest tile that covers this group. Large
+    /// gate/up tiles take two rows per warp to fit in registers.
     fn tile(self, nt: u32) -> (F, u32) {
         let index = (nt.max(2).next_power_of_two().ilog2() - 1) as usize;
         match self {
             Self::Standard(kernels) => (kernels[index], 32),
             Self::Bf16 { kernels, pair } => (kernels[index], if pair && nt > 8 { 16 } else { 32 }),
+            Self::Q8 { kernels, pair } => (kernels[index], if pair && nt > 4 { 16 } else { 32 }),
         }
     }
 }
@@ -691,70 +694,88 @@ fn expert_down<const SLOTS: usize>(kinds: &[crate::ggml::GgmlType], planes: bool
     }
 }
 
-/// Compare every native BF16 tile with individual steps. A gate
+/// Compare every native BF16 and Q8 tile with individual steps. A gate
 /// has one value per token, output padding must stay untouched, and
 /// streamed weights can start eight bytes off a 16-byte boundary.
 #[test]
-fn gb10_bf16_tiles_match_steps() {
+fn gb10_native_tiles_match_steps() {
     let Some(be) = super::tests::backend() else { return };
     if !be.is_gb10() {
         return;
     }
-    let (ni, no, rows, gs) = (768u32, 37u32, 32u32, 5u32);
-    let ys = no + 3;
-    let single = be.func("dmv_bf").unwrap();
-    assert_eq!(be.mv_multi("bf", false, 288).unwrap().width(), 8);
-    assert!(be.bf_sweep.get().is_none());
-    let mut seed = 137u64;
-    let mut rnd = || {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        (seed >> 40) as f32 * (1.0 / 16777216.0) - 0.5
-    };
-    let data: Vec<_> = (0..ni * no + 4).map(|_| half::bf16::from_f32(rnd() * 0.1).to_bits()).collect();
-    let q = be.upload_bytes(data.as_ptr().cast(), data.len() * 2).unwrap();
-    let [w, w2] = [q, q + 8].map(|q| Dw { q, ..Dw::default() });
-    let input: Vec<_> = (0..rows * (ni + 3)).map(|_| rnd()).collect();
-    let x = be.upload_bytes(input.as_ptr().cast(), input.len() * 4).unwrap();
-    let init = vec![0.137f32; (rows * ys) as usize];
-    let y = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
-    for mode in 0u32..=4 {
-        let tiled = be.mv_multi("bf", mode == 2 || mode == 3, ni as usize).unwrap();
-        assert_eq!(tiled.width(), rows as usize);
-        for xs in [ni, ni + 3] {
-            assert!(be.htod(y, &init));
-            let mut expected = init.clone();
-            for t in 0..rows {
-                let (xa, ya, gate) = (x + (4 * t * xs) as u64, y + (4 * t * ys) as u64, x + (4 * t * gs) as u64);
-                assert!(be.launch(
-                    single,
-                    (no.div_ceil(MV_ROWS * MV_NR), 1),
-                    32 * MV_ROWS,
-                    &mut args![w, w2, xa, ya, no, ni, mode, gate],
-                ));
-            }
-            assert!(be.dtoh(&mut expected, y));
-            for n in [1u32, 2, 3, 4, 5, 8, 9, 16, 17, 24, 31, rows] {
-                let (f, outputs) = tiled.tile(n);
+    for (name, width, ni) in [("bf", 32u32, 768u32), ("q8", 16, 1536)] {
+        let (no, gs) = (37u32, 5u32);
+        let ys = no + 3;
+        let single = be.func(&format!("dmv_{name}")).unwrap();
+        assert_eq!(be.mv_multi(name, false, 288).unwrap().width(), 8);
+        assert!(be.q8_sweep.get().is_none());
+        if name == "bf" {
+            assert!(be.bf_sweep.get().is_none());
+        }
+        let mut seed = 137u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 40) as f32 * (1.0 / 16777216.0) - 0.5
+        };
+        let mut buffers = Vec::new();
+        let [w, w2] = if name == "bf" {
+            let data: Vec<_> = (0..ni * no + 4).map(|_| half::bf16::from_f32(rnd() * 0.1).to_bits()).collect();
+            let q = be.upload_bytes(data.as_ptr().cast(), data.len() * 2).unwrap();
+            buffers.push(q);
+            [q, q + 8].map(|q| Dw { q, ..Dw::default() })
+        } else {
+            [(); 2].map(|_| {
+                let values: Vec<_> = (0..ni * no).map(|_| (rnd() * 256.0) as i8).collect();
+                let scales: Vec<_> = (0..ni * no / 32).map(|_| rnd() * 0.001).collect();
+                let q = be.upload_bytes(values.as_ptr().cast(), values.len()).unwrap();
+                let s = be.upload_bytes(scales.as_ptr().cast(), scales.len() * 4).unwrap();
+                buffers.extend([q, s]);
+                Dw { q, s, ..Dw::default() }
+            })
+        };
+        let input: Vec<_> = (0..width * (ni + 3)).map(|_| rnd()).collect();
+        let x = be.upload_bytes(input.as_ptr().cast(), input.len() * 4).unwrap();
+        let init = vec![0.137f32; (width * ys) as usize];
+        let y = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
+        for mode in 0u32..=4 {
+            let tiled = be.mv_multi(name, mode == 2 || mode == 3, ni as usize).unwrap();
+            assert_eq!(tiled.width(), width as usize);
+            for xs in [ni, ni + 3] {
                 assert!(be.htod(y, &init));
-                assert!(be.launch(
-                    f,
-                    (no.div_ceil(outputs), 1),
-                    256,
-                    &mut args![w, w2, x, xs, y, ys, no, ni, mode, x, gs, n]
-                ));
-                let mut actual = init.clone();
-                assert!(be.dtoh(&mut actual, y));
-                let end = (n * ys) as usize;
-                assert!(
-                    actual[..end].iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "{mode}, {xs}, {n}"
-                );
-                assert_eq!(actual[end..], init[end..]);
+                let mut expected = init.clone();
+                for t in 0..width {
+                    let (xa, ya, gate) = (x + (4 * t * xs) as u64, y + (4 * t * ys) as u64, x + (4 * t * gs) as u64);
+                    assert!(be.launch(
+                        single,
+                        (no.div_ceil(MV_ROWS * MV_NR), 1),
+                        32 * MV_ROWS,
+                        &mut args![w, w2, xa, ya, no, ni, mode, gate],
+                    ));
+                }
+                assert!(be.dtoh(&mut expected, y));
+                for n in [1u32, 2, 3, 4, 5, 8, 9, 15, 16, 17, 24, 31, 32].into_iter().filter(|&n| n <= width) {
+                    let (f, outputs) = tiled.tile(n);
+                    assert!(be.htod(y, &init));
+                    assert!(be.launch(
+                        f,
+                        (no.div_ceil(outputs), 1),
+                        256,
+                        &mut args![w, w2, x, xs, y, ys, no, ni, mode, x, gs, n]
+                    ));
+                    let mut actual = init.clone();
+                    assert!(be.dtoh(&mut actual, y));
+                    let end = (n * ys) as usize;
+                    assert!(
+                        actual[..end].iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{name}, {mode}, {xs}, {n}"
+                    );
+                    assert_eq!(actual[end..], init[end..]);
+                }
             }
         }
-    }
-    for addr in [q, x, y] {
-        super::mem_free(&be.cu, addr);
+        for addr in buffers.into_iter().chain([x, y]) {
+            super::mem_free(&be.cu, addr);
+        }
     }
 }
 
@@ -4741,25 +4762,34 @@ impl CudaBackend {
         Some((self.func(&format!("{prefix}_{name}"))?, row))
     }
 
-    /// Compile one module for both native BF16 layouts on first use.
-    fn bf16_multi(&self, pair: bool) -> Option<MvMulti> {
-        let module = self
-            .bf_sweep
-            .get_or_init(|| self.compile_graph_module(0, 32, 3, "sweep-bf-fast-{sm}"));
-        let module = (*module)? as F;
-        let suffix = if pair { "p_bf" } else { "_bf" };
-        let kernel = |nt| self.module_kernel(module, &format!("dmvk{nt}{suffix}"));
-        let kernels = [kernel(2)?, kernel(4)?, kernel(8)?, kernel(16)?, kernel(32)?];
-        Some(MvMulti::Bf16 { kernels, pair })
+    /// Compile the native products on demand for each format.
+    fn tiled_multi(&self, name: &str, pair: bool, n_in: usize) -> Option<MvMulti> {
+        let (slot, id, tag) = match name {
+            "bf" if n_in.is_multiple_of(256) => (&self.bf_sweep, 3, "sweep-bf-fast-{sm}"),
+            "q8" if n_in.is_multiple_of(512) => (&self.q8_sweep, 4, "sweep-q8-fast-{sm}"),
+            _ => return None,
+        };
+        let module = (*slot.get_or_init(|| self.compile_graph_module(0, 32, id, tag)))? as F;
+        let p = if pair { "p" } else { "" };
+        let kernel = |nt| self.module_kernel(module, &format!("dmvk{nt}{p}_{name}"));
+        Some(if name == "bf" {
+            MvMulti::Bf16 {
+                kernels: [kernel(2)?, kernel(4)?, kernel(8)?, kernel(16)?, kernel(32)?],
+                pair,
+            }
+        } else {
+            MvMulti::Q8 {
+                kernels: [kernel(2)?, kernel(4)?, kernel(8)?, kernel(16)?],
+                pair,
+            }
+        })
     }
 
-    /// GB10 uses full tiles of 256 inputs. Keep the standard kernels
-    /// for partial tiles and when the optional module is unavailable.
+    /// Keep the standard kernels for partial input tiles and when
+    /// the optional module is unavailable.
     fn mv_multi(&self, name: &str, pair: bool, n_in: usize) -> Option<MvMulti> {
-        if name == "bf"
-            && self.is_gb10()
-            && n_in.is_multiple_of(256)
-            && let Some(tiled) = self.bf16_multi(pair)
+        if self.is_gb10()
+            && let Some(tiled) = self.tiled_multi(name, pair, n_in)
         {
             return Some(tiled);
         }

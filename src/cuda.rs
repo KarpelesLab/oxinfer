@@ -2556,6 +2556,9 @@ pub struct CudaBackend {
     q4_sweeps: [std::sync::OnceLock<Option<usize>>; 2],
     /// GB10 native BF16 projections. Loaded only by multi-token plans.
     bf_sweep: std::sync::OnceLock<Option<usize>>,
+    /// Native Q8 products have their own module to avoid compiling them
+    /// for models that use only BF16.
+    q8_sweep: std::sync::OnceLock<Option<usize>>,
     /// Some(true) compresses each eligible upload. Auto only acts when
     /// a model can avoid a split, before its plans are built.
     dfloat11: Option<bool>,
@@ -2762,6 +2765,7 @@ impl CudaBackend {
             decode_modules: Default::default(),
             q4_sweeps: Default::default(),
             bf_sweep: Default::default(),
+            q8_sweep: Default::default(),
             dfloat11: dfloat11::setting(std::env::var("OXINFER_CUDA_DFLOAT11").ok().as_deref(), limit),
             dfloat11_kernel: Default::default(),
             integrated: integrated != 0,
