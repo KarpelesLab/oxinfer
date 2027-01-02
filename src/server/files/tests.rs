@@ -320,6 +320,58 @@ fn save_media_and_release_failed_batch() {
 }
 
 #[test]
+fn background_documents_keep_subtitles_and_bound_large_results() {
+    let dir = TestDir::new("file-document-worker");
+    let api = server(&dir);
+    let path = "/v1/audio/transcriptions";
+    let req = ApiRequest::post_json(path, "{}").with_authorization("Bearer boot");
+    let who = owner(&api, &req).unwrap();
+    let chunks = |ty: &str, data: Vec<u8>| Output::Stream {
+        content_type: ty.into(),
+        producer: Box::new(move |sink| {
+            for b in data.chunks(2033) {
+                if !sink(b) {
+                    break;
+                }
+            }
+        }),
+    };
+    let run = |out, format| {
+        Batch::new(&api, who)
+            .respond_checked(path, &[], out, Some(format), |r, _| {
+                assert!(r.body.len() <= jobs::MAX_RESULT);
+                Ok(())
+            })
+            .map(|o| json(o.collect()))
+    };
+    let small = run(chunks("text/plain; charset=utf-8", b"WEBVTT\n".to_vec()), "vtt").unwrap();
+    assert_eq!(small, json!({"text":"WEBVTT\n","response_format":"vtt"}));
+    let batch = json!([{"text":"one"},{"text":"two"}]);
+    assert_eq!(
+        run(chunks("application/json", batch.to_string().into_bytes()), "json").unwrap(),
+        batch
+    );
+    let empty = run(chunks("text/markdown", vec![]), "markdown").unwrap();
+    assert_eq!(empty["text"], "");
+    assert!(run(chunks("text/plain", vec![0xff]), "text").is_err());
+    let long = vec![b'x'; jobs::MAX_RESULT + 1];
+    let large = run(chunks("text/plain", long.clone()), "srt").unwrap();
+    assert_eq!(large["filename"], "output.srt");
+    assert_eq!(large["response_format"], "srt");
+    assert_eq!(call(&api, "GET", large["download_url"].as_str().unwrap(), "", b"", 200).body, long);
+    // The JSON envelope can put a highly escaped text response over the line.
+    let escaped = run(chunks("text/plain", vec![b'\n'; jobs::MAX_RESULT / 2]), "text").unwrap();
+    assert_eq!(escaped["filename"], "output.txt");
+    let count = api.files.entries().items.len();
+    let cancelled = Batch::new(&api, who).respond_checked(path, &[], chunks("text/plain", long), Some("srt"), |_, ids| {
+        assert_eq!(ids.len(), 1);
+        Err(crate::server::activity::cancelled_error())
+    });
+    assert!(cancelled.is_err());
+    assert_eq!(api.files.entries().items.len(), count);
+}
+
+#[test]
 fn image_reference_mode_survives_worker_transfer_framing() {
     let dir = TestDir::new("file-image-worker");
     let api = server(&dir);

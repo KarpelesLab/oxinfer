@@ -7,22 +7,27 @@ use std::collections::VecDeque;
 
 const MAX_ACTIVE: usize = 8;
 const KEEP: usize = 64;
-const MAX_RESULT: usize = 512 << 10;
+pub(super) const MAX_RESULT: usize = 512 << 10;
+
+pub(in crate::server) fn document(path: &str) -> bool {
+    matches!(path, "/v1/audio/transcriptions" | "/v1/audio/translations" | "/v1/ocr")
+}
 
 /// Routes which can produce a bounded reference response. Video generation
 /// and background Responses have their own job stores and event types.
 pub(in crate::server) fn supported(path: &str) -> bool {
-    matches!(
-        path,
-        "/v1/images/generations"
-            | "/v1/images/edits"
-            | "/v1/images/world"
-            | "/v1/images/depth"
-            | "/v1/videos/depth"
-            | "/v1/images/segment"
-            | "/v1/audio/speech"
-            | "/v1/audio/isolations"
-    )
+    document(path)
+        || matches!(
+            path,
+            "/v1/images/generations"
+                | "/v1/images/edits"
+                | "/v1/images/world"
+                | "/v1/images/depth"
+                | "/v1/videos/depth"
+                | "/v1/images/segment"
+                | "/v1/audio/speech"
+                | "/v1/audio/isolations"
+        )
 }
 
 // Descriptors can be the whole result (WAV, GLB), a batch entry, or one
@@ -48,6 +53,7 @@ fn visit_files(v: &mut Value, f: &mut impl FnMut(&mut Value)) {
 
 pub(super) struct Options {
     callback: Option<callback::Ticket>,
+    format: &'static str,
 }
 
 impl Options {
@@ -71,7 +77,17 @@ impl Options {
         if fields["stream_format"] == "sse" {
             return Err(ApiError::bad("poll asynchronous jobs instead of streaming").param("stream_format"));
         }
-        Ok(Some(Self { callback }))
+        // Subtitle formats share a text/plain MIME type. Keep only a known
+        // format name, never arbitrary form data, in the job record.
+        let format = match fields["response_format"].as_str().map(str::trim) {
+            Some("srt") => "srt",
+            Some("vtt") => "vtt",
+            Some("markdown") => "markdown",
+            Some("text") => "text",
+            Some("verbose_json") => "verbose_json",
+            _ => "json",
+        };
+        Ok(Some(Self { callback, format }))
     }
     pub(super) fn form(api: &Api, parts: &mut Vec<media::Part<'_>>) -> ApiResult<Option<Self>> {
         let control = |name: &str| matches!(name, "async" | "callback_url" | "callback_secret");
@@ -92,6 +108,9 @@ impl Options {
                 ("async" | "stream", "false" | "0") => Value::Bool(false),
                 _ => Value::String(s.to_string()),
             };
+        }
+        if let Some(format) = parts.iter().find(|p| p.name == "response_format" && p.data.len() < 64) {
+            fields["response_format"] = format.text().into();
         }
         let options = Self::take(api, &mut fields)?;
         if options.is_some() {
@@ -132,6 +151,7 @@ pub(in crate::server) struct Job {
     owner: Owner,
     model: Option<String>,
     endpoint: String,
+    format: &'static str,
     receipt: Option<callback::Receipt>,
     created: u64,
     state: Mutex<State>,
@@ -290,7 +310,8 @@ fn run(api: &Arc<Api>, job: &Job, req: &ApiRequest, path: &str, images: ImageInp
     let complete = || ApiError::new(502, "a background job needs a complete media response");
     let batch = inference.files.take().ok_or_else(complete)?;
     let mut result = None;
-    let out = batch.respond_checked(path, &req.body, output, |response, ids| {
+    let format = document(path).then_some(job.format);
+    let out = batch.respond_checked(path, &req.body, output, format, |response, ids| {
         if response.body.len() > MAX_RESULT {
             return Err(ApiError::new(413, "media result metadata exceeds the job limit"));
         }
@@ -356,6 +377,7 @@ pub(super) fn start(
         owner,
         model,
         endpoint: path.to_string(),
+        format: options.format,
         receipt: options.callback.as_ref().map(|t| t.receipt.clone()),
         created: now(),
         state: Default::default(),

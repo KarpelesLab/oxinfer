@@ -771,6 +771,23 @@ mod tests {
         assert_eq!(v["text"], "x\nx");
         assert_eq!(v["lines"].as_array().unwrap().len(), 2);
         assert_eq!(v["lines"][0]["script"], "latin");
+        let capture = api.callbacks.capture();
+        let mut background = body;
+        background["callback_url"] = "https://hooks.example/ocr".into();
+        let local = |mut req: ApiRequest| {
+            req.peer = Some("127.0.0.1:12345".into());
+            api.handle(&req).collect()
+        };
+        let queued = local(ApiRequest::post_json("/v1/ocr", &background.to_string()));
+        assert_eq!(queued.status, 202, "{}", String::from_utf8_lossy(&queued.body));
+        let job: Value = serde_json::from_slice(&queued.body).unwrap();
+        let event = capture.next();
+        assert_eq!(event["id"], job["id"]);
+        assert_eq!(event["event"], "job.completed");
+        let status = local(ApiRequest::new("GET", job["status_url"].as_str().unwrap(), None, vec![]));
+        let result: Value = serde_json::from_slice(&status.body).unwrap();
+        assert_eq!(result["result"]["text"], v["text"]);
+        assert_eq!(result["result"]["lines"], v["lines"]);
         // Text out, a bad option, a wrong kind of model.
         let body = json!({ "model": "ocr", "file": crate::b64::encode(&png), "response_format": "text" });
         let Output::Full(r) = api.handle(&ApiRequest::post_json("/v1/ocr", &body.to_string())) else {

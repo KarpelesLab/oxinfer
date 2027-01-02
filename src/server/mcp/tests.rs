@@ -1397,7 +1397,17 @@ fn zonos_small_shares_one_local_speech_model_across_mcp_and_http() {
     let dir = TestDir::new("mcp-small");
     let model = dir.join("bundle");
     crate::zonos::small::write_test_bundle(&model).unwrap();
-    let api = server(&dir, &format!("api_key=boot;model=voice={},device=cpu", model.display()));
+    let whisper = dir.join("whisper");
+    std::fs::create_dir(&whisper).unwrap();
+    crate::whisper::tiny::write(&whisper, 2).unwrap();
+    let api = server(
+        &dir,
+        &format!(
+            "api_key=boot;model=voice={},device=cpu;model=asr={},device=cpu",
+            model.display(),
+            whisper.display()
+        ),
+    );
     let key = api.add_key(None, crate::server::KeyRole::User).unwrap();
     let call = |name: &str, args: Value| {
         let r = rpc(&api, "tools/call", json!({"name":name,"arguments":args}), &key);
@@ -1433,6 +1443,9 @@ fn zonos_small_shares_one_local_speech_model_across_mcp_and_http() {
         "oxinfer_depth",
         "oxinfer_speech",
         "oxinfer_isolate_audio",
+        "oxinfer_transcribe",
+        "oxinfer_translate",
+        "oxinfer_ocr",
     ] {
         assert_eq!(properties(name)["async"]["type"], "boolean", "{name}");
         assert_eq!(properties(name)["callback_url"]["type"], "string");
@@ -1491,6 +1504,30 @@ fn zonos_small_shares_one_local_speech_model_across_mcp_and_http() {
             .handle(&ApiRequest::new("GET", file["download_url"].as_str().unwrap(), None, vec![]))
             .collect();
         assert_eq!(crate::b64::encode(&wav.body), block["data"]);
+        for (tool, format) in [("oxinfer_transcribe", "text"), ("oxinfer_translate", "verbose_json")] {
+            // Reuse the WAV from the first job without sending it to the harness.
+            let submitted = call(
+                tool,
+                json!({
+                    "model":"asr","file":file["file_id"],"language":"fr","response_format":format,
+                    "callback_url":"https://hooks.example/transcript"
+                }),
+            );
+            let id = &submitted["structuredContent"]["id"];
+            assert!(id.is_string());
+            let event = capture.next();
+            assert_eq!(event["id"], *id);
+            assert!(event.get("result").is_none());
+            let poll = call("oxinfer_media_job", json!({"id":id}));
+            let result = &poll["structuredContent"]["result"];
+            assert!(result["text"].is_string(), "{poll}");
+            if format == "text" {
+                assert_eq!(result["response_format"], "text");
+            } else {
+                assert_eq!(result["task"], "translate");
+                assert!(result["segments"].is_array());
+            }
+        }
         let chat = call("oxinfer_chat", json!({"model":"voice","prompt":"hi","max_tokens":2}));
         assert_eq!(chat["structuredContent"]["usage"]["prompt_tokens"], 7);
         let body = json!({"model":"voice","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hi"},{"role":"user","content":"next"}],"max_tokens":2,"stream":true,"stream_options":{"include_usage":true}});

@@ -506,11 +506,15 @@ are returned even if the server cannot retain the image.
 
 With temporary files enabled, set `async` to true to get a job ID immediately.
 Supported tools include `oxinfer_generate_image`, `oxinfer_edit_image`,
-`oxinfer_segment`, `oxinfer_depth`, `oxinfer_world`, `oxinfer_speech` and
-`oxinfer_isolate_audio`.
+`oxinfer_segment`, `oxinfer_depth`, `oxinfer_world`, `oxinfer_speech`,
+`oxinfer_isolate_audio`, `oxinfer_transcribe`, `oxinfer_translate` and
+`oxinfer_ocr`.
 Call `oxinfer_media_job` with that `id` on the same server to see progress.
 To find a lost ID, use `oxinfer_media_jobs`. Filter your recent jobs by
 `endpoint` or `status` and set `limit` to keep the list short.
+Transcripts and OCR pages are returned directly in `result` (including
+`result.text` for subtitles and Markdown). Encoded results larger than
+512 KiB use a signed file instead.
 On completion, reuse the [file IDs in the result](server.md#background-media-jobs)
 in the next call. Keep signed
 download URLs private. Use `oxinfer_cancel_media_job` to stop generation

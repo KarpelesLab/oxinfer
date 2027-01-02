@@ -26,7 +26,12 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
         props["params"] = json!({"type":"object","description":"Additional native API body fields. Omit streaming options. Do not repeat fields supplied above."});
         let media_job = has_files && inference_path(name).is_some_and(super::super::files::jobs::supported);
         if media_job {
-            props["async"] = json!({"type":"boolean","description":"Return a job ID immediately. Use oxinfer_media_job to check progress and get file IDs when complete. Omit file_mode or use reference."});
+            let hint = if inference_path(name).is_some_and(super::super::files::jobs::document) {
+                "Return a job ID immediately. Use oxinfer_media_job for progress and the transcript or page in result. Large results use a file_id and download_url."
+            } else {
+                "Return a job ID immediately. Use oxinfer_media_job to check progress and get file IDs when complete. Omit file_mode or use reference."
+            };
+            props["async"] = json!({"type":"boolean","description":hint});
         }
         if media_job || matches!(name, "responses" | "generate_video") {
             props["callback_url"] = json!({"type":"string","format":"uri","maxLength":2048,"pattern":"^https://","description":"Optional HTTPS endpoint for one POST with job id, terminal status and relative result paths. Only use a receiver the user requests. For Responses set background=true. No prompts, media or API keys are sent."});

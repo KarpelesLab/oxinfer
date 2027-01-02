@@ -457,6 +457,25 @@ model options and permissions are the same as for a synchronous request.
 | `images/world` | A GLB, PLY, HTML viewer or radial depth file in `result` |
 | `audio/speech` | A file in `result` for one utterance, or `result.data[]` for a batch |
 | `audio/isolations` | A file in `result`, or `result.voice` and `result.background` for JSON output |
+| `audio/transcriptions`, `audio/translations`, `ocr` | The transcript, translation or page in `result`, or a file for large documents |
+
+#### Background transcription, translation and OCR
+
+Send the same multipart fields as for a synchronous request, or use a
+[temporary file ID](files.md). For example, to receive subtitles and a
+completion notification, submit a recording with
+
+```sh
+curl -sS "$OXINFER/v1/audio/transcriptions" -H "Authorization: Bearer $OXINFER_KEY" \
+  -F model=whisper -F file=@recording.wav -F response_format=srt \
+  -F callback_url=https://hooks.example.org/oxinfer/ready
+```
+
+GET the returned `status_url` with the same API key. JSON is available
+directly in `result`, including arrays for batches. Plain text, Markdown,
+SRT and WebVTT appear in `result.text` with `result.response_format`.
+If the encoded result exceeds 512 KiB, `result` contains a `file_id`
+and a signed `download_url` for the original response bytes instead.
 
 #### Background image generation and editing
 

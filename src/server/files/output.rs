@@ -65,6 +65,10 @@ impl Batch {
             "application/octet-stream" => "bin".to_string(),
             _ => super::super::world::extension(mime).map_or_else(|| media::extension(&bytes, Some(mime), None), String::from),
         };
+        self.save_as(bytes, mime, &ext)
+    }
+
+    fn save_as(&mut self, bytes: Vec<u8>, mime: &str, ext: &str) -> ApiResult<Value> {
         let mut e = Entry::new(self.owner, &format!("output.{ext}"), mime, Some(bytes.len()))?;
         e.data = Some(Arc::new(bytes));
         let file = create(&self.api, e)?;
@@ -254,7 +258,43 @@ fn binary(ct: &str) -> bool {
 
 impl Batch {
     pub(super) fn respond(self, path: &str, request: &[u8], out: Output) -> ApiResult<Output> {
-        self.respond_checked(path, request, out, |_, _| Ok(()))
+        self.respond_checked(path, request, out, None, |_, _| Ok(()))
+    }
+
+    // Short transcripts and pages remain directly readable by clients.
+    // Large ones (especially word timestamps) use the same expiring files
+    // as generated media, preserving the exact response bytes.
+    fn document(&mut self, r: ApiResponse, format: &str) -> ApiResult<ApiResponse> {
+        let (mime, extension) = match r.content_type.split(';').next().unwrap_or_default().trim() {
+            "application/json" => {
+                if r.body.len() <= jobs::MAX_RESULT {
+                    return Ok(r);
+                }
+                ("application/json", "json")
+            }
+            mime @ ("text/plain" | "text/markdown") => {
+                let text = std::str::from_utf8(&r.body).map_err(|_| malformed())?;
+                if text.len() <= jobs::MAX_RESULT {
+                    let inline = ApiResponse::json(r.status, &json!({"text":text, "response_format":format}));
+                    if inline.body.len() <= jobs::MAX_RESULT {
+                        return Ok(inline);
+                    }
+                }
+                (
+                    mime,
+                    match format {
+                        "srt" => "srt",
+                        "vtt" => "vtt",
+                        "markdown" => "md",
+                        _ => "txt",
+                    },
+                )
+            }
+            _ => return Err(malformed()),
+        };
+        let mut file = self.save_as(r.body, mime, extension)?;
+        file["response_format"] = format.into();
+        Ok(ApiResponse::json(r.status, &file))
     }
 
     /// Let a job accept the complete result before committing its files.
@@ -263,6 +303,7 @@ impl Batch {
         path: &str,
         request: &[u8],
         out: Output,
+        document: Option<&str>,
         check: impl FnOnce(&ApiResponse, &[String]) -> ApiResult<()>,
     ) -> ApiResult<Output> {
         // A local image request already moved its PNGs into the store. Keep
@@ -308,9 +349,9 @@ impl Batch {
                 });
             }
             Output::Stream { content_type, producer }
-                if binary(&content_type) || (media_json && content_type.starts_with("application/json")) =>
+                if document.is_some() || binary(&content_type) || (media_json && content_type.starts_with("application/json")) =>
             {
-                let limit = if content_type.starts_with("application/json") {
+                let limit = if document.is_some() || content_type.starts_with("application/json") {
                     super::super::peer::answer_cap(path, request).min(MAX_BYTES * 2)
                 } else {
                     MAX_BYTES
@@ -328,6 +369,12 @@ impl Batch {
             }
             other => return Ok(other),
         };
+        if let Some(format) = document {
+            let response = self.document(r, format)?;
+            check(&response, &self.unpublished)?;
+            self.commit();
+            return Ok(Output::Full(response));
+        }
         let value = if binary(&r.content_type) {
             self.save(r.body, &r.content_type)?
         } else if r.content_type.starts_with("application/json") {
