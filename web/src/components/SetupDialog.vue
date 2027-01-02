@@ -13,6 +13,7 @@ import { buildLoadOptions } from '../lib/loadOptions.js';
 const props = defineProps({
   spec: { type: String, required: true },
   model: { type: Object, default: null }, // its catalog entry, when it has one
+  precision: { type: String, default: '' },
 });
 const emit = defineEmits(['close', 'use', 'variant']);
 
@@ -64,7 +65,7 @@ async function compareFiles() {
 }
 
 const variants = computed(() => props.model?.variants || []);
-// The variant picked below (the recommended one at first): where it runs on this machine.
+// Start with the precision chosen in Compare, otherwise the recommendation.
 const chosen = computed(() => variants.value[variant.value]);
 const guessChat = computed(() => !props.model || props.model.kind === 'chat');
 const tuning = ref({});
@@ -277,7 +278,8 @@ watch([parsed, alias], schedulePlacement);
 
 onMounted(async () => {
   const rec = variants.value.findIndex((v) => v.recommended);
-  variant.value = rec >= 0 ? rec : 0;
+  const selected = variants.value.findIndex(v => v.label === props.precision);
+  variant.value = selected >= 0 ? selected : Math.max(0, rec);
   await nextTick();
   dlg.value?.showModal();
   // A download of this model already running (the page was reloaded): follow it.
@@ -337,7 +339,7 @@ onUnmounted(() => { watching?.abort(); cancelPlacement(); });
             <p v-if="plan.free !== null && plan.missing > 0 && !remote" :class="plan.fits ? 'hint' : 'error'">
               {{ fmtBytes(plan.free) }} free on the disk{{ plan.fits ? '.' : ': not enough room. Delete downloaded models in the list below first.' }}
             </p>
-            <p v-if="model" class="hint">{{ model.variants.length > 1 ? 'Recommended here' : 'Runs as' }}: {{ model.variants.find((v) => v.recommended)?.label || model.variants[0].label }}, {{ (model.variants.find((v) => v.recommended) || model.variants[0]).memory_gb.toFixed(1) }} GB of memory. Some pipelines fetch a few more parts when they load.</p>
+            <p v-if="chosen" class="hint">Selected {{ chosen.label }}<template v-if="chosen.memory_gb != null"> · {{ chosen.memory_gb.toFixed(1) }} GB of memory</template>. Some pipelines fetch a few more parts when they load.</p>
             <p v-if="chosen?.accelerator" class="accel"><strong>Runs on:</strong> {{ chosen.accelerator }}</p>
           </template>
         </template>

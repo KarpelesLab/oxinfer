@@ -5,7 +5,7 @@ import RuntimeSetup from './RuntimeSetup.vue';
 // quantizations, formats and derivatives), filtered by kind, ability, fit and text, sorted, and
 // expanded to pick a variant, read the note and set it up. The best variant for this machine is
 // preselected (one in use or downloaded, else the server's `family_pick`).
-import { computed, ref, toRefs, watch } from 'vue';
+import { computed, defineAsyncComponent, ref, toRefs, watch } from 'vue';
 import { store, allModels, modelTools, runtimeName, catalogDevice, catalogGroup, catalogGroups, catalogFamilies, catalogFit, catalogVersion, recommendedVariant, fmtParams, fmtGb, fmtWeights } from '../lib/native.js';
 
 const props = defineProps({
@@ -15,6 +15,19 @@ const props = defineProps({
   membersWith: { type: Function, default: () => [] },
 });
 const emit = defineEmits(['setup', 'use']);
+const CatalogCompare = defineAsyncComponent(() => import('./CatalogCompare.vue'));
+const comparing = ref(null);
+function compare(row) {
+  const first = row || shown.value[0];
+  if (!first) return;
+  if (row) {
+    const pair = store.catalogFilters.pair;
+    if (pair?.[1].model === row.m.model) pair.reverse();
+    else if (pair && pair[0].model !== row.m.model) pair[0] = { model: row.m.model, precision: '' };
+  }
+  const second = first.members.find(m => m !== first.m) || shown.value.find(f => f !== first)?.m || first.m;
+  comparing.value = { first: first.m.model, second: second.model };
+}
 
 const GROUPS = [
   ['all', 'All'],
@@ -370,11 +383,15 @@ function clearFilters() {
       <p class="hint result-count" role="status" aria-live="polite">
         <template v-if="catalog">
           {{ shown.length }} model{{ shown.length === 1 ? '' : 's' }} · {{ fitting.length }} version{{ fitting.length === 1 ? '' : 's' }}
+          <button v-if="shown.length" type="button" class="link" aria-haspopup="dialog" @click="compare()">Compare models</button>
           <template v-if="hidden"> · {{ hidden }} hidden by fit <button type="button" class="link" @click="fitsOnly = false">Show them</button></template>
           <button v-if="filtered" type="button" class="link" @click="clearFilters">Clear filters</button>
         </template>
       </p>
     </div>
+    <CatalogCompare v-if="comparing && catalog" v-bind="comparing" :models="catalog.models" :budget="budget"
+      :labels="CAP_LABEL" :state-of="stateOf" @close="comparing = null"
+      @setup="(spec, m, precision) => emit('setup', spec, m, precision)" />
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <p v-else-if="!catalog" class="hint" role="status">Checking this computer…</p>
     <p v-else-if="!shown.length" class="hint">No single version matches all the selected filters.</p>
@@ -466,6 +483,7 @@ function clearFilters() {
               </div>
               <div class="about">
                 <p class="mono spec">{{ f.m.model }}</p>
+                <button type="button" class="link" aria-haspopup="dialog" @click="compare(f)">Compare this version</button>
                 <p class="facts">{{ variantLine(f.m) }}</p>
                 <p v-if="accelText(f.m)" class="accel-line"><strong>Runs on:</strong> {{ accelText(f.m) }}</p>
                 <p v-if="f.m.disk_short_gb && !f.m.cached" class="error">{{ f.m.disk_short_gb.toFixed(1) }} GB short on disk.</p>

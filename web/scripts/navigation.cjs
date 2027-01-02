@@ -63,7 +63,10 @@ async function smoke(page, url) {
       }, {
         model: 'org/large', family: 'mini', family_name: 'Mini', kind: 'chat', packaging: 'large',
         params_b: 8, download_gb: 18, servable: true, capabilities: ['text', 'image-input', 'thinking'],
-        variants: [{ label: 'bf16', runs_on: 'streamed', memory_gb: 19, accel: { prefill: 'cuda', decode: 'cpu' } }],
+        variants: [
+          { label: 'bf16', runs_on: 'streamed', memory_gb: 19, decode_tok_s: 45.7, recommended: true, accel: { prefill: 'cuda', decode: 'cpu' } },
+          { label: '--quant q4', args: '--quant q4', runs_on: 'gpu', memory_gb: 6, accelerator: 'CUDA', decode_tok_s: 91.4 },
+        ],
       }, {
         model: 'inclusionAI/GroovaMusic', family: 'groovamusic', family_name: 'GroovaMusic',
         kind: 'music', params_b: 3.095, download_gb: 12.393, servable: false,
@@ -339,6 +342,34 @@ async function smoke(page, url) {
     assert.equal(overflow, 0, 'Keys page overflow at ' + width);
   }
   await page.goto(url + '?mode=models');
+  const compare = page.getByRole('dialog', { name: 'Compare models' });
+  await page.getByRole('button', { name: 'Compare models' }).click();
+  await compare.getByLabel('Model A').selectOption('org/large');
+  await compare.getByLabel('Model B').selectOption('AtomicChat/MiniCPM-o-5_5-Uncensored-GGUF');
+  await compare.getByText('Streams slowly').waitFor();
+  await compare.getByText('thinking', { exact: true }).waitFor();
+  await compare.getByText('tools', { exact: true }).waitFor();
+  await compare.getByLabel('Precision A').selectOption('--quant q4');
+  await compare.getByText('~91.4 tok/s').waitFor();
+  assert.equal(await compare.getByText('Fits on GPU').count(), 2);
+  await compare.getByRole('button', { name: 'Compare another precision' }).click();
+  await compare.getByText(/Both use the same checkpoint.*13 GB less memory.*100% higher decode rate/).waitFor();
+  assert.equal(await compare.getByLabel('Precision B').inputValue(), 'bf16');
+  await compare.getByLabel('Filter comparison choices').fill('neutrino');
+  assert.equal(await compare.getByLabel('Model A').inputValue(), 'org/large');
+  await compare.getByLabel('Model B').selectOption('FermionResearch/Neutrino-2');
+  assert.equal(await compare.getByRole('button', { name: 'Set up B…' }).count(), 0);
+  for (const width of [320, 375, 768, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    assert.equal(await compare.evaluate(el => el.scrollWidth - el.clientWidth), 0);
+  }
+  assert.equal(load, undefined);
+  await compare.getByRole('button', { name: 'Set up A…' }).click();
+  const selected = page.getByRole('dialog', { name: 'org/large' });
+  await selected.getByText(/Selected --quant q4/).waitFor();
+  assert.equal(await selected.getByRole('radio', { name: /q4/ }).isChecked(), true);
+  await selected.getByRole('button', { name: 'Close' }).click();
+  assert.equal(load, undefined);
   const groups = page.getByRole('group', { name: 'Kind of model' });
   for (const category of ['Speech to text', 'Text to speech', 'Audio', 'Chat']) {
     await groups.getByRole('button', { name: category + (category === 'Chat' ? ' 2' : ' 1'), exact: true }).click();

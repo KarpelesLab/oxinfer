@@ -572,8 +572,7 @@ export function recommendedVariant(m) {
 /// (0 on the GPU, 1 in memory, 2 streamed from disk, 3 far larger than memory, 4 short of disk
 /// space, 5 not served by this server). `budgetGb`: the memory for models (the catalog's
 /// `hardware.memory_budget_gb`).
-export function catalogFit(m, budgetGb) {
-  const v = recommendedVariant(m);
+export function catalogFit(m, budgetGb, v = recommendedVariant(m)) {
   if (m.kind === 'computer-use') return { rank: 5, cls: 'warn', text: 'Local service' };
   if (m.model === 'inclusionAI/GroovaMusic') return { rank: 5, cls: 'warn', text: 'Command line only' };
   if (v.runs_on === 'catalog-only') return { rank: 5, cls: 'warn', text: 'Catalog only' };

@@ -65,6 +65,16 @@ For a known checkpoint, the picker can show an estimate of its capabilities befo
 loading. The running model takes precedence. The appearance button cycles between the
 system setting, light and dark and saves the preference in this browser.
 
+Choose **Compare models** above the catalog, or expand a row and choose
+**Compare this version**. Search both lists by name, format or ability.
+The comparison shows capabilities in common and what only one side can do.
+For a checkpoint with several load precisions, **Compare another precision**
+puts the same checkpoint on both sides. Check how much memory each needs,
+where it runs and how its estimated decode speed changes. These estimates
+apply to the server hosting the page. **Set up A** or **Set up B** opens the
+normal setup dialog with that precision selected. Comparing models does
+not download or load them.
+
 The pages are in two levels (`web/src/components/NavBar.vue`). The top row has six entries:
 **Models**, **Chat**, **Create** (Image, Video), **Audio** (Transcribe, Speak, Voice chat, Isolate),
 **Tools** (Files, Embed, Rerank, Segment, Depth, OCR, Text tools, Decisions, Reports, Connect apps) and **Server** (Status, Cluster, API keys). Models and Chat are

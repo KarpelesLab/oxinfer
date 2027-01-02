@@ -78,8 +78,8 @@ async function loadCache() {
 
 // Pasted specs get the same notes and load options as a selection from
 // the catalog. Only an exact match applies, including a quant if present.
-function openSetup(spec, model = catalog.value?.models.find((m) => m.model === spec) || null) {
-  setup.value = { spec, model };
+function openSetup(spec, model = catalog.value?.models.find((m) => m.model === spec) || null, precision = '') {
+  setup.value = { spec, model, precision };
 }
 
 function closeSetup() {
@@ -419,7 +419,7 @@ onUnmounted(() => {
     </section>
 
     <SetupDialog
-      v-if="setup" :key="setup.spec" :spec="setup.spec" :model="setup.model"
+      v-if="setup" :key="setup.spec" :spec="setup.spec" :model="setup.model" :precision="setup.precision"
       @variant="openSetup"
       @close="closeSetup" @use="(k, id) => (closeSetup(), useKind(k, id))"
     />
