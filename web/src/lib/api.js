@@ -258,8 +258,8 @@ export class HttpApi {
     return (await this.raw('v1/settings/hf-token', { method: 'DELETE' })).json();
   }
   /// The status page: requests in flight, models, resources, prompt caches.
-  activity() {
-    return this.get('api/web/activity');
+  activity(signal) {
+    return this.get('api/web/activity', { signal });
   }
   cancelRequest(id) {
     return this.post(`api/web/requests/${encodeURIComponent(id)}/cancel`, {});

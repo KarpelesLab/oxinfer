@@ -16,14 +16,24 @@ const confirm = ref(null); // { title, text, action, label }
 const confirmError = ref('');
 const dialog = ref(null);
 let timer = null;
+let poll;
+let disposed = false;
 
 async function load() {
-  if (document.hidden) return;
+  if (disposed || document.hidden) return;
+  // An action can force a refresh while an older poll is still running.
+  poll?.abort();
+  poll = new AbortController();
+  const { signal } = poll;
   try {
-    st.value = await store.api.activity();
+    const next = await store.api.activity(signal);
+    if (signal.aborted) return;
+    st.value = next;
     error.value = '';
   } catch (e) {
-    error.value = `The status could not be read (${e.message}).`;
+    if (!signal.aborted) error.value = `The status could not be read (${e.message}).`;
+  } finally {
+    if (!signal.aborted) poll = null;
   }
 }
 
@@ -218,15 +228,18 @@ function fmtUptime(s) {
 }
 
 function onVisible() {
-  if (!document.hidden) load();
+  if (document.hidden) poll?.abort();
+  else load();
 }
 
 onMounted(() => {
   load();
-  timer = setInterval(load, 1000);
+  timer = setInterval(() => { if (!poll) load(); }, 1000);
   document.addEventListener('visibilitychange', onVisible);
 });
 onUnmounted(() => {
+  disposed = true;
+  poll?.abort();
   clearInterval(timer);
   document.removeEventListener('visibilitychange', onVisible);
 });
@@ -282,6 +295,10 @@ onUnmounted(() => {
             </template>
             <dt>Models</dt>
             <dd>{{ fmtBytes(st.models_memory) }} of {{ st.memory_budget ? fmtBytes(st.memory_budget) : 'no limit' }}</dd>
+            <template v-if="st.session_cache">
+              <dt>Session cache</dt>
+              <dd>{{ fmtBytes(st.session_cache.bytes) }}<template v-if="st.session_cache.budget != null"> of {{ fmtBytes(st.session_cache.budget) }}</template></dd>
+            </template>
           </dl>
           <div v-if="st.memory_budget" class="bar" role="img" :aria-label="`Models take ${fmtBytes(st.models_memory)} of ${fmtBytes(st.memory_budget)}`">
             <div class="fill" :style="{ width: `${(budgetFraction * 100).toFixed(1)}%` }"></div>
@@ -297,6 +314,14 @@ onUnmounted(() => {
       <p v-if="!st && !error" class="empty-note">Reading the status…</p>
 
       <template v-if="st">
+        <section v-if="st.host_fallbacks?.count || st.warnings?.length" class="block-section" aria-labelledby="device-h">
+          <h2 id="device-h">Device warnings</h2>
+          <p v-if="st.host_fallbacks?.count">
+            <strong>CPU fallbacks since startup · {{ st.host_fallbacks.count }}</strong>
+            <template v-if="st.host_fallbacks.last"> · Latest {{ fmtUptime(st.host_fallbacks.seconds_ago) }} ago · {{ st.host_fallbacks.last }}</template>
+          </p>
+          <p v-for="warning in st.warnings" :key="warning" class="warn-text">{{ warning }}</p>
+        </section>
         <section class="block-section" aria-labelledby="running-h">
           <h2 id="running-h">Running <span class="count">{{ running.length + videos.length }}</span></h2>
           <p v-if="!running.length && !videos.length" class="empty-note">Nothing is running.</p>
@@ -324,6 +349,7 @@ onUnmounted(() => {
                   <td class="mono">{{ r.model || '—' }}<div v-if="r.peer" class="hint">on {{ r.peer }}</div></td>
                   <td>
                     <span :class="['state', r.cancelling ? 'warn-text' : '']">{{ r.cancelling ? 'Stopping…' : stageLine(r) }}</span>
+                    <div v-if="r.host" class="hint warn-text">CPU fallback · {{ r.host }}</div>
                     <div v-if="r.step?.total || r.prompt?.total" class="bar thin">
                       <div class="fill" :style="{ width: `${(100 * (r.step ? r.step.done / r.step.total : r.prompt.done / r.prompt.total)).toFixed(1)}%` }"></div>
                     </div>
@@ -422,6 +448,7 @@ onUnmounted(() => {
                   </td>
                   <td>
                     {{ m.device || '—' }}
+                    <div v-if="m.device_check" class="hint">Self-check skipped · {{ m.device_check }}</div>
                     <div v-if="m.decode" class="hint warn-text">{{ decodeLine(m.decode) }}</div>
                   </td>
                   <td class="num-col">
@@ -465,7 +492,12 @@ onUnmounted(() => {
                     <div v-if="m.batching?.published" class="hint">
                       {{ m.batching.restored }} shared prompt restores<template v-if="m.batching.shared_bytes">, {{ fmtBytes(m.batching.shared_bytes) }} held</template>
                     </div>
-                    <template v-if="!m.stream && !m.cold_experts && !m.batching?.published && !m.batching?.sessions && !(m.batching?.decode_widest > 1) && !(m.batching?.prompt_widest > 1)">—</template>
+                    <div v-if="m.prompt_usage?.tokens" class="hint" title="Prompt reuse since the model was loaded">
+                      {{ Math.round(100 * m.prompt_usage.cached_tokens / m.prompt_usage.tokens) }}% of prompt tokens reused
+                      · {{ m.prompt_usage.reused_inputs }} of {{ m.prompt_usage.inputs }} inputs
+                      <div v-if="m.prompt_usage.restored_tokens">{{ m.prompt_usage.restored_tokens.toLocaleString() }} tokens restored in {{ m.prompt_usage.restore_secs.toFixed(2) }} s</div>
+                    </div>
+                    <template v-else-if="!m.stream && !m.cold_experts && !m.batching?.published && !m.batching?.sessions && !(m.batching?.decode_widest > 1) && !(m.batching?.prompt_widest > 1)">—</template>
                   </td>
                   <td>{{ m.loaded_at ? fmtAgo(m.loaded_at) : '—' }}<div v-if="m.load_secs" class="hint">in {{ fmtSecs(m.load_secs) }}</div></td>
                   <td class="row-actions">
@@ -599,6 +631,7 @@ onUnmounted(() => {
                   <td>
                     <span :class="['badge', 'flat', r.outcome === 'ok' ? 'good' : r.outcome === 'cancelled' ? 'warn' : 'bad']">{{ r.outcome === 'ok' ? 'done' : r.outcome }}</span>
                     <span v-if="r.outcome === 'error' && r.status" class="hint"> {{ r.status }}</span>
+                    <div v-if="r.host" class="hint warn-text">CPU fallback · {{ r.host }}</div>
                   </td>
                   <td class="num-col">{{ fmtSecs(r.elapsed) }}</td>
                   <td class="num-col">{{ r.tokens || '—' }}</td>

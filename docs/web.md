@@ -151,6 +151,19 @@ with its progress, an error), *Load now* / *Unload*, and the downloaded models o
 loaded yet (with a precision for chat checkpoints). A kind is told from the files as the server
 does (`kind` option to override it).
 
+### Checking device performance
+
+Open **Server → Status** to see the memory used by session caches and
+the share of prompt tokens reused since each model was loaded. An input
+counts as reused even if the server could reuse only part of it. Tokens
+restored from shared prompts or disk snapshots are included in that total.
+
+When the device runs short of memory, **Device warnings** shows the
+number of CPU fallbacks since startup and the most recent reason. Look
+under **Running** and **Recently finished** for individual requests.
+Some fallback events in a batch can only be attributed to the process.
+The model's device column also shows when a self-check was skipped.
+
 ### Working across tools
 
 Chat, Image, Speak, OCR and Transcribe keep working while you visit

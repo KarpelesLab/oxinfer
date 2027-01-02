@@ -86,6 +86,14 @@ async function smoke(page, url) {
       }],
     });
     if (pathname === '/v1/keys') return send({ data: [{ name: 'sample', id: '0123456789ab', role: 'user' }] });
+    if (pathname === '/api/web/activity') return send({
+      uptime: 100, served: 10, admin: true, warnings: ['A slower kernel is active'],
+      host_fallbacks: { count: 2, last: 'Device limit', seconds_ago: 4 },
+      recent: [{ id: 'r1', model: 'local', outcome: 'ok', kind: 'chat', host: 'KV cache' }],
+      session_cache: { bytes: 1048576, budget: 2097152 },
+      models: [{ id: 'local', loaded: true, state: 'ready', device: 'cuda', device_check: 'streamed weights',
+        prompt_usage: { inputs: 9, reused_inputs: 3, tokens: 1000, cached_tokens: 250, restored_tokens: 50, restore_secs: 0.25 } }],
+    });
     return send({});
   });
 
@@ -332,6 +340,18 @@ async function smoke(page, url) {
   assert.equal(await page.locator('html').getAttribute('data-appearance'), 'dark');
 
   admin = true;
+  await page.goto(url + '?mode=status');
+  await page.getByText('Session cache', { exact: true }).waitFor();
+  await page.getByText(/CPU fallbacks since startup · 2/).waitFor();
+  await page.getByText('A slower kernel is active').waitFor();
+  await page.getByText(/25% of prompt tokens reused · 3 of 9 inputs/).waitFor();
+  await page.getByText('50 tokens restored in 0.25 s').waitFor();
+  await page.getByText('Self-check skipped · streamed weights').waitFor();
+  await page.getByText('CPU fallback · KV cache').waitFor();
+  for (const width of [320, 375, 768, 1280]) {
+    await page.setViewportSize({ width, height: 820 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0, 'Status page overflow at ' + width);
+  }
   await page.goto(url + '?mode=keys');
   await page.getByText('sample', { exact: true }).waitFor();
   assert.equal(await page.locator('html').getAttribute('data-appearance'), 'dark');
