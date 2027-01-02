@@ -1957,8 +1957,9 @@ instead of two (the table above: better on 4-token passes, no better or worse on
 2048); decode steps launched op by op instead of as a graph (29.1 against 32.8 to 33.7 tok/s); the
 experts' scalar activations of a short pass in one parallel region on the CPU (16.5 -> 18.2 tok/s on
 the tree of three days before, the same logits; master's `2b05da1` does it per expert, so it was
-dropped at the rebase). Not tried: the prompt GEMMs (`gemmi_*`, 59% of a prompt) and the tiled
-attention on this device, and one copy of the release's NVFP4 experts.
+dropped at the rebase). The prompt GEMMs (`gemmi_*`, 59% of a prompt) were measured later
+[on the Mini GGUFs](#grouped-expert-prompts-on-gb10). The tiled attention and one copy of
+the release's NVFP4 experts remain untested here.
 
 **What the exact prompt costs, and what it gives (December 17).** The engine's prompt GEMMs
 take exact operands by default and half-precision ones with `gpu_exact=0`
@@ -1981,6 +1982,77 @@ at token 4 to 199, eight of them before token 50). So the exact prompt costs mor
 to 15% a default is otherwise allowed, and it stays the default: it was chosen for what the
 half-precision operands do to this model's routes (above), and the texts say the same on this
 machine. `gpu_exact=0` is the switch for a prompt read 20 to 25% faster.
+
+#### Grouped expert prompts on GB10
+
+Inkling-2-Mini can use the split activations directly for Q8_0,
+Q4_K and Q5_0 expert projections. Each warp reads matrix fragments
+from shared memory with `ldmatrix`. When at most 32 tokens select
+an expert in a tile, half the warps skip the matrix products while
+still loading weights. The usual split GEMM handles calls without
+split activations.
+
+The figures below are tokens/s from `inkling2_bench` on one DGX
+Spark. Both builds used `--profile ci --no-default-features --features gpu`
+with ggml-org's Q8_0 and AtomicChat's AD-Q4_K. Each run uses one
+warmup followed by the median of three passes. The second run
+reverses build order. `tg16` uses one session as a control.
+
+| GGUF | Tokens | Earlier | Grouped |
+|---|---:|---:|---:|
+| Q8_0 | pp32 | 120.1 / 114.5 | 122.5 / 129.1 |
+| Q8_0 | pp64 | 204.6 / 163.8 | 209.8 / 217.2 |
+| Q8_0 | pp192 | 483.3 / 510.6 | 508.3 / 511.4 |
+| Q8_0 | pp512 | 820.8 / 843.6 | 849.3 / 863.6 |
+| Q8_0 | pp1024 | 932.6 / 998.4 | 997.4 / 994.9 |
+| Q8_0 | tg16 | 32.4 / 32.8 | 32.9 / 32.7 |
+| AD-Q4_K | pp32 | 161.6 / 164.5 | 175.6 / 175.2 |
+| AD-Q4_K | pp64 | 275.5 / 280.2 | 296.5 / 297.0 |
+| AD-Q4_K | pp192 | 602.0 / 610.2 | 651.2 / 653.0 |
+| AD-Q4_K | pp512 | 912.1 / 905.5 | 978.6 / 967.2 |
+| AD-Q4_K | pp1024 | 996.8 / 1002.0 | 1038.8 / 1045.3 |
+| AD-Q4_K | tg16 | 41.4 / 41.5 | 40.9 / 41.5 |
+
+For AD-Q4_K the gain in mean prompt throughput ranged from 4.3%
+at 1,024 tokens to 7.6% at 32 and 192.
+The earlier Q8_0 rates varied at 64 and 1,024 tokens. At 1,024
+the second run was slightly faster on the earlier build.
+
+For each GGUF, `inkling2_cuda_check --all` saved identical logits
+at every position of 67- and 777-token prompts and 12 decode steps
+after each, in chunks of up to 512 prompt tokens. Kernel tests also
+compared nine tile lengths between one and 64 rows, including both
+gate layouts and weighted down projections.
+
+#### Grouped expert decode on GB10
+
+For batches of 2 to 16 sessions, the Q4_K gate kernel and the Q5_0
+and Q8_0 down kernels request two blocks of 256 threads per SM when
+`OXINFER_INKLING_LANES` is 2, the GB10 default. In a kernel test
+this reduced the Q4_K gate's register count from 157 to 128 per
+thread and removed an eight-byte local allocation per thread in
+each down kernel.
+
+The following aggregate tokens/s are from `inkling2_bench` on
+Inkling-2-Mini. Each session starts with 64 pseudorandom tokens.
+Each run measures 40 steps after one warmup and uses the median
+step time. The second run reverses build order.
+
+| GGUF | Sessions | Earlier | With two blocks |
+|---|---:|---:|---:|
+| Q8_0 | 2 | 50.0 / 49.6 | 50.6 / 50.0 |
+| Q8_0 | 4 | 71.6 / 71.0 | 73.0 / 72.3 |
+| Q8_0 | 8 | 80.3 / 77.3 | 81.5 / 79.1 |
+| Q8_0 | 16 | 90.1 / 87.6 | 92.1 / 92.8 |
+| AD-Q4_K | 2 | 57.2 / 56.8 | 62.2 / 60.8 |
+| AD-Q4_K | 4 | 77.9 / 77.4 | 87.3 / 86.0 |
+| AD-Q4_K | 8 | 83.0 / 82.3 | 89.2 / 90.5 |
+| AD-Q4_K | 16 | 92.7 / 91.1 | 103.8 / 105.2 |
+
+At 16 sessions mean throughput rose by 4.1% on Q8_0 and 13.7%
+on AD-Q4_K. With `INKLING2_BENCH_CHECK=1` the batched logits
+matched solo steps bit for bit at 1,218 positions per GGUF. We also
+checked 7, 9 and 12 sessions so a group can end in a partial window.
 
 ## Speculative decoding
 
