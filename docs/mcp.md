@@ -177,6 +177,10 @@ tasks. An SSL encoder such as `gigaam:v3_ssl` takes an array of
 `input_audio` parts in `oxinfer_embeddings`. An `emotion-recognition`
 checkpoint returns probabilities through `oxinfer_transcribe`. Require
 `speech-to-text` for a transcript or `translation` for translation.
+When `oxinfer_models` reports `transcription.modes`, pass one value as
+`transcript_mode` to `oxinfer_transcribe`. For example, Cohere accepts
+`clean` or `verbatim`. Request word timings only when supported. Whisper
+also accepts `beam_size`, `patience`, `best_of` and `length_penalty`.
 For spoken replies, find `speech-to-speech` with `oxinfer_chat` and
 request [audio output](server.md#spoken-replies-lfm3-omni-haru).
 Find `decisions` with `oxinfer_systemone` for Clef-2 or `oxinfer_decide`

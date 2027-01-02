@@ -208,13 +208,19 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
         &["image"],
     );
     let mut audio = json!({"file":files,"language":text,"prompt":text,"instructions":text,"temperature":number,"top_k":int,"top_p":number,"max_tokens":int,"seed":int,"response_format":{"enum":["json","text","verbose_json","srt","vtt"]},
+        "beam_size":{"type":"integer","minimum":1,"description":"Whisper beam count at temperature 0."},
+        "patience":{"type":"number","exclusiveMinimum":0,"description":"Whisper only. Requires beam_size."},
+        "best_of":{"type":"integer","minimum":1,"description":"Whisper sample count above temperature 0."},
+        "length_penalty":{"type":"number","minimum":0,"maximum":1,"description":"Whisper hypothesis ranking."},
         "timestamp_granularities":{"type":"array","items":{"enum":["word","segment"]}}});
+    audio["transcript_mode"] = json!({"enum":["e2e","raw","verbatim","clean"],"description":"Use a value from transcription.modes for Cohere or a dual-head GigaAM."});
     inference(
         "transcribe",
         "Transcribe audio. An emotion-recognition model returns emotion probabilities instead of a transcript. For timestamps choose verbose_json. ZONOS3-Small auto-detects language, accepts instructions and takes up to 300 seconds per file without timestamps. Send several files with json or verbose_json to batch.",
         audio.clone(),
         &["file"],
     );
+    audio.as_object_mut().unwrap().remove("transcript_mode");
     audio["target_language"] =
         json!({"type":"string","description":"ZONOS3-Small only. Desired language, e.g. Japanese. Defaults to English."});
     inference(

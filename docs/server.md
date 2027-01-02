@@ -127,6 +127,14 @@ and up to eight images within 8,192 positions, and supports thinking.
 Both models support streaming. Use plain text responses without tools,
 profiles or JSON schemas for these two chat routes.
 
+A model with `speech-to-text` may report a `transcription` object in
+`/v1/models` and `/v1/cluster/models`. Its `family` identifies the decoder
+even for a public alias. Check `word_timestamps` before requesting words,
+`modes` for accepted `transcript_mode` values and `future_context_ms` for
+GigaAM streaming lookahead choices. A loaded checkpoint can refine the
+catalog information. For example, a GigaAM conversion may contain only the
+punctuated head, or a Cohere installation may lack the word aligner.
+
 A speech model advertising `voice-cloning` can take an uploaded
 `voice_reference` in `POST /v1/audio/speech`. When `voice_reference_text`
 is true in the model listing, supply the matching transcript. For Haru

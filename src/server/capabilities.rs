@@ -16,6 +16,119 @@ pub(super) struct Tasks {
     pub caps: Caps,
     voice_reference_text: Option<bool>,
     pub choice_max: Option<usize>,
+    asr: Option<Transcription>,
+}
+
+/// Public options for the particular transcription head behind an alias.
+/// Keep this small enough for the cached task list and cluster adverts.
+#[derive(Clone, Copy)]
+pub(super) enum Transcription {
+    Whisper,
+    Nemotron,
+    ZonosSmall,
+    Cohere { words: bool, clean: bool, verbatim: bool },
+    GigaAm { dual: bool, streaming: bool },
+}
+
+impl Transcription {
+    fn detect(source: &str, path: Option<&Path>, caps: Caps) -> Option<Self> {
+        if !caps.contains(&SpeechToText) {
+            return None;
+        }
+        let repo = advisor::lookup(source).map_or("", |m| m.repo);
+        let cdn = cdn_name(source);
+        if caps.contains(&Embeddings) {
+            let dual = matches!(cdn, Some("v4_rnnt" | "v4_ctc" | "multilingual_v2_rnnt"))
+                || matches!(
+                    repo,
+                    "ai-sage/GigaAM-v4" | "ai-sage/GigaAM-Multilingual-v2" | "amx-community/GigaAM-v4-GGUF:rnnt-q8_0"
+                );
+            let streaming = dual || repo == "handy-computer/gigaam-multilingual-v2-e2e-rnnt-gguf:Q8_0";
+            return Some(Self::GigaAm { dual, streaming });
+        }
+        let ty = path.and_then(|p| crate::config::model_type(p).ok());
+        match ty.as_deref() {
+            Some(crate::nemotron::SPEECHLM) => Some(Self::Nemotron),
+            Some("whisper") => Some(Self::Whisper),
+            Some(crate::cohere_asr::MODEL_TYPE) => Some(Self::cohere()),
+            _ if repo.starts_with("openai/whisper-") => Some(Self::Whisper),
+            _ if repo == "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B" => Some(Self::Nemotron),
+            _ if repo == "CohereLabs/cohere-transcribe-2.0" => Some(Self::cohere()),
+            _ => None,
+        }
+    }
+
+    fn cohere() -> Self {
+        Self::Cohere {
+            words: true,
+            clean: true,
+            verbatim: true,
+        }
+    }
+
+    fn loaded(t: &crate::whisper::Transcriber) -> Self {
+        if let Some(g) = t.gigaam() {
+            Self::GigaAm {
+                dual: g.model.heads.len() > 1,
+                streaming: g.model.zapformer().is_some(),
+            }
+        } else if let Some(c) = t.cohere() {
+            Self::Cohere {
+                words: c.has_word_timestamps(),
+                clean: c.cfg.transcript_modes.iter().any(|s| s == "clean"),
+                verbatim: c.cfg.transcript_modes.iter().any(|s| s == "verbatim"),
+            }
+        } else if t.speech_lm().is_some() {
+            Self::Nemotron
+        } else {
+            Self::Whisper
+        }
+    }
+
+    /// Rebuild only public fields and known values from a peer.
+    pub(super) fn advertised(v: &Value) -> Option<Self> {
+        let mode = |m: &str| v["modes"].as_array().is_some_and(|a| a.iter().any(|x| x == m));
+        Some(match v["family"].as_str()? {
+            "whisper" => Self::Whisper,
+            "nemotron-transcribe" => Self::Nemotron,
+            "zonos3_small" => Self::ZonosSmall,
+            "cohere-transcribe" => Self::Cohere {
+                words: v["word_timestamps"] == true,
+                clean: mode("clean"),
+                verbatim: mode("verbatim"),
+            },
+            "gigaam" => Self::GigaAm {
+                dual: mode("e2e") && mode("raw"),
+                streaming: v["future_context_ms"] == json!([160, 320, 640]),
+            },
+            _ => return None,
+        })
+    }
+
+    pub(super) fn describe(self) -> Value {
+        match self {
+            Self::Whisper => json!({"family":"whisper","word_timestamps":true}),
+            Self::Nemotron => json!({"family":"nemotron-transcribe","word_timestamps":false}),
+            Self::ZonosSmall => json!({"family":"zonos3_small","word_timestamps":false}),
+            Self::Cohere { words, clean, verbatim } => {
+                let modes: Vec<_> = [verbatim.then_some("verbatim"), clean.then_some("clean")]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                json!({"family":"cohere-transcribe","word_timestamps":words,"modes":modes})
+            }
+            Self::GigaAm { dual, streaming } => {
+                let mut v = json!({"family":"gigaam","word_timestamps":true});
+                if dual {
+                    v["modes"] = json!(["e2e", "raw"]);
+                }
+                if streaming {
+                    v["future_context_ms"] = json!([160, 320, 640]);
+                }
+                v
+            }
+        }
+    }
 }
 
 fn whisper_translation(path: &Path) -> bool {
@@ -152,6 +265,11 @@ impl Tasks {
             caps,
             voice_reference_text: None,
             choice_max: None,
+            asr: if kind == Kind::Transcription {
+                Transcription::detect(source, path, caps)
+            } else {
+                None
+            },
         })
     }
 
@@ -197,6 +315,7 @@ impl Tasks {
             caps,
             voice_reference_text: None,
             choice_max: None,
+            asr: None,
         })
     }
 
@@ -218,6 +337,7 @@ impl Tasks {
             caps,
             voice_reference_text: None,
             choice_max: None,
+            asr: None,
         }
     }
 
@@ -227,6 +347,7 @@ impl Tasks {
             caps: &[Decisions, Choice],
             voice_reference_text: None,
             choice_max,
+            asr: None,
         }
     }
 
@@ -245,6 +366,7 @@ impl Tasks {
             caps,
             voice_reference_text: None,
             choice_max: None,
+            asr: None,
         }
     }
 
@@ -254,6 +376,7 @@ impl Tasks {
             caps: advisor::ZONOS_SMALL,
             voice_reference_text: Some(false),
             choice_max: None,
+            asr: Some(Transcription::ZonosSmall),
         }
     }
 
@@ -268,11 +391,15 @@ impl Tasks {
             caps,
             voice_reference_text,
             choice_max: None,
+            asr: None,
         }
     }
 
     fn describe(self, row: &mut Value) {
         write_caps(row, self.caps);
+        if let Some(asr) = self.asr {
+            row["transcription"] = asr.describe();
+        }
         if self.kind == Kind::Speech && self.caps.contains(&SpeechToText) {
             row["modalities"] = json!({"input":["audio","text"],"output":["audio","text"]});
             row["context_length"] = json!(16384);
@@ -305,6 +432,7 @@ impl Tasks {
             caps,
             voice_reference_text: None,
             choice_max: None,
+            asr: caps.contains(&SpeechToText).then(|| Transcription::loaded(t)),
         }
     }
 }
@@ -516,6 +644,35 @@ mod tests {
     use crate::engine::{Capabilities, Family};
     use crate::pixtral::Mmproj;
     use crate::testdir::TestDir;
+
+    #[test]
+    fn transcription_controls_follow_the_checkpoint() {
+        fn options(source: &str) -> Value {
+            let task = Tasks::detect(None, source, None, &Mmproj::Auto).unwrap();
+            let mut row = json!({"id":"alias"});
+            task.describe(&mut row);
+            row["transcription"].clone()
+        }
+        let dual = options("gigaam:v4_rnnt");
+        assert_eq!(dual["modes"], json!(["e2e", "raw"]));
+        assert_eq!(dual["future_context_ms"], json!([160, 320, 640]));
+        let single = options("handy-computer/gigaam-multilingual-v2-e2e-rnnt-gguf:Q8_0");
+        assert!(single["modes"].is_null());
+        assert_eq!(single["future_context_ms"], dual["future_context_ms"]);
+        assert!(options("gigaam:emo").is_null());
+        assert_eq!(options("openai/whisper-large-v3-turbo")["family"], "whisper");
+        assert_eq!(options("CohereLabs/cohere-transcribe-2.0")["modes"], json!(["verbatim", "clean"]));
+        assert_eq!(options("nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B")["word_timestamps"], false);
+        assert_eq!(options("Zyphra/ZONOS3-Small")["family"], "zonos3_small");
+        for m in advisor::CATALOG
+            .iter()
+            .filter(|m| m.kind == advisor::Kind::Speech && m.can(SpeechToText))
+        {
+            let v = options(m.repo);
+            let asr = Transcription::advertised(&v).unwrap_or_else(|| panic!("{}", m.repo));
+            assert_eq!(asr.describe(), v, "{}", m.repo);
+        }
+    }
 
     #[test]
     fn chat_inputs_follow_the_towers_and_projector() {

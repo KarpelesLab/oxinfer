@@ -15,6 +15,7 @@
 //! between members. Nothing here is served to a network client without the operator's rights,
 //! and the secret is never sent.
 
+use super::super::capabilities::Transcription;
 use super::super::peer::{self, Standing, Wire};
 use super::super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Kind, Output, registry, web};
 use super::{lock, place};
@@ -663,6 +664,7 @@ struct Operations {
     preview: bool,
     control: Option<&'static str>,
     reference_text: Option<bool>,
+    transcription: Option<Transcription>,
     context: Option<u64>,
     runtime: Option<&'static str>,
 }
@@ -683,6 +685,7 @@ fn capabilities(model: &Value) -> Option<Operations> {
         preview: model["capabilities_source"] == "catalog",
         control: ["flux", "controlnet"].into_iter().find(|&v| model["control_type"] == v),
         reference_text: model["voice_reference_text"].as_bool(),
+        transcription: Transcription::advertised(&model["transcription"]),
         context: model["context_length"].as_u64().filter(|v| (1..=u32::MAX as u64).contains(v)),
         runtime: ["skycua", "fermion", "joi"].into_iter().find(|&v| model["runtime"] == v),
     })
@@ -910,6 +913,11 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                 let caps = operations.names;
                 if operations.preview {
                     model["capabilities_source"] = json!("catalog");
+                }
+                if caps.contains(&"speech-to-text")
+                    && let Some(asr) = operations.transcription
+                {
+                    model["transcription"] = asr.describe();
                 }
                 if caps.contains(&"voice-cloning")
                     && let Some(required) = operations.reference_text
@@ -1469,7 +1477,12 @@ fn inventory_preserves_public_input_requirements_without_copying_private_options
             {"id":"canny","kind":"image","capabilities":["text-to-image","control"],
              "control_type":"controlnet","capabilities_source":"catalog"},
             {"id":"other","kind":"image","capabilities":["control","unknown"],"control_type":"/private/model",
-             "capabilities_source":"secret","runtime":"private","context_length":-1,"voice_reference_text":true}
+             "capabilities_source":"secret","runtime":"private","context_length":-1,"voice_reference_text":true,
+             "transcription":{"family":"whisper"}},
+            {"id":"caption","kind":"transcription","capabilities":["speech-to-text"],
+             "transcription":{"family":"cohere-transcribe","modes":["clean","/private/model"],"path":"/private","word_timestamps":false}},
+            {"id":"unknown","kind":"transcription","capabilities":["speech-to-text"],
+             "transcription":{"family":"/private/model"}}
         ],
         "disk": [{"model":"repo/sound","kind":"speech","capabilities":["voice-cloning"],"voice_reference_text":true}]
     })));
@@ -1479,12 +1492,18 @@ fn inventory_preserves_public_input_requirements_without_copying_private_options
     assert_eq!(rows[1]["control_type"], "controlnet");
     assert_eq!(rows[1]["capabilities_source"], "catalog");
     assert_eq!(rows[2]["capabilities"], json!(["control"]));
+    assert_eq!(
+        rows[3]["transcription"],
+        json!({"family":"cohere-transcribe","modes":["clean"],"word_timestamps":false})
+    );
+    assert!(rows[4].get("transcription").is_none());
     for key in [
         "control_type",
         "capabilities_source",
         "runtime",
         "context_length",
         "voice_reference_text",
+        "transcription",
     ] {
         assert!(rows[2].get(key).is_none(), "{key}");
     }
