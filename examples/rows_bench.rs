@@ -10,6 +10,8 @@
 //! the rows' tokens that differ, the largest logit difference and the mean KL divergence of the
 //! two next-token distributions; the timings then mean nothing.)
 //! `OXINFER_ROWS_SERIAL=1`: run each session separately, including in streaming benchmarks.
+//! `OXINFER_ROWS_QUANT=q8`: quantize native weights at load time. Also takes `q4`
+//! and `bf16` (default). GGUF weights keep their stored format.
 //! `OXINFER_ROWS_CPU=1`: on the CPU. `OXINFER_ROWS_PROFILE=1`: the profile of the steps.
 //! `OXINFER_ROWS_STREAM=GB`: the model streamed (`--stream --cache-budget-gb GB`, 8 reader
 //! threads; on a device, streamed decoding forced on); with `OXINFER_ROWS_STREAM_KEEP=1` its
@@ -76,6 +78,8 @@ fn main() {
         let plat = oxinfer::platform::detect();
         oxinfer::gpu::init(&plat, DevicePref::Auto).unwrap().expect("a GPU");
     }
+    let quant = std::env::var("OXINFER_ROWS_QUANT").unwrap_or_else(|_| "bf16".into());
+    let quant = oxinfer::model::Quant::parse(&quant).expect("OXINFER_ROWS_QUANT: bf16, q8 or q4");
     let mut files = ModelFiles::open(path, false).unwrap();
     let expert_mb = std::env::var("OXINFER_ROWS_EXPERT_MB")
         .ok()
@@ -87,7 +91,7 @@ fn main() {
     }
     let cold = files.lamq().and_then(|p| p.cold());
     let cfg = oxinfer::config::QwenConfig::load(path).unwrap();
-    let mut model = oxinfer::qwen::QwenModel::load(cfg, &files, oxinfer::model::Quant::Bf16).unwrap();
+    let mut model = oxinfer::qwen::QwenModel::load(cfg, &files, quant).unwrap();
     if let Err(e) = model.set_kv_half(kv_half) {
         // (A model whose attention reads its caches other ways.)
         eprintln!("OXINFER_ROWS_KV=f16: {e:#}");
