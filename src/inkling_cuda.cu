@@ -4272,7 +4272,7 @@ __device__ __forceinline__ void mvq3t_body(const W& w0, const W& w1, const W& w2
 #if __CUDA_ARCH__ == 1210 && defined(GGML_ONLY) && !defined(ROWS_ONLY)
 // The 16-row tensor-core kernels split each of the one-token
 // kernel's sums across eight warps and four blocks of 32 per warp.
-template <int GROUPS>
+template <bool PAIR = false, int GROUPS>
 __device__ __forceinline__ void mma_rows_finish(const W& w, float* y, u32 n_out, u32 ys, u32 mode, u32 row, u32 nt,
                                                  const float (&a)[GROUPS][4][4], float* part) {
     u32 tid = threadIdx.x, warp = tid >> 5, g = (tid >> 2) & 7, q = tid & 3;
@@ -4300,7 +4300,19 @@ __device__ __forceinline__ void mma_rows_finish(const W& w, float* y, u32 n_out,
 #pragma unroll
             for (int j = 0; j < o; j++) e[j] += e[j + o];
         float* out = y + (u64)t * ys + r;
-        *out = mode ? __fadd_rn(*out, __fmul_rn(e[0], w.f)) : e[0] * w.f;
+        float v = __fmul_rn(e[0], w.f);
+        if constexpr (PAIR) {
+            // The first launch of a gate/up pair stored its gate here.
+            // The up projection reads it, applies SiLU or GELU and
+            // replaces it with the activated product.
+            if (mode >= 2) {
+                float gate = *out;
+                float z = mode == 2 ? gate : 2.0f * (0.7978845608f * (gate + 0.044715f * gate * gate * gate));
+                *out = (gate / (1.0f + expf(-z))) * v;
+                continue;
+            }
+        }
+        *out = mode ? __fadd_rn(*out, v) : v;
     }
 }
 #endif
@@ -4352,14 +4364,15 @@ struct MmaQuant {
 // copied while the warps use the other. Each warp handles one block
 // from each of four superblocks. Its four partial sums stay separate
 // across the width of the matrix, preserving the original reduction.
-template <int K>
-__device__ __forceinline__ void mvqm16(const W& w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys,
+template <int K, int GROUPS>
+__device__ __forceinline__ void mvqm(const W& w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys,
                                        u32 mode, u32 bx, u32 nt) {
     constexpr u32 SB = mv_sb<K>(), RB = 4 * SB;
     __shared__ __align__(16) u8 sm[2][16][RB];
     u32 tid = threadIdx.x, warp = tid >> 5, g = (tid >> 2) & 7, q = tid & 3;
     u32 row = 16 * bx, nb = n_in / 32;
-    float a[2][4][4] = {};
+    float a[GROUPS][4][4] = {};
+    static_assert(GROUPS * 1024 * sizeof(float) <= sizeof(sm));
     auto stage = [&](u32 c) {
 #pragma unroll
         for (u32 i = tid; i < RB; i += 256) {
@@ -4383,7 +4396,7 @@ __device__ __forceinline__ void mvqm16(const W& w, const u8* xq, const float2* x
             h0.load(sm[c & 1][g] + j * SB, warp, q);
             h1.load(sm[c & 1][g + 8] + j * SB, warp, q);
 #pragma unroll
-            for (u32 group = 0; group < 2; group++) {
+            for (u32 group = 0; group < GROUPS; group++) {
                 const u32* v = (const u32*)(xq + (u64)min(group * 8 + g, nt - 1) * n_in + b * 32) + q;
                 int z[4];
                 asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
@@ -4398,22 +4411,23 @@ __device__ __forceinline__ void mvqm16(const W& w, const u8* xq, const float2* x
         }
         __syncthreads();
     }
-    mma_rows_finish(w, y, n_out, ys, mode, row, nt, a, (float*)sm);
+    mma_rows_finish<true>(w, y, n_out, ys, mode, row, nt, a, (float*)sm);
 }
 
-#define WIDE_MMA(K) \
+#define WIDE_MMA_ROWS(K, T) \
 extern "C" __global__ void __launch_bounds__(256) \
-    mvqm16_##K(W w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 mode, u32 nt) { \
-    mvqm16<K>(w, xq, xd, y, n_in, n_out, ys, mode, blockIdx.x, nt); \
+    mvqm##T##_##K(W w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 mode, u32 nt) { \
+    mvqm<K, T / 8>(w, xq, xd, y, n_in, n_out, ys, mode, blockIdx.x, nt); \
 } \
 extern "C" __global__ void __launch_bounds__(256) \
-    mvq3m16_##K(W w0, W w1, W w2, const u8* xq, const float2* xd, float* y0, float* y1, float* y2, \
+    mvq3m##T##_##K(W w0, W w1, W w2, const u8* xq, const float2* xd, float* y0, float* y1, float* y2, \
                u32 n_in, u32 n0, u32 n1, u32 n2, u32 ys0, u32 ys1, u32 ys2, u32 nt) { \
     u32 b0 = (n0 + 15) / 16, b1 = (n1 + 15) / 16, b = blockIdx.x; \
-    if (b < b0) mvqm16<K>(w0, xq, xd, y0, n_in, n0, ys0, 0, b, nt); \
-    else if (b < b0 + b1) mvqm16<K>(w1, xq, xd, y1, n_in, n1, ys1, 0, b - b0, nt); \
-    else mvqm16<K>(w2, xq, xd, y2, n_in, n2, ys2, 0, b - b0 - b1, nt); \
+    if (b < b0) mvqm<K, T / 8>(w0, xq, xd, y0, n_in, n0, ys0, 0, b, nt); \
+    else if (b < b0 + b1) mvqm<K, T / 8>(w1, xq, xd, y1, n_in, n1, ys1, 0, b - b0, nt); \
+    else mvqm<K, T / 8>(w2, xq, xd, y2, n_in, n2, ys2, 0, b - b0 - b1, nt); \
 }
+#define WIDE_MMA(K) WIDE_MMA_ROWS(K, 16) WIDE_MMA_ROWS(K, 32)
 #else
 #define WIDE_MMA(K)
 #endif

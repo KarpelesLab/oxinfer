@@ -769,7 +769,8 @@ pub trait Backend: Send + Sync {
         false
     }
     /// Whether a dense GGUF projection in an exact Qwen plan can read
-    /// its weights once across up to sixteen independent rows.
+    /// its weights once across sixteen independent rows. Selected formats
+    /// with aligned input widths also have 32-row kernels on GB10.
     fn wide_ggml_rows(&self, _kind: crate::ggml::GgmlType) -> bool {
         false
     }

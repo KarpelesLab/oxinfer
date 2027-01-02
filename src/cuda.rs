@@ -1680,6 +1680,8 @@ struct GgKernels {
     /// Single-plane tensor-core sweeps for Q4_K, Q5_K and IQ4_XS.
     mvqm16: *mut c_void,
     mvq3m16: *mut c_void,
+    mvqm32: *mut c_void,
+    mvq3m32: *mut c_void,
     mvqm16_min: u32,
     pub(crate) dq8_x: *mut c_void,
     /// `dq8_t`: `dq8_x` that also sets a flag when a value is not finite (the int8 GEMM's
@@ -1765,9 +1767,15 @@ impl GgKernels {
     /// Four whole superblocks per tile. Use the dp4a sweep for short
     /// rows, unaligned weights or too few tokens to amortize the MMA.
     fn single_plane_mma(&self, nt: u32, n_in: u32, weights: &[Wg]) -> Option<*mut c_void> {
-        let f = if weights.len() == 3 { self.mvq3m16 } else { self.mvqm16 };
+        let f = match (weights.len(), nt) {
+            (3, 17..=32) => self.mvq3m32,
+            (3, _) => self.mvq3m16,
+            (_, 17..=32) => self.mvqm32,
+            (2, ..=15) => return None,
+            _ => self.mvqm16,
+        };
         (!f.is_null()
-            && (self.mvqm16_min..=16).contains(&nt)
+            && (self.mvqm16_min..=32).contains(&nt)
             && n_in >= 1024
             && n_in.is_multiple_of(1024)
             && weights.iter().all(|w| (w.q | w.rb) & 15 == 0))
@@ -3257,6 +3265,8 @@ impl CudaBackend {
                     mvq3t16: wide("mvq3t16"),
                     mvqm16: wide_mma("mvqm16"),
                     mvq3m16: wide_mma("mvq3m16"),
+                    mvqm32: wide_mma("mvqm32"),
+                    mvq3m32: wide_mma("mvq3m32"),
                     mvqm16_min,
                     dq8_x: get("dq8_x".to_string())?,
                     dq8_t: get("dq8_t".to_string()).unwrap_or(std::ptr::null_mut()),

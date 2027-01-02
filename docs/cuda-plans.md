@@ -829,7 +829,7 @@ ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_
 ## Sixteen-session decode with mixed GGUF weights
 
 For dense Qwen-family plans on GB10, including Llama, the scheduler
-takes up to 16 sessions together when more than half the feed-forward
+can take 16 sessions together when more than half the feed-forward
 gate matrices have a 16-row kernel. Each kernel shares one weight read
 across 9 to 16 rows in the usual single-plane mode. Other formats can
 still use two shorter sweeps. This applies to resident models using
@@ -893,6 +893,34 @@ the one-token steps exactly.
 | 9 | 91.5 → 93.8 | 100.4 → 100.9 |
 | 12 | 104.5 → 118.5 | 112.0 → 118.7 |
 | 16 | 113.2 → 140.6 | 116.8 → 132.9 |
+
+### Up to 32 sessions on dense GGUFs
+
+A resident dense GGUF can take 32 sessions in one exact step on
+GB10 when its hidden width is a multiple of 1,024 and over half
+its feed-forward gates have Q4_K, Q5_K or IQ4_XS tensor-core
+kernels. Set `parallel=32` and `max_batch=32` for 32 simultaneous
+requests. This leaves the default server batch size of eight
+unchanged. Qwen3.8-27B UD-Q4_K_M and Llama-3.2-1B-Instruct Q4_K_M
+used the 32-session plan here. Qwen3.8-27B UD-Q3_K_XL kept
+the 16-session limit.
+
+From 16 sessions the gate projection can write into the same output
+buffer that the up projection then reads and replaces with the
+activated product. This also works at the previous 16-session limit.
+Remaining projections can process two groups of 16 in one plan.
+If the plan declines a step, smaller groups still apply.
+
+The three checkpoints had exactly matching logits in comparisons
+against one-token steps at 16, 17, 24, 32 and 33 sessions. The
+comparison covered 1,464 positions. The CUDA integration test also
+checks plan step counts and individual logits at 63, 64 and 65
+sessions on a small mixed GGUF.
+
+```sh
+OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 16 16,17,24,32
+ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 2 16,17,24,32,33
+```
 
 ## MiniCPM-o 5.5 on GB10
 

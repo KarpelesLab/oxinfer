@@ -402,6 +402,12 @@ pub fn write_dense_device_layers(dir: &Path, layers: usize) -> Result<()> {
     write_dense_sized(dir, false, 256, 64, 512, layers)
 }
 
+/// A single dense Qwen3 block with whole 1,024-column tiles for
+/// the tensor-core gate and up projections of multi-session plans.
+pub fn write_dense_device_wide(dir: &Path) -> Result<()> {
+    write_dense_sized(dir, false, 1024, 64, 1024, 1)
+}
+
 /// [`write_dense`] of width `h` with heads of `hd`, MLPs of `inter` and `layers` layers.
 fn write_dense_sized(dir: &Path, llama: bool, h: usize, hd: usize, inter: usize, layers: usize) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;

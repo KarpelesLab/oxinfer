@@ -181,13 +181,10 @@ impl QwenModel<'_> {
             && let Some(be) = crate::gpu::active()
         {
             let metal = be.name() == "metal";
-            let wide = b > 8 && be.wide_qwen4_rows() && !crate::batch::fast_for(b) && self.gpu_wide_rows(be);
-            let width = if !wide {
-                8
-            } else if self.exp.is_none() || metal {
-                MULTI_TOKENS
+            let width = if b > 8 && be.wide_qwen4_rows() && !crate::batch::fast_for(b) {
+                self.gpu_rows_limit(be)
             } else {
-                QWEN4_ROWS
+                8
             };
             if b <= width
                 && let Some(l) = self.gpu_step_rows(sess, tokens)
@@ -275,37 +272,58 @@ impl QwenModel<'_> {
         logits
     }
 
-    /// Families measured faster with more than eight independent sessions per
-    /// exact plan. GB10 takes 32 rows for Qwen4. Both it and M3 take 16 for
-    /// Qwen3.5 MoE (Gated DeltaNet) and MiniCPM5 (sigmoid routing). On M3
-    /// a plain attention stack like Qwen3 also saves a second plan launch.
-    /// On GB10 mixed GGUFs, keep the wider plan when most dense gates
-    /// can share one read across all sixteen sessions.
-    fn gpu_wide_rows(&self, be: &dyn crate::gpu::Backend) -> bool {
+    /// Number of independent sessions in a wide exact plan. Both GB10
+    /// and M3 take 16 for Qwen3.5 MoE with Gated DeltaNet and MiniCPM5
+    /// with sigmoid routing. GB10 also has 32-session kernels for Qwen4
+    /// and for dense GGUFs whose gates mostly use tensor-core sweeps.
+    fn gpu_rows_limit(&self, be: &dyn crate::gpu::Backend) -> usize {
+        use crate::ggml::GgmlType::{IQ4_XS, Q4_K, Q5_K};
         if self.stream.is_some() {
-            return false;
+            return 8;
         }
-        if self.exp.is_some()
-            || (self.cfg.num_experts.is_some()
-                && (self.cfg.router_sigmoid() || self.layers.iter().any(|l| matches!(l.mixer, Mixer::Gdn(_)))))
-        {
-            return true;
+        let metal = be.name() == "metal";
+        if self.exp.is_some() {
+            return if metal { MULTI_TOKENS } else { QWEN4_ROWS };
         }
-        if be.name() == "metal" {
-            return self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attn(_)));
+        if self.cfg.num_experts.is_some() && (self.cfg.router_sigmoid() || self.layers.iter().any(|l| matches!(l.mixer, Mixer::Gdn(_)))) {
+            return MULTI_TOKENS;
         }
-        let wide_gate = |l: &&QLayer| {
-            let Ffn::Dense(m) = &l.ffn else { return false };
-            matches!(&m.gate.w, crate::model::Weight::Gguf(w) if be.wide_ggml_rows(w.kind))
-        };
-        self.cfg.num_experts.is_none() && self.layers.iter().filter(wide_gate).count() > self.layers.len() / 2
+        if metal {
+            return if self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attn(_))) {
+                MULTI_TOKENS
+            } else {
+                8
+            };
+        }
+        if self.cfg.num_experts.is_some() {
+            return 8;
+        }
+        let (mut wide, mut mma) = (0, 0);
+        for l in &self.layers {
+            if let Ffn::Dense(m) = &l.ffn
+                && let crate::model::Weight::Gguf(w) = &m.gate.w
+                && be.wide_ggml_rows(w.kind)
+            {
+                wide += 1;
+                if matches!(w.kind, Q4_K | Q5_K | IQ4_XS) {
+                    mma += 1;
+                }
+            }
+        }
+        if mma > self.layers.len() / 2 && self.cfg.hidden_size.is_multiple_of(1024) {
+            QWEN4_ROWS
+        } else if wide > self.layers.len() / 2 {
+            MULTI_TOKENS
+        } else {
+            8
+        }
     }
 
     /// The GPU side of [`Self::forward_batch`] (None, nothing changed, when it cannot;
     /// `OXINFER_BATCH_TRACE=1` says why).
     fn gpu_step_rows(&self, sess: &mut [&mut QwenSession], tokens: &[u32]) -> Option<Vec<Vec<f32>>> {
         let b = tokens.len();
-        let why = if !(2..=QWEN4_ROWS).contains(&b) || (b > MULTI_TOKENS && self.exp.is_none()) {
+        let why = if !(2..=QWEN4_ROWS).contains(&b) {
             Some("more rows than a plan's")
         } else if self.stream.is_some() && (self.exp.is_some() || !streamed_rows()) {
             Some("streamed weights")

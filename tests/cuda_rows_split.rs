@@ -37,21 +37,29 @@ fn batches_split_at_the_models_plan_limit() {
     oxinfer::qwen::tiny::write_dense_device(&dense, false).unwrap();
     check(&dense, if metal { limit } else { 8 });
     if !metal {
-        use oxinfer::ggml::GgmlType::{IQ4_XS, Q5_K, Q6_K};
-        let gguf = dir.join("qwen3-mixed.gguf");
-        oxinfer::qwen::tiny::write_qwen3_gguf(&dense, &gguf, &|name, _| {
-            if !name.starts_with("blk.") || name.contains("norm") {
-                None
-            } else if name.contains("ffn_down") {
-                Some(Q6_K)
-            } else if name.contains("ffn") {
-                Some(IQ4_XS)
-            } else {
-                Some(Q5_K)
-            }
-        })
-        .unwrap();
-        check(&gguf, if be.wide_ggml_rows(IQ4_XS) { limit } else { 8 });
+        use oxinfer::ggml::GgmlType::{IQ4_XS, Q4_K, Q5_K, Q6_K};
+        let mixed = |source: &std::path::Path, gate, width| {
+            let gguf = source.with_extension("gguf");
+            oxinfer::qwen::tiny::write_qwen3_gguf(source, &gguf, &|name, _| {
+                if !name.starts_with("blk.") || name.contains("norm") {
+                    None
+                } else if name.contains("ffn_down") {
+                    Some(Q6_K)
+                } else if name.contains("ffn") {
+                    Some(gate)
+                } else {
+                    Some(Q5_K)
+                }
+            })
+            .unwrap();
+            check(&gguf, width);
+        };
+        mixed(&dense, IQ4_XS, if be.wide_ggml_rows(IQ4_XS) { limit } else { 8 });
+        if be.wide_ggml_rows(Q4_K) {
+            let wide = dir.join("qwen3-wide");
+            oxinfer::qwen::tiny::write_dense_device_wide(&wide).unwrap();
+            mixed(&wide, Q4_K, 32);
+        }
     }
     let mini = dir.join("minicpm5");
     oxinfer::minicpm::tiny::write(&mini).unwrap();

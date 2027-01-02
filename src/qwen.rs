@@ -411,7 +411,7 @@ pub(crate) fn lora_ffn(ad: &mut crate::lora::LoraAdapter, f: &mut Ffn, p: &str, 
 
 /// Most tokens of a multi-token GPU pass (speculative verification).
 pub const MULTI_TOKENS: usize = 16;
-/// Independent Qwen4 sessions can share a wider exact plan on GB10.
+/// Independent Qwen4 and dense GGUF sessions can share a wider exact plan on GB10.
 /// Each session still advances by one token.
 pub(crate) const QWEN4_ROWS: usize = 32;
 

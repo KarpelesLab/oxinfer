@@ -494,30 +494,38 @@ fn check_wide_sweeps(be: &CudaBackend, kind: crate::ggml::GgmlType, short: u32) 
         let (k, _) = Wg::of(&ws[0]).unwrap();
         let [w0, w1, w2] = ws.each_ref().map(|w| Wg::of(w).unwrap().1);
         assert!(!k.mvqt16.is_null() && !k.mvqpt16.is_null() && !k.mvq3t16.is_null());
-        let x: Vec<u8> = (0..16 * n).map(|j| (j * 17 + j / 19) as u8).collect();
-        let d: Vec<f32> = (0..16 * n / 16).map(|j| ((j + 7) % 29) as f32 * 0.00001).collect();
-        let init = vec![-3.25f32; 3 * 16 * ys as usize];
+        let x: Vec<u8> = (0..32 * n).map(|j| (j * 17 + j / 19) as u8).collect();
+        let d: Vec<f32> = (0..32 * n / 16).map(|j| ((j + 7) % 29) as f32 * 0.00001).collect();
+        let init = vec![-3.25f32; 3 * 32 * ys as usize];
         let q = be.upload_bytes(x.as_ptr(), x.len()).unwrap();
         let s = be.upload_bytes(d.as_ptr().cast(), d.len() * 4).unwrap();
         let y = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
-        let stride = (16 * ys * 4) as u64;
+        let stride = (32 * ys * 4) as u64;
         let (y1, y2) = (y + stride, y + stride * 2);
-        for t in 9..=16u32 {
+        let large = mma_kind && n.is_multiple_of(1024);
+        if large {
+            let unaligned = Wg { q: w0.q + 8, ..w0 };
+            assert!(k.single_plane_mma(32, n, &[w0, unaligned]).is_none());
+        }
+        for t in (9..=16u32).chain([17, 23, 24, 25, 31, 32].into_iter().filter(|_| large)) {
             for mode in 0..=1u32 {
                 for which in 0..3 {
                     let run = |wide: bool| {
                         assert!(be.htod(y, &init));
-                        let mma = if wide && which != 1 {
+                        let mma = if wide {
                             let weights = [w0, w1, w2];
-                            k.single_plane_mma(t, n, &weights[..if which == 0 { 1 } else { 3 }])
+                            k.single_plane_mma(t, n, &weights[..=which])
                         } else {
                             None
                         };
-                        let threshold = if kind == GgmlType::Q4_K { 9 } else { 12 };
-                        assert_eq!(
-                            mma.is_some(),
-                            wide && which != 1 && mma_kind && n.is_multiple_of(1024) && t >= threshold
-                        );
+                        let threshold = if which == 1 {
+                            16
+                        } else if kind == GgmlType::Q4_K {
+                            9
+                        } else {
+                            12
+                        };
+                        assert_eq!(mma.is_some(), wide && large && t >= threshold);
                         let threads = if mma.is_some() { 256 } else { k.mv_threads };
                         let r = if mma.is_some() {
                             16
@@ -530,7 +538,13 @@ fn check_wide_sweeps(be: &CudaBackend, kind: crate::ggml::GgmlType, short: u32) 
                             (0, false) => be.launch(k.mvq, g, k.mv_threads, &mut args![w0, q, s, y, n, out, ys, mode]),
                             (0, true) => be.launch(mma.unwrap_or(k.mvqt16), g, threads, &mut args![w0, q, s, y, n, out, ys, mode, t]),
                             (1, false) => be.launch(k.mvqp, g, k.mv_threads, &mut args![w0, w1, q, s, y, n, out, ys, mode]),
-                            (1, true) => be.launch(k.mvqpt16, g, k.mv_threads, &mut args![w0, w1, q, s, y, n, out, ys, mode, t]),
+                            (1, true) => match mma {
+                                Some(f) => {
+                                    be.launch(f, g, 256, &mut args![w0, q, s, y, n, out, ys, 0u32, t])
+                                        && be.launch(f, g, 256, &mut args![w1, q, s, y, n, out, ys, mode + 2, t])
+                                }
+                                None => be.launch(k.mvqpt16, g, k.mv_threads, &mut args![w0, w1, q, s, y, n, out, ys, mode, t]),
+                            },
                             (_, false) => be.launch(
                                 k.mvq3,
                                 three,
@@ -9940,7 +9954,7 @@ impl CudaPlan<'_> {
                     &mut args![w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, s0, s1, s2, t],
                 );
             }
-            let wide = (9..=16).contains(&t) && !k.mvq3t16.is_null();
+            let wide = (9..=32).contains(&t) && !k.mvq3t16.is_null();
             let (step, kernel) = if wide { (16, k.mvq3t16) } else { (super::MVQT, k.mvq3t) };
             return (0..t).step_by(step as usize).all(|j0| {
                 let nt = (t - j0).min(step);
@@ -10445,12 +10459,22 @@ impl CudaPlan<'_> {
         // tokens; a grid row per token there.)
         let few = n_out <= PF_MV_MAX_OUT && t > 8 * super::MVQT;
         if t > 1 && !few && !k.mvqt.is_null() && !k.mvqpt.is_null() && mvqt_on() {
-            if w2.is_none()
-                && let Some(f) = k.single_plane_mma(t, n_in, std::slice::from_ref(&w))
-            {
-                return be.launch(f, (n_out.div_ceil(16), 1), 256, &mut args![w, xq, xd, y, n_in, n_out, ys, mode, t]);
+            if mode <= 1 {
+                let mma = |f, w, mode: u32| be.launch(f, (n_out.div_ceil(16), 1), 256, &mut args![w, xq, xd, y, n_in, n_out, ys, mode, t]);
+                match w2 {
+                    Some(up) => {
+                        if let Some(f) = k.single_plane_mma(t, n_in, &[w, up]) {
+                            return mma(f, w, 0) && mma(f, up, mode + 2);
+                        }
+                    }
+                    None => {
+                        if let Some(f) = k.single_plane_mma(t, n_in, std::slice::from_ref(&w)) {
+                            return mma(f, w, mode);
+                        }
+                    }
+                }
             }
-            let wide = (9..=16).contains(&t) && !k.mvqt16.is_null() && !k.mvqpt16.is_null();
+            let wide = (9..=32).contains(&t) && !k.mvqt16.is_null() && !k.mvqpt16.is_null();
             let (step, single, pair) = if wide {
                 (16, k.mvqt16, k.mvqpt16)
             } else {
