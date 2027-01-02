@@ -25,18 +25,34 @@ async function smoke(page, base) {
     };
     const realFetch = window.fetch;
     window.fetch = async (url, init) => {
-      if (!String(url).endsWith('/v1/audio/speech')) return realFetch(url, init);
+      const chat = String(url).endsWith('/v1/chat/completions');
+      if (!chat && !String(url).endsWith('/v1/audio/speech')) return realFetch(url, init);
       stats.bodies.push(JSON.parse(init.body));
       const enc = new TextEncoder();
       const body = new ReadableStream({
         start(controller) {
           const send = value => controller.enqueue(enc.encode('data: ' + JSON.stringify(value) + '\n\n'));
+          init.signal.addEventListener('abort', () => { stats.aborts++; controller.error(init.signal.reason); });
+          if (chat) {
+            const delta = (audio, finish_reason = null) => send({
+              choices: [{ delta: { audio }, finish_reason }],
+              ...(finish_reason ? { usage: { completion_tokens: 88 } } : {}),
+            });
+            delta({ transcript: 'Answer' });
+            delta({ sample_rate: 16000, data: pcm });
+            window.finish = () => {
+              delta({ transcript: ' complete.' });
+              delta({ sample_rate: 16000, data: pcm });
+              delta({ sample_rate: 16000 }, 'stop');
+              controller.close();
+            };
+            return;
+          }
           window.finish = () => {
             send({ type: 'speech.audio.delta', sample_rate: 24000, audio: pcm });
             send({ type: 'speech.audio.done', sample_rate: 24000, usage: { output_tokens: 12 } });
             controller.close();
           };
-          init.signal.addEventListener('abort', () => { stats.aborts++; controller.error(init.signal.reason); });
           send({ type: 'speech.audio.delta', sample_rate: 24000, audio: pcm });
         },
       });
@@ -49,6 +65,8 @@ async function smoke(page, base) {
     if (pathname === '/api/web/info') return send({ oxinfer: true, features: { files: true } });
     if (pathname === '/api/web/status') return send({ role: 'user', models: [
       { id: 'voice', kind: 'speech', capabilities: ['text-to-speech', 'text-to-audio'], loaded: true, state: 'ready' },
+      { id: 'omni', kind: 'chat', capabilities: ['text', 'speech-to-speech', 'image-input', 'audio-input'], audio_out: 'lfm3_omni', loaded: true },
+      { id: 'haru', kind: 'speech', capabilities: ['speech-to-speech'], audio_out: 'haru', loaded: true },
     ], downloads: [] });
     if (pathname === '/v1/audio/voices') return send({ family: 'zonos3_small', data: [] });
     errors.push(pathname);
@@ -120,6 +138,52 @@ async function smoke(page, base) {
   assert.equal(final.aborts, 2);
   assert.equal(final.released.filter(u => u.startsWith('blob:')).length, 2);
   assert.equal(await clip.count(), 0);
+  await page.goto(base + '?mode=voice');
+  const model = page.getByRole('combobox', { name: 'Voice-chat model' });
+  await model.selectOption('omni');
+  assert(!(await live.isChecked()));
+  await live.check();
+  await field('Text').fill('A question');
+  await button('Send').click();
+  await page.getByText('Answer', { exact: true }).waitFor();
+  const voice = (await stats()).bodies[0];
+  assert.deepEqual(voice.modalities, ['text', 'audio']);
+  assert.equal(voice.audio.format, 'pcm16');
+  assert.equal(voice.stream, true);
+  assert.equal(voice.stream_options.include_usage, true);
+  assert.equal(voice.file_mode, undefined);
+  assert.equal(voice.messages.at(-1).content[0].text, 'A question');
+  assert.equal(await page.getByTestId('voice-reply').count(), 0);
+  await page.evaluate(() => window.finish());
+  await page.getByText('Answer complete.', { exact: true }).waitFor();
+  await page.getByText(/First audio.*16000 Hz · 88 output tokens/).waitFor();
+  assert.equal(await page.getByTestId('voice-reply').getAttribute('autoplay'), null);
+  const [reply] = await Promise.all([page.waitForEvent('download'), page.getByText('Download WAV').click()]);
+  const data = await fs.readFile(await reply.path());
+  assert.equal(data.readUInt32LE(24), 16000);
+  assert.equal(data.readUInt32LE(40), 48000);
+  await model.selectOption('haru');
+  assert.equal(await live.isChecked(), false);
+  await live.check();
+  await page.getByTestId('voice-file').setInputFiles({ name: 'silent.wav', mimeType: 'audio/wav', buffer: data });
+  await button('Send').click();
+  const pending = page.getByText('Answer', { exact: true });
+  await pending.waitFor();
+  const haru = (await stats()).bodies.at(-1);
+  assert.equal(haru.messages.at(-1).content[0].input_audio.format, 'wav');
+  assert.equal(haru.model, 'haru');
+  await button('Stop playback').click();
+  await button('Cancel').click();
+  await pending.waitFor({ state: 'hidden' });
+  assert.equal((await stats()).aborts, 1);
+  await button('Send').click();
+  await pending.waitFor();
+  await model.selectOption('omni');
+  await pending.waitFor({ state: 'hidden' });
+  assert.equal((await stats()).aborts, 2);
+  const end = await stats();
+  assert.equal(end.opened, end.closed);
+  assert.equal(await page.getByTestId('voice-reply').count(), 1);
   assert.deepEqual(errors, []);
 }
 
@@ -130,7 +194,7 @@ async function main() {
   try {
     browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
     await smoke(await browser.newPage(), vite.resolvedUrls.local[0]);
-    console.log('Streaming PCM playback, WAV export, cancellation and resource cleanup passed.');
+    console.log('Streaming voice chat and speech playback, WAV export, cancellation and resource cleanup passed.');
   } finally {
     await browser?.close();
     await vite.close();

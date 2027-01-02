@@ -1,34 +1,54 @@
+import { ref } from 'vue';
 import { readSse } from './api.js';
 import { pcmWav } from './audio.js';
 import { decodeBase64 } from './binary.js';
 
-// The SSE stream carries PCM16 mono. A dropped connection or model error
-// must not leave a partial clip in the completed results.
-export async function readSpeech(response, signal, onPcm) {
+export function readSpeech(response, signal, onPcm) {
+  return readPcm(response, signal, onPcm, false);
+}
+
+export function readVoice(response, signal, onPcm, onText) {
+  return readPcm(response, signal, onPcm, true, onText);
+}
+
+// Both SSE formats carry mono PCM16. A dropped connection or model
+// error must not leave a partial clip in the completed results.
+async function readPcm(response, signal, onPcm, chat, onText) {
   const chunks = [];
-  let rate, done, failure, samples = 0;
+  let rate, done, failure, finish, samples = 0, text = '';
   await readSse(response, (event, data) => {
     if (event === 'comment') return;
     try {
       signal.throwIfAborted();
+      if (chat && data === '[DONE]') return false;
       const frame = JSON.parse(data);
       if (frame.error) throw new Error(frame.error.message || 'Speech generation failed.');
-      if (frame.type !== 'speech.audio.delta' && frame.type !== 'speech.audio.done') return;
-      if (rate && frame.sample_rate != null && rate !== frame.sample_rate) throw new Error('Audio sample rate changed during speech.');
-      if (frame.type === 'speech.audio.done') {
-        done = frame;
-        return false;
+      const choice = chat && frame.choices?.[0];
+      if (chat && !choice) return;
+      if (!chat && frame.type !== 'speech.audio.delta' && frame.type !== 'speech.audio.done') return;
+      const part = chat ? choice.delta?.audio : frame;
+      if (rate && part?.sample_rate != null && rate !== part.sample_rate) throw new Error('Audio sample rate changed during speech.');
+      if (chat && part?.transcript) {
+        text += part.transcript;
+        onText?.(text);
       }
-      rate = frame.sample_rate ?? rate;
+      if (chat ? choice.finish_reason : frame.type === 'speech.audio.done') {
+        done = frame;
+        if (chat) finish = choice.finish_reason;
+      }
+      const audio = chat ? part?.data : part.audio;
+      if (!audio) return done ? false : undefined;
+      rate = part.sample_rate ?? rate;
       if (!Number.isInteger(rate) || rate < 8000 || rate > 96000) {
         throw new Error('The server did not report a usable sample rate. Turn off live playback and try again.');
       }
-      const pcm = decodeBase64(frame.audio);
+      const pcm = decodeBase64(audio);
       if (pcm.byteLength % 2) throw new Error('Incomplete audio sample in speech stream.');
       if (!pcm.length) return;
       chunks.push(pcm);
       samples += pcm.length / 2;
       onPcm(pcm, rate, samples / rate);
+      if (done) return false;
     } catch (e) {
       failure = e;
       return false;
@@ -38,12 +58,41 @@ export async function readSpeech(response, signal, onPcm) {
   if (failure) throw failure;
   if (!done) throw new Error('The speech stream ended before the clip was complete.');
   if (!samples) throw new Error('The speech stream returned no samples.');
-  return { wav: pcmWav(chunks, rate), rate, duration: samples / rate, tokens: done.usage?.output_tokens };
+  const tokens = chat ? done.usage?.completion_tokens : done.usage?.output_tokens;
+  return { wav: pcmWav(chunks, rate), rate, duration: samples / rate, tokens, text, finish };
+}
+
+export function useSpeechPreview() {
+  const playing = ref(false);
+  const received = ref(0);
+  let preview;
+  function stopPreview() {
+    preview?.close();
+    preview = null;
+    playing.value = false;
+  }
+  function startPreview(stream) {
+    stopPreview();
+    received.value = 0;
+    if (!stream) return;
+    // Request the audio device during the click, before any network await.
+    try {
+      preview = new SpeechPreview(() => { playing.value = false; });
+      playing.value = true;
+    } catch {
+      // An unavailable speaker must not prevent generation or download.
+    }
+  }
+  function addPcm(pcm, rate, duration) {
+    preview?.push(pcm, rate);
+    received.value = duration;
+  }
+  return { playing, received, startPreview, stopPreview, addPcm, finishPreview: () => preview?.finish() };
 }
 
 // Schedule about a second ahead. A server can send a whole utterance in
 // one event. Only convert the next half second to a float buffer at a time.
-export class SpeechPreview {
+class SpeechPreview {
   constructor(onClose) {
     this.onClose = onClose;
     this.context = new AudioContext();

@@ -8,7 +8,7 @@ import DraftInsert from './DraftInsert.vue';
 import MediaInput from './MediaInput.vue';
 import { mediaUrl, releaseUrl } from '../lib/files.js';
 import { wavResult } from '../lib/audio.js';
-import { readSpeech, SpeechPreview } from '../lib/speechStream.js';
+import { readSpeech, useSpeechPreview } from '../lib/speechStream.js';
 import { modelsOf, store } from '../lib/native.js';
 import ModelPicker from './ModelPicker.vue';
 
@@ -81,14 +81,7 @@ const batch = ref(false);
 const live = ref(false);
 const liveAvailable = computed(() => batchAvailable.value && !batch.value && typeof AudioContext === 'function');
 const streaming = ref(false);
-const playing = ref(false);
-const received = ref(0);
-let preview;
-function stopPreview() {
-  preview?.close();
-  preview = null;
-  playing.value = false;
-}
+const { playing, received, startPreview, stopPreview, addPcm, finishPreview } = useSpeechPreview();
 function pausePlayers() {
   for (const player of players.value) player.pause();
   for (const clip of clips.value) clip.autoplay = false;
@@ -184,19 +177,9 @@ async function speak() {
       if (names.length !== inputs.length) throw new Error('Enter one voice per line of speech.');
       body.voice = names;
     } else if (namedVoice.value && voice.value.trim()) body.voice = voice.value.trim();
-    stopPreview();
     pausePlayers();
     streaming.value = stream;
-    received.value = 0;
-    if (stream) {
-      // Request the audio device during the click, before any network await.
-      try {
-        preview = new SpeechPreview(() => { playing.value = false; });
-        playing.value = true;
-      } catch {
-        // An unavailable speaker must not prevent generation or download.
-      }
-    }
+    startPreview(stream);
     if (refs.length) {
       if (refs.length > 16) throw new Error('Use at most 16 voice references.');
       if (transcriptRequired.value || (small.value && refs.some((s) => s.text.trim()))) {
@@ -216,10 +199,9 @@ async function speak() {
       let first;
       const clip = await readSpeech(r, signal, (pcm, rate, duration) => {
         first ??= (performance.now() - t0) / 1e3;
-        preview?.push(pcm, rate);
-        received.value = duration;
+        addPcm(pcm, rate, duration);
       });
-      preview?.finish();
+      finishPreview();
       results = [clip.wav];
       metrics = { first, duration: clip.duration, rate: clip.rate, tokens: clip.tokens };
     } else if (multiple) {

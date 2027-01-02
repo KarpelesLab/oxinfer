@@ -1,4 +1,4 @@
-import { readSpeech } from '../src/lib/speechStream.js';
+import { readSpeech, readVoice } from '../src/lib/speechStream.js';
 // Headless model loader and tool cancellation checks. Only browser I/O and the engines are fakes.
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
@@ -607,5 +607,26 @@ assert.equal(catalogFamilies([{ kind: 'audio', model: 'inworld/voice-isolator' }
   await assert.rejects(play({ ...delta, sample_rate: undefined }, done), /sample rate/);
   await assert.rejects(play(delta, { ...done, sample_rate: 24000 }), /sample rate changed/);
   await assert.rejects(play(delta, { error: { message: 'No speech' } }), /No speech/);
+}
+// A voice chat has a text delta, audio chunks, and its own finish marker.
+{
+  const transcript = [];
+  const voice = (...events) => readVoice(new Response(events.map(e =>
+    'data: ' + (e === '[DONE]' ? e : JSON.stringify(e)) + '\n\n').join('')), new AbortController().signal,
+    () => {}, text => transcript.push(text));
+  const frame = (audio, finish_reason = null) => ({ choices: [{ delta: { audio }, finish_reason }] });
+  const delta = frame({ data: 'AID/fw==', sample_rate: 22050 });
+  const last = { ...frame({ sample_rate: 22050 }, 'length'), usage: { completion_tokens: 9 } };
+  const out = await voice(frame({ transcript: 'First' }), delta, frame({ transcript: ' word' }), delta, last, '[DONE]');
+  assert.equal(out.text, 'First word');
+  assert.deepEqual(transcript, ['First', 'First word']);
+  assert.equal(out.finish, 'length');
+  assert.equal(out.tokens, 9);
+  const bytes = new Uint8Array(await out.wav.arrayBuffer());
+  assert.equal(new DataView(bytes.buffer).getUint32(24, true), 22050);
+  assert.deepEqual([...bytes.slice(44)], [0, 128, 255, 127, 0, 128, 255, 127]);
+  await assert.rejects(voice(delta, '[DONE]'), /ended before/);
+  await assert.rejects(voice(delta, frame({ sample_rate: 24000 }, 'stop')), /sample rate changed/);
+  await assert.rejects(voice({ error: { message: 'No recording' } }), /No recording/);
 }
 console.log('Browser loader, chat, vision, embedding, voice isolation and speech streaming checks passed');

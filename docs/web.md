@@ -194,9 +194,15 @@ audio reached your browser, the finished duration and sample rate. Some
 models send the whole clip at once. Batches and LFM3-Omni use the standard
 WAV response.
 
+In **Audio → Voice chat**, the same switch shows the transcript as it
+arrives. Haru sends the audio during generation. LFM3-Omni sends its audio
+after decoding the full answer. Each spoken request stands alone. The
+previous turns are for playback.
+
 **Stop playback** silences the preview while generation continues.
 **Cancel** stops the request and discards the incomplete clip. Opening
-another tool stops playback. Return to Speak for the finished WAV.
+another tool stops playback. Speak continues generating in the background.
+Leaving Voice chat ends the current request and clears its results.
 Live playback receives the audio directly and keeps the result in the
 tab, even in temporary file mode. Leave the option off to get a server
 file or to use an older server that omits the streaming sample rate.
