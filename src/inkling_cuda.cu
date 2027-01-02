@@ -4269,6 +4269,155 @@ __device__ __forceinline__ void mvq3t_body(const W& w0, const W& w1, const W& w2
     else
         one(w2, y2, n2, ys2, b - b0 - b1);
 }
+#if __CUDA_ARCH__ == 1210 && defined(GGML_ONLY) && !defined(ROWS_ONLY)
+// The 16-row tensor-core kernels split each of the one-token
+// kernel's sums across eight warps and four blocks of 32 per warp.
+template <int GROUPS>
+__device__ __forceinline__ void mma_rows_finish(const W& w, float* y, u32 n_out, u32 ys, u32 mode, u32 row, u32 nt,
+                                                 const float (&a)[GROUPS][4][4], float* part) {
+    u32 tid = threadIdx.x, warp = tid >> 5, g = (tid >> 2) & 7, q = tid & 3;
+    // The butterfly's first two stages (16, 8) within each thread,
+    // then 4, 2, 1 on the eight warps' partials for one row and token.
+#pragma unroll
+    for (int group = 0; group < GROUPS; group++) {
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            float s = (a[group][0][k] + a[group][2][k]) + (a[group][1][k] + a[group][3][k]);
+            part[group * 1024 + (warp * 16 + g + 8 * (k >> 1)) * 8 + 2 * q + (k & 1)] = s;
+        }
+    }
+    __syncthreads();
+    // A half block finishes 16 x 8 scores at a time.
+#pragma unroll
+    for (u32 i = tid; i < GROUPS * 128; i += 256) {
+        u32 t = (i / 128) * 8 + i % 8, r = row + (i % 128) / 8;
+        if (t >= nt || r >= n_out) return;
+        float e[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) e[j] = part[(i / 128) * 1024 + j * 128 + i % 128];
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1)
+#pragma unroll
+            for (int j = 0; j < o; j++) e[j] += e[j + o];
+        float* out = y + (u64)t * ys + r;
+        *out = mode ? __fadd_rn(*out, __fmul_rn(e[0], w.f)) : e[0] * w.f;
+    }
+}
+#endif
+
+#if __CUDA_ARCH__ == 1210 && defined(GGML_ONLY) && !defined(ROWS_ONLY) && (defined(HAS_12) || defined(HAS_13) || defined(HAS_23))
+// A lane supplies eight integer weights to an m16n8k32 instruction,
+// four from each half of the 32-value block. The block's scales and
+// the integer dots combine exactly as in MQ<K>::dot.
+template <int K>
+struct MmaQuant {
+    u32 lo, hi;
+    float d, m, sc, mn;
+    int scale;
+
+    __device__ __forceinline__ void load(const u8* p, u32 sub, u32 q) {
+        if constexpr (K == K_IQ4_XS) {
+            uint2 h = *(const uint2*)p;
+            scale = (int)(((h.y >> (4 * sub)) & 15) | (((h.x >> (16 + 2 * sub)) & 3) << 4)) - 32;
+            d = h2f((u16)h.x);
+            u32 code = *(const u32*)(p + 8 + 16 * sub + 4 * q);
+            const u32 t[4] = {kvalues_iq4nl_w[0], kvalues_iq4nl_w[1], kvalues_iq4nl_w[2], kvalues_iq4nl_w[3]};
+            iq4_vals(code, t, (int&)lo, (int&)hi);
+        } else {
+            uint4 h = *(const uint4*)p;
+            u32 shift = 8 * (sub & 3);
+            u32 a = h.y >> shift, b = h.z >> shift, c = h.w >> shift;
+            sc = (float)(sub < 4 ? a & 63 : (c & 15) | ((a >> 2) & 48));
+            mn = (float)(sub < 4 ? b & 63 : ((c >> 4) & 15) | ((b >> 2) & 48));
+            d = h2f((u16)h.x);
+            m = h2f((u16)(h.x >> 16));
+            const u32* qp = (const u32*)(p + (K == K_Q4_K ? 16 : 48) + 32 * (sub >> 1)) + q;
+            lo = (qp[0] >> (4 * (sub & 1))) & 0x0f0f0f0fu;
+            hi = (qp[4] >> (4 * (sub & 1))) & 0x0f0f0f0fu;
+            if constexpr (K == K_Q5_K) {
+                const u32* hp = (const u32*)(p + 16) + q;
+                lo |= ((hp[0] >> sub) & 0x01010101u) << 4;
+                hi |= ((hp[4] >> sub) & 0x01010101u) << 4;
+            }
+        }
+    }
+
+    __device__ __forceinline__ float dot(float2 xd, int z) const {
+        if constexpr (K == K_IQ4_XS) return xd.x * d * (float)(scale * z);
+        else return xd.x * d * sc * (float)z - m * mn * xd.y;
+    }
+};
+
+// Two tiles of 16 output rows and 1,024 input columns. One tile is
+// copied while the warps use the other. Each warp handles one block
+// from each of four superblocks. Its four partial sums stay separate
+// across the width of the matrix, preserving the original reduction.
+template <int K>
+__device__ __forceinline__ void mvqm16(const W& w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys,
+                                       u32 mode, u32 bx, u32 nt) {
+    constexpr u32 SB = mv_sb<K>(), RB = 4 * SB;
+    __shared__ __align__(16) u8 sm[2][16][RB];
+    u32 tid = threadIdx.x, warp = tid >> 5, g = (tid >> 2) & 7, q = tid & 3;
+    u32 row = 16 * bx, nb = n_in / 32;
+    float a[2][4][4] = {};
+    auto stage = [&](u32 c) {
+#pragma unroll
+        for (u32 i = tid; i < RB; i += 256) {
+            u32 r = i / (RB / 16), offset = 16 * (i % (RB / 16));
+            const u8* src = w.q + (u64)min(row + r, n_out - 1) * w.rb + c * RB + offset;
+            u32 dst = (u32)__cvta_generic_to_shared(sm[c & 1][r] + offset);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    stage(0);
+    for (u32 c = 0; c < nb / 32; c++) {
+        if (c + 1 < nb / 32) stage(c + 1);
+        else asm volatile("cp.async.commit_group;" ::: "memory");
+        asm volatile("cp.async.wait_group 1;" ::: "memory");
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            u32 b = c * 32 + warp + j * 8;
+            MmaQuant<K> h0, h1;
+            h0.load(sm[c & 1][g] + j * SB, warp, q);
+            h1.load(sm[c & 1][g + 8] + j * SB, warp, q);
+#pragma unroll
+            for (u32 group = 0; group < 2; group++) {
+                const u32* v = (const u32*)(xq + (u64)min(group * 8 + g, nt - 1) * n_in + b * 32) + q;
+                int z[4];
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+                             : "=r"(z[0]), "=r"(z[1]), "=r"(z[2]), "=r"(z[3])
+                             : "r"(h0.lo), "r"(h1.lo), "r"(h0.hi), "r"(h1.hi), "r"(v[0]), "r"(v[4]), "r"(0));
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    u32 t = min(group * 8 + 2 * q + (k & 1), nt - 1);
+                    a[group][j][k] += (k < 2 ? h0 : h1).dot(xd[(u64)t * nb + b], z[k]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    mma_rows_finish(w, y, n_out, ys, mode, row, nt, a, (float*)sm);
+}
+
+#define WIDE_MMA(K) \
+extern "C" __global__ void __launch_bounds__(256) \
+    mvqm16_##K(W w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 mode, u32 nt) { \
+    mvqm16<K>(w, xq, xd, y, n_in, n_out, ys, mode, blockIdx.x, nt); \
+} \
+extern "C" __global__ void __launch_bounds__(256) \
+    mvq3m16_##K(W w0, W w1, W w2, const u8* xq, const float2* xd, float* y0, float* y1, float* y2, \
+               u32 n_in, u32 n0, u32 n1, u32 n2, u32 ys0, u32 ys1, u32 ys2, u32 nt) { \
+    u32 b0 = (n0 + 15) / 16, b1 = (n1 + 15) / 16, b = blockIdx.x; \
+    if (b < b0) mvqm16<K>(w0, xq, xd, y0, n_in, n0, ys0, 0, b, nt); \
+    else if (b < b0 + b1) mvqm16<K>(w1, xq, xd, y1, n_in, n1, ys1, 0, b - b0, nt); \
+    else mvqm16<K>(w2, xq, xd, y2, n_in, n2, ys2, 0, b - b0 - b1, nt); \
+}
+#else
+#define WIDE_MMA(K)
+#endif
+
 #if __CUDA_ARCH__ == 1210 && defined(HAS_8) && defined(GGML_ONLY)
 // Too few output rows for one sweep of all the tokens to fill the SMs
 // (e.g. Qwen4's joined projections with 256 and 4 rows). Give each
@@ -4353,33 +4502,7 @@ __device__ __forceinline__ void q8_mma(const W& w, const u8* xq, const float2* x
         }
         __syncthreads();
     }
-    // The butterfly's first two stages (16, 8) within each thread,
-    // then 4, 2, 1 on the eight warps' partials for one row and token.
-    float* part = (float*)sm;
-#pragma unroll
-    for (int group = 0; group < GROUPS; group++) {
-#pragma unroll
-        for (int k = 0; k < 4; k++) {
-            float s = (a[group][0][k] + a[group][2][k]) + (a[group][1][k] + a[group][3][k]);
-            part[group * 1024 + (warp * 16 + g + 8 * (k >> 1)) * 8 + 2 * q + (k & 1)] = s;
-        }
-    }
-    __syncthreads();
-    // A half block finishes 16 x 8 scores at a time.
-#pragma unroll
-    for (u32 i = tid; i < GROUPS * 128; i += 256) {
-        u32 t = (i / 128) * 8 + i % 8, r = row + (i % 128) / 8;
-        if (t >= nt || r >= n_out) return;
-        float e[8];
-#pragma unroll
-        for (int j = 0; j < 8; j++) e[j] = part[(i / 128) * 1024 + j * 128 + i % 128];
-#pragma unroll
-        for (int o = 4; o > 0; o >>= 1)
-#pragma unroll
-            for (int j = 0; j < o; j++) e[j] += e[j + o];
-        float* out = y + (u64)t * ys + r;
-        *out = mode ? __fadd_rn(*out, __fmul_rn(e[0], w.f)) : e[0] * w.f;
-    }
+    mma_rows_finish(w, y, n_out, ys, mode, row, nt, a, (float*)sm);
 }
 template <int GROUPS>
 __device__ __forceinline__ void q8_mma3(const W& w0, const W& w1, const W& w2, const u8* xq, const float2* xd, float* y0, float* y1,
@@ -5229,10 +5352,12 @@ WIDE_SINGLE_PLANE(11)
 #ifdef HAS_12
 KERNELS(12)
 WIDE_SINGLE_PLANE(12)
+WIDE_MMA(12)
 #endif
 #ifdef HAS_13
 KERNELS(13)
 WIDE_SINGLE_PLANE(13)
+WIDE_MMA(13)
 #endif
 #ifdef HAS_14
 KERNELS(14)
@@ -5269,6 +5394,7 @@ WIDE_SINGLE_PLANE(22)
 #ifdef HAS_23
 KERNELS(23)
 WIDE_SINGLE_PLANE(23)
+WIDE_MMA(23)
 #endif
 #ifdef HAS_29
 KERNELS(29)

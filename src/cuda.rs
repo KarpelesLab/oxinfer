@@ -1677,6 +1677,10 @@ struct GgKernels {
     pub(crate) mvqt16: *mut c_void,
     pub(crate) mvqpt16: *mut c_void,
     pub(crate) mvq3t16: *mut c_void,
+    /// Single-plane tensor-core sweeps for Q4_K, Q5_K and IQ4_XS.
+    mvqm16: *mut c_void,
+    mvq3m16: *mut c_void,
+    mvqm16_min: u32,
     pub(crate) dq8_x: *mut c_void,
     /// `dq8_t`: `dq8_x` that also sets a flag when a value is not finite (the int8 GEMM's
     /// input; null with `gemmq`).
@@ -1758,6 +1762,18 @@ struct GgKernels {
 }
 
 impl GgKernels {
+    /// Four whole superblocks per tile. Use the dp4a sweep for short
+    /// rows, unaligned weights or too few tokens to amortize the MMA.
+    fn single_plane_mma(&self, nt: u32, n_in: u32, weights: &[Wg]) -> Option<*mut c_void> {
+        let f = if weights.len() == 3 { self.mvq3m16 } else { self.mvqm16 };
+        (!f.is_null()
+            && (self.mvqm16_min..=16).contains(&nt)
+            && n_in >= 1024
+            && n_in.is_multiple_of(1024)
+            && weights.iter().all(|w| (w.q | w.rb) & 15 == 0))
+        .then_some(f)
+    }
+
     /// A GB10 Q8_0 tile copies 32 blocks of each row in aligned pieces of 16 bytes.
     fn q8_mma(&self, np: u32, n_in: u32, w: &[Wg]) -> bool {
         self.mvqsm_q8 && np == 3 && (1024..=8192).contains(&n_in) && n_in.is_multiple_of(1024) && w.iter().all(|v| (v.q | v.rb) & 15 == 0)
@@ -3148,6 +3164,15 @@ impl CudaBackend {
                         std::ptr::null_mut()
                     }
                 };
+                let mvqm16_min = {
+                    use crate::ggml::GgmlType::*;
+                    match crate::ggml::GgmlType::from_id(id) {
+                        Some(Q4_K) => 9,
+                        Some(Q5_K | IQ4_XS) => 12,
+                        _ => 0,
+                    }
+                };
+                let wide_mma = |kernel: &str| if mvqm16_min == 0 { std::ptr::null_mut() } else { wide(kernel) };
                 let gb10 = id == crate::ggml::GgmlType::Q8_0 as u32 && self.sm == (12, 1) && self.integrated;
                 let mma = if gb10 && mvqt_rows(id) == 1 {
                     mvqs_mma_min().min(MVQT + 1)
@@ -3230,6 +3255,9 @@ impl CudaBackend {
                     mvqt16: wide("mvqt16"),
                     mvqpt16: wide("mvqpt16"),
                     mvq3t16: wide("mvq3t16"),
+                    mvqm16: wide_mma("mvqm16"),
+                    mvq3m16: wide_mma("mvq3m16"),
+                    mvqm16_min,
                     dq8_x: get("dq8_x".to_string())?,
                     dq8_t: get("dq8_t".to_string()).unwrap_or(std::ptr::null_mut()),
                     dq8_p: get("dq8_p".to_string()).unwrap_or(std::ptr::null_mut()),

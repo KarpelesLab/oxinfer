@@ -479,7 +479,9 @@ fn check_wide_sweeps(be: &CudaBackend, kind: crate::ggml::GgmlType, short: u32) 
     }
     assert!(be.bind());
     let mut seed = 17;
-    for n in [short, 6656, 19968] {
+    let mma_kind = matches!(kind, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::IQ4_XS);
+    let mma_widths = mma_kind.then_some([1024, 5120, 17408]);
+    for n in [short, 6656, 19968].into_iter().chain(mma_widths.into_iter().flatten()) {
         let (out, tail, ys) = (77u32, 23u32, 89u32);
         let ws = [out, out, tail].map(|height| {
             let bytes = random_blocks(kind, (height * n) as usize / kind.block_size(), &mut seed);
@@ -505,12 +507,28 @@ fn check_wide_sweeps(be: &CudaBackend, kind: crate::ggml::GgmlType, short: u32) 
                 for which in 0..3 {
                     let run = |wide: bool| {
                         assert!(be.htod(y, &init));
-                        let r = k.mv_threads / 32 * if wide { k.mvqt_rows } else { 1 };
+                        let mma = if wide && which != 1 {
+                            let weights = [w0, w1, w2];
+                            k.single_plane_mma(t, n, &weights[..if which == 0 { 1 } else { 3 }])
+                        } else {
+                            None
+                        };
+                        let threshold = if kind == GgmlType::Q4_K { 9 } else { 12 };
+                        assert_eq!(
+                            mma.is_some(),
+                            wide && which != 1 && mma_kind && n.is_multiple_of(1024) && t >= threshold
+                        );
+                        let threads = if mma.is_some() { 256 } else { k.mv_threads };
+                        let r = if mma.is_some() {
+                            16
+                        } else {
+                            threads / 32 * if wide { k.mvqt_rows } else { 1 }
+                        };
                         let g = (out.div_ceil(r), if wide { 1 } else { t });
                         let three = (2 * g.0 + tail.div_ceil(r), g.1);
                         let ok = match (which, wide) {
                             (0, false) => be.launch(k.mvq, g, k.mv_threads, &mut args![w0, q, s, y, n, out, ys, mode]),
-                            (0, true) => be.launch(k.mvqt16, g, k.mv_threads, &mut args![w0, q, s, y, n, out, ys, mode, t]),
+                            (0, true) => be.launch(mma.unwrap_or(k.mvqt16), g, threads, &mut args![w0, q, s, y, n, out, ys, mode, t]),
                             (1, false) => be.launch(k.mvqp, g, k.mv_threads, &mut args![w0, w1, q, s, y, n, out, ys, mode]),
                             (1, true) => be.launch(k.mvqpt16, g, k.mv_threads, &mut args![w0, w1, q, s, y, n, out, ys, mode, t]),
                             (_, false) => be.launch(
@@ -520,9 +538,9 @@ fn check_wide_sweeps(be: &CudaBackend, kind: crate::ggml::GgmlType, short: u32) 
                                 &mut args![w0, w1, w2, q, s, y, y1, y2, n, out, out, tail, ys, ys, ys],
                             ),
                             (_, true) => be.launch(
-                                k.mvq3t16,
+                                mma.unwrap_or(k.mvq3t16),
                                 three,
-                                k.mv_threads,
+                                threads,
                                 &mut args![w0, w1, w2, q, s, y, y1, y2, n, out, out, tail, ys, ys, ys, t],
                             ),
                         };
@@ -9913,6 +9931,15 @@ impl CudaPlan<'_> {
             return false;
         }
         if t > 1 && !k.mvq3t.is_null() && mvqt_on() {
+            if let Some(f) = k.single_plane_mma(t, n_in, &[w0, w1, w2]) {
+                let blocks = n0.div_ceil(16) + n1.div_ceil(16) + n2.div_ceil(16);
+                return be.launch(
+                    f,
+                    (blocks, 1),
+                    256,
+                    &mut args![w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, s0, s1, s2, t],
+                );
+            }
             let wide = (9..=16).contains(&t) && !k.mvq3t16.is_null();
             let (step, kernel) = if wide { (16, k.mvq3t16) } else { (super::MVQT, k.mvq3t) };
             return (0..t).step_by(step as usize).all(|j0| {
@@ -10418,6 +10445,11 @@ impl CudaPlan<'_> {
         // tokens; a grid row per token there.)
         let few = n_out <= PF_MV_MAX_OUT && t > 8 * super::MVQT;
         if t > 1 && !few && !k.mvqt.is_null() && !k.mvqpt.is_null() && mvqt_on() {
+            if w2.is_none()
+                && let Some(f) = k.single_plane_mma(t, n_in, std::slice::from_ref(&w))
+            {
+                return be.launch(f, (n_out.div_ceil(16), 1), 256, &mut args![w, xq, xd, y, n_in, n_out, ys, mode, t]);
+            }
             let wide = (9..=16).contains(&t) && !k.mvqt16.is_null() && !k.mvqpt16.is_null();
             let (step, single, pair) = if wide {
                 (16, k.mvqt16, k.mvqpt16)

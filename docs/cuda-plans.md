@@ -871,6 +871,29 @@ OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL
 ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 2 9,12,16,17
 ```
 
+## Tensor cores for exact GGUF steps on GB10
+
+Q4_K, Q5_K and IQ4_XS can use integer tensor cores in the
+single-plane plan. While eight warps process 16 output rows, the
+block stages the next 1,024 columns of packed weights. Each integer
+dot still spans one 32-column group. Its scales, partial sums and
+final reduction use the same order as an independent one-token step.
+Unaligned weights and widths that leave partial tiles keep their
+prior kernels.
+
+For single and joined projections, the switch starts at 9 sessions
+for Q4_K and 12 for Q5_K and IQ4_XS. Here are aggregate tokens/s
+before and after this change alone, measured on one Spark with the
+same 16-step ABBA protocol as above. In separate checks across all
+four checkpoints above, the logits at all 864 positions matched
+the one-token steps exactly.
+
+| Sessions | Qwen3.8-27B UD-Q4_K_M | Qwen3.8-27B UD-Q3_K_XL |
+|---:|---:|---:|
+| 9 | 91.5 → 93.8 | 100.4 → 100.9 |
+| 12 | 104.5 → 118.5 | 112.0 → 118.7 |
+| 16 | 113.2 → 140.6 | 116.8 → 132.9 |
+
 ## MiniCPM-o 5.5 on GB10
 
 The [AtomicChat Q4_K_M checkpoint](https://huggingface.co/AtomicChat/MiniCPM-o-5_5-Uncensored-GGUF/tree/b71cc2aa44bbd5d12baf3802a4aa334f46ac7c2b)
