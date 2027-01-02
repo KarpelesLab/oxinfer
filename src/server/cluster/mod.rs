@@ -3550,7 +3550,12 @@ impl Cluster {
                     "kind": m.get("kind"),
                     "memory": m.get("memory"),
                     "device": m.get("device"),
+                    "vram": m.get("vram"),
                     "requests": m.get("requests"),
+                    "parallel": m.get("parallel"),
+                    "queued": m.get("queued"),
+                    "replica": raw.and_then(|r| r.get("copies")).and_then(Value::as_array)
+                        .is_some_and(|copies| copies.contains(&m["id"])),
                     "split": m.get("split"),
                 })).collect::<Vec<_>>()),
                 "tails": raw.and_then(|v| v.get("tails")),

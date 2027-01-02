@@ -769,7 +769,13 @@ fn a_model_in_demand_gets_another_copy() {
     let (status, out) = waiting.join().unwrap();
     assert_eq!(status, 200, "{out}");
     assert_eq!(forwarded_to(&a, &b), 1, "the request that waited went to the copy");
-    assert_eq!(b.cluster()["copies"], json!(["m"]));
+    let state = b.cluster();
+    assert_eq!(state["copies"], json!(["m"]));
+    let replica = &state["cluster"]["members"][0]["models"][0];
+    assert_eq!(replica["id"], "m");
+    assert_eq!(replica["replica"], true);
+    assert_eq!(replica["parallel"], 1);
+    assert_eq!(replica["queued"], 0);
     hang(&a, None);
     let (status, _) = first.join().unwrap();
     assert_eq!(status, 200);
