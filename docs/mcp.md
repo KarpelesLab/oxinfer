@@ -517,6 +517,9 @@ download URLs private. Use `oxinfer_cancel_media_job` to stop generation
 and `oxinfer_delete_media_job` to remove a finished record. Both take `id`.
 Output files expire separately.
 
+Check `job_callbacks.policy` in `oxinfer_system` for `public_https`,
+`restricted` (operator-approved origins only) or `disabled`. This policy
+describes the current server. A remote video worker applies its own policy.
 When the user supplies a receiver, pass its HTTPS address as `callback_url`
 to any of these tools, to `oxinfer_generate_video` or to `oxinfer_responses`
 with `background: true`.

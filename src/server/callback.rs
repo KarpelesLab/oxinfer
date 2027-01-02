@@ -188,6 +188,16 @@ struct Delivery {
 }
 
 impl Service {
+    /// State the local receiver policy without exposing private origins.
+    pub(super) fn policy(&self) -> Value {
+        let policy = match self.origins.as_deref() {
+            None => "public_https",
+            Some(list) if list.split(',').all(|s| s.trim().is_empty()) => "disabled",
+            Some(_) => "restricted",
+        };
+        json!({"enabled":policy!="disabled","policy":policy,"attempts":1,"signing":"hmac-sha256"})
+    }
+
     pub(super) fn take(&self, fields: &mut Value) -> ApiResult<Option<Ticket>> {
         let Some(fields) = fields.as_object_mut() else { return Ok(None) };
         let key = fields.remove("callback_secret").filter(|v| !v.is_null());
@@ -363,6 +373,23 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn describe_receiver_policy_without_advertising_addresses() {
+        let server = Service::for_test("https://private.example:9443".to_string());
+        let value = server.policy();
+        assert_eq!(value["policy"], "restricted");
+        assert!(!value.to_string().contains("private.example"));
+        assert_eq!(Service::for_test("".into()).policy()["enabled"], false);
+        assert_eq!(
+            Service {
+                origins: None,
+                ..Default::default()
+            }
+            .policy()["policy"],
+            "public_https"
+        );
+    }
 
     #[test]
     fn only_authorized_https_destinations_and_addresses() {

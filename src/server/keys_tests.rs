@@ -1577,8 +1577,10 @@ fn web_status_reports_the_callers_background_response_access() {
             let (status, body) = call(&a, "GET", "/api/web/status", "", Some(key));
             assert_eq!(status, 200);
             assert_eq!(body["response_storage"], mb > 0);
+            assert_eq!(body["job_callbacks"], a.callbacks.policy());
         }
         let (_, info) = call(&a, "GET", "/api/web/info", "", None);
         assert!(info.get("response_storage").is_none());
+        assert!(info.get("job_callbacks").is_none());
     }
 }

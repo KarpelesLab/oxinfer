@@ -1005,6 +1005,7 @@ fn temporary_files_use_the_callers_api_credentials_and_signed_http_content() {
     let user = api.add_key(None, crate::server::KeyRole::User).unwrap();
     let call = |name: &str, args: Value, key: &str| rpc(&api, "tools/call", json!({"name":name,"arguments":args}), key)["result"].clone();
     let info = call("oxinfer_system", json!({}), &user);
+    assert_eq!(info["structuredContent"]["job_callbacks"], api.callbacks.policy());
     let files = &info["structuredContent"]["temporary_files"];
     assert_eq!(files["enabled"], true);
     assert_eq!(files["upload_method"], "PUT");
