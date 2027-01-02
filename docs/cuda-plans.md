@@ -1542,6 +1542,40 @@ averages within 1% at each width.
 Solo and batched logits matched at 1,842 positions including the splits
 at 33, 48 and 65 sessions, and at 524 with `OXINFER_CUDA_MVQT=0`.
 
+### Three-group sweeps and aligned inputs
+
+On GB10 a three-group sweep handles 17–24 sessions. Each group
+covers eight rows. A matrix with a multiple of 1,024 input columns
+uses a 32-session kernel without the 512-column tail check.
+
+The table shows Qwen3.8-27B UD-Q4_K_M aggregate tokens/s after
+137-token corpus prompts, two warmup steps and 28 timed steps.
+The second run reversed the order of builds and session counts.
+The first build predates the half tiles above.
+
+| Sessions | Before half tiles | With separate tiles |
+|---:|---:|---:|
+| 16 | 140.8 / 144.2 | 145.0 / 144.6 |
+| 17 | 131.0 / 132.7 | 137.9 / 137.6 |
+| 24 | 158.8 / 163.8 | 171.0 / 170.8 |
+| 25 | 166.2 / 167.7 | 167.7 / 167.6 |
+| 32 | 168.0 / 185.9 | 160.0 / 187.4 |
+
+Against the earlier half-tile kernel, 24 sessions went from
+156.4 / 159.3 to 170.8 / 170.6. The two 32-session runs disagreed
+(176.3 / 181.0 to 185.8 / 158.5). Repeating with 64 timed steps
+at 24, 25 and 32 sessions gave the following results.
+
+| Sessions | Earlier half tiles | With separate tiles |
+|---:|---:|---:|
+| 24 | 157.3 / 160.3 | 170.8 / 169.0 |
+| 25 | 161.5 / 163.6 | 168.2 / 166.3 |
+| 32 | 177.5 / 165.8 | 187.6 / 185.5 |
+
+Across the five session counts in the first table, batched logits
+matched solo steps at 456 positions with Qwen3.8 and 570 with
+Llama-3.2-1B-Instruct Q8_0.
+
 ## Glimmer with independent Q8_0 or Q4_K rows
 
 On GB10, resident Glimmer GGUFs with unquantized MLP inputs and a
