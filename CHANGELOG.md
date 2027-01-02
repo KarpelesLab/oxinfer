@@ -7,6 +7,208 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3](https://github.com/KarpelesLab/oxinfer/compare/v0.2.2...v0.2.3) - 2027-01-02
+
+### Added
+
+- *(metal)* chain sampled decoding and recover broad draws on the host
+
+### Fixed
+
+- *(ocr)* preserve OcrSession unwind safety with the private GPU cache
+
+### Other
+
+- time background media jobs and page through notification and model filters
+- Show how to verify a callback and recover missed media notifications
+- attach text and media to stored replies and count them in follow-ups
+- Find missed notifications and page through timed media jobs in HTTP and MCP
+- batch recordings and resume transcription, translation, emotion and OCR jobs
+- Size resolved multipart requests once and skip copying untouched uploads
+- Run transcripts, translations and OCR in the background with HTTPS completion events
+- stream raw text completions and retain partial answers and delayed token scores
+- Keep routed GGUF experts on Vulkan and batch each layer into one submission
+- Balance short ARM i8mm prompt jobs on large Linux thread pools
+- carry DeepSeek V4 tasks through token counts, retries and edits and suggest conversation titles
+- Read pre-split Inkling expert prompts as tensor-core fragments on GB10
+- browse stored Responses inputs one page at a time and reuse prior prompts safely
+- show per-job notification delivery and server callback policy across video, media and text
+- List the current WAI-illustrious-SDXL v17, Hassaku XL v3.4 and AlbedoBase XL v3.1
+- Load SDXL conversions saved by transformers 5: flat text encoder names and tokenizer.json
+- run speech batches and voice isolation as background jobs and defer loading large clip lists
+- Copy growing CUDA session caches in bounded batches on the CPU pool
+- Advertise the local HTTPS callback policy without exposing private receivers
+- Report HTTPS callback delivery independently of job completion
+- run segmentation, depth and 3D jobs in the background and find recent media by task or status
+- Defer Metal media shaders until the first operator of each family
+- Skip unused warps in short GB10 IQ expert prompt tiles
+- List recent background media jobs by caller, endpoint and status in HTTP and MCP
+- Extend background callbacks and file results to depth, segmentation, 3D, speech and audio isolation
+- Load Metal GGUF prompt kernels per format and warm mixed files on Ultra
+- show pending cancellation and recover unexpired files in image batches
+- reuse PNG blobs for previews and skip duplicate signed image downloads
+- Measure accelerated prompt accuracy at configurable sampling intervals
+- Time model loading and first-token latency in parity_bench
+- queue image generations and edits and resume jobs by ID
+- Run image generation and edits as key-scoped jobs with callbacks, cancellation and MCP controls
+- run and resume stored text replies in the background
+- Keep aligned GB10 sweeps branch-free and use three groups for 17–24 rows
+- Keep server-only builds warning-free without a hub client
+- coalesce streamed chat updates per frame after the first token
+- give Omni spoken replies image inputs and expose Haru silence controls
+- Expose background Response availability for each authenticated web client
+- Compare decode logits on an explicitly selected accelerator
+- List nine community Stable Diffusion checkpoints in the catalog and document running them
+- Accelerate BF16, native Q8 and symmetric Q4 prompt passes on Metal Ultra
+- Expose fresh-prompt logits for Ergo, Unlimited-OCR and Unlimited-SVG
+- stream spoken chat transcripts and play PCM replies at the codec rate
+- report spoken chat sample rate on streamed PCM and completion chunks
+- request a one-time video job callback without retaining its address
+- inspect the exact prompt and reply token IDs of chat requests
+- Notify HTTPS receivers when video jobs and background Responses finish
+- Use narrower dense GGUF grids for short prompts on M-series Ultra GPUs
+- show vision models in Chat and verify Ajax-9B search and setup
+- Give Ajax-9B its own catalog row and hardware recommendation
+- choose the first browser tool per chat turn and retain parallel calls
+- Tile low-bit Qwen4 expert pairs and down sums on GB10
+- Compare last-position logits across model families in parity_bench
+- reuse dense document embeddings across queries with bounded session storage
+- Play speech as PCM arrives and keep a sample-accurate WAV from the stream
+- Load Stable Diffusion VAEs saved with the attention names of older diffusers
+- Report the serving speech model sample rate on streamed PCM chunks and completion
+- Keep the active tool visible on one swipeable navigation row on phones
+- Embed token arrays and document files, export packed vectors and rank structured records
+- Use the uncapped reply rate for elapsed times in routing previews
+- Specialize Vulkan projections for resident GGUF formats and reuse the compiled pipelines
+- Preview new chat routing on demand from a loaded model in Cluster
+- Set image token budgets per message and bound Clef record processing
+- Preview fresh request routing with live queues, session counts and finish estimates in the API, CLI and MCP
+- Fetch LoRAs from CivitAI by model and version and share the API key across a cluster
+- *(metal)* prune filtered token draws using per-block maxima
+- Run Glimmer Q8_0 and Q4_K with up to 32 independent GB10 sessions
+- Use GB10 tensor cores for up to 32 Q8_0 decode rows
+- Replay image runs with original inputs and compare individual batch members
+- Reorder, mix and export transparent Qwen image layers in the browser
+- Build a focused local placement view without copying the catalog or advancing the cluster sequence
+- Draw and refine image edit masks locally with pointer, touch and keyboard controls
+- Inspect paged token ranges and complete exact ID sequences without re-encoding
+- Share three-plane Q4_K, Q5_K and IQ4_XS projections on GB10
+- Share immutable peer announcements across concurrent route and replica lookups
+- Show session rates and manage individual model replicas on the Cluster page
+- Benchmark seeded sampling and compare chain output at each prompt depth
+- Compare two streamed chat replies with shared media and independent controls
+- Exercise full request planning with both Glimmer GPU replicas and legacy telemetry
+- Expose per-model session capacity, queues, replica status and VRAM for each cluster member
+- Prefer a ready GPU over a close queue estimate for new chat requests
+- Identify the serving host and support page-only API keys in the web UI
+- Start cached chat replicas on idle GPUs after two seconds of sustained queueing
+- Load ExLlamaV3 EXL3 exports of Muse Glimmer by decoding to bf16
+- Inspect per-token scores and alternatives in chat and raw completions
+- Use recent per-reply decode rates for cluster placement and queued transfers
+- Show cache reuse and device fallbacks in Status and contain wide tables on phones
+- Show prompt reuse, token limits and device memory fallback on chat replies
+- Compare catalog checkpoints and load precisions side by side with estimates for this machine
+- Support Back and Forward between native tools and keep catalog filters in the current tab
+- Time GGUF weight uploads separately from resident device products and document layout costs
+- Switch between the old and revised chat locally with exact media and tool history
+- Open segmented objects and backgrounds in an inpainting model with their original image
+- Coalesce Vulkan weight uploads and restore interleaved rows in parallel before locking the queue
+- Send image, video and audio results directly to compatible tools without another upload
+- Expand a shared Q4_K or Q5_K header once in SIMD for AVX-512 token pairs
+- Preserve video drafts, replay exact jobs and follow background progress without redundant streams
+- Return reproducible video seeds and worker details through HTTP, MCP and cluster jobs
+- Read seven packed IQ1, IQ2 and IQ3 GGUF formats directly in Vulkan matmuls
+- Coalesce partial sums on short CUDA int8 prompt tiles
+- Unpack pairs of AVX-512 K-quant headers together and reuse interleaved row scratch
+- Detect i8mm at runtime on aarch64 Linux GNU builds
+- Prefetch the next attention keys in Cohere’s CUDA encoder on GB10
+- Keep Japanese and Chinese Cohere streaming deltas free of extra spaces
+- Share aligned dense GGUF projections across 32 exact sessions on GB10
+- Benchmark long prompts in bounded CPU chunks with cumulative hashes
+- Reduce Q4_K and Q5_K decode products four sub-blocks at a time with AVX-VNNI
+- Specialize the eight-way Qwen4 packed hyper-connection transform on Metal
+- Check the chat draft against the model context with full text history and tools
+- Support count-only tokenization through HTTP and MCP without building token arrays
+- Include the English Distil-Whisper checkpoint in speech option discovery
+- Stream transcripts, expose decoder controls and review searchable timings with local subtitle export
+- Advertise the available transcription head, styles, word aligner and GigaAM lookahead across the cluster and MCP
+- Use GB10 tensor cores for exact concurrent Q4_K, Q5_K and IQ4_XS projections
+- Reuse GGUF decode scratch and share AVX-VNNI corrections across four rows
+- Guard Qwen4 packed GPU transforms at hyper-connection stream boundaries
+- Unpack four Q4_K and Q5_K values per aligned Vulkan word and benchmark resident projections
+- Pass text between native tools and keep OCR and transcription jobs available during navigation
+- Cancel stale microphone, voice list and temporary file requests across the audio tools
+- Measure greedy generation after each prompt and verify full logit hashes
+- Decode native Q4 and Q8 in four-row tiles on AVX-VNNI and batch Q4 scales on AVX2
+- Reduce Stream-K tail overhead for CUDA half-precision GEMMs
+- Quantize ARM routed tokens once and recycle prompt activation buffers across layers
+- Open external model routes and guide local Fermion, SkyCUA and Joi setup
+- Use signed two-token AVX-VNNI panels for short routed expert groups
+- Chain Unlimited-SVG decoding on the device when no guide is needed
+- Keep SAM and CLIP feed-forward activations on Metal
+- Parallelize large staged Vulkan prompt transfers outside the device queue lock
+- Read Cohere BF16 gate and up weights in coalesced vectors on GB10
+- Compare recent images and recover prompts, LoRAs and signed outputs within a tab
+- Transpose AVX-VNNI prompt inputs and partial output tiles with AVX2
+- Run Unlimited-SVG prompts and decoder steps on the GPU
+- Share mixed GGUF weights across sixteen exact sessions on GB10
+- Keep a late image decode from replacing a newer edit or undoing Clear
+- Share CPU input packing and pool scheduling between routed gate and up projections
+- Support copying results and setup commands on LAN HTTP pages
+- Benchmark grouped GGUF prompts and native quantization with reproducible output hashes
+- Retry Windows cluster-state replacement when a reader briefly holds the file
+- Preview pasted and dropped chat media, defer reads and check model compatibility
+- Reuse packed Q4_K and Q5_K codes between GB10 prompt steps
+- Enable 256-bit AVX-VNNI prompt GEMM on x86 CPUs without AVX-512
+- Use signed activations and compact VNNI panels for one to four routed tokens
+- Size Cohere Metal attention scratch by head width
+- Schedule expensive IQ2 format compilers early on large GB10 hosts
+- Benchmark warm prompt passes and hidden-state checksums on named devices
+- Use the same engine option interface for cache and device in split tests
+- Pack mapped GGUF rows straight into ARM SMMLA tiles for K and IQ formats
+- Share ARM Q4_K and Q5_K code expansion across decode, prefill and dequantization
+- Continue image and speech requests across tool changes and pause hidden audio
+- Subsample Cohere mel features on Metal
+- Build Cohere cross-attention caches directly on Metal
+- Tune chat concurrency, prefill, streaming and memory from model setup
+- Overlap Metal value loads in Cohere decoder attention
+- Report session capacity, active batch limits and server defaults alongside measured throughput
+- Start split and whole chat comparisons with equally cold disk caches
+- Separate CUDA speech timing stages and test decoder failure recovery
+- Load secondary web tools on demand and cancel abandoned file navigation
+- Bound streaming reply nodes and render completed Markdown as inert Vue elements
+- Prefer loaded workers over catalog estimates across model discovery and web pickers
+- Use scalar quantization rounding in the activation-plane and boundary oracles
+- Open saved files in compatible local and cluster tools without resending the media
+- Interleave ARM SDOT prompt scales with four-way NEON stores
+- Keep Q5_K expert banks in file order under automatic CPU repacking
+- Vectorize ARM SMMLA scale packing and prompt result stores
+- Interleave Q5_K on ARM and expand K-quant weight tiles straight to float
+- Count locked CUDA weights when budgeting later model and KV allocations
+- Apply rustfmt to the MinGW rounding branch
+- Pack short routed VNNI inputs in two lanes at quantization time
+- Ship the lighter model picker and refreshed native controls
+- Keep MinGW tie correction intact under optimized scalar code generation
+- Pack one- and two-token expert groups into AVX-512 VNNI pairs
+- Match quantization ties and fused references under MinGW without relaxing bit comparisons
+- Snapshot embedded UI assets in Cargo's build directory for tests and rustdoc
+- Close quantized file mappings before removing the Windows test directory
+- Index member snapshots and reuse memory totals for full catalog placement
+- Keep Cohere subsampling and encoder inputs on CUDA
+- Project Cohere cross-attention caches directly on CUDA
+- Poll cluster model controls without planning a load for every checkpoint
+- Edit or retry native turns with their media and show per-reply timing
+- Run greedy Cohere Transcribe 2 decoder groups on CUDA
+- Batch sixteen MiniCPM5 sessions on M3 and GB10 and widen M3 attention batches
+- unpack GGUF Q5 high bits four at a time
+- Keep the workspace in reach on phones with folding model controls and compact navigation
+- wrap long session prompts without duplicating their start offsets
+- Pack interleaved Q4_K and Q6_K directly into ARM SDOT and SMMLA prompt tiles
+- Find tools by task, model and node and switch between a model’s capabilities
+- Interleave CPU GGUF weights four bytes at a time without a byte map
+- Keep public voice, control and context requirements with cluster capabilities
+- Preview curated operations before loading aliased models in HTTP, MCP and the web UI
+
 ## [0.2.2](https://github.com/KarpelesLab/oxinfer/compare/v0.2.1...v0.2.2) - 2027-01-01
 
 ### Added
