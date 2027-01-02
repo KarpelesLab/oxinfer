@@ -1911,3 +1911,46 @@ steps at 11 batch sizes. With eight timed steps on 0.8B and four
 on 9B, it covered 1,510 token positions
 on 0.8B and 906 on 9B, including warmups. Maximum logit
 difference and mean KL divergence were zero.
+
+## Native Q8 batches on GB10
+
+For native Q8, a tile spans 512 input columns and up to 16 sessions.
+The GPU reuses each weight chunk and its scale across the sessions.
+The Q8 kernels load on first use. Dense Qwen-family plans can group
+16 sessions when most gate projections qualify. Wider batches split
+across multiple plans.
+
+These are aggregate decode tokens/s on a DGX Spark. Both builds
+quantized the original Qwen3.5 checkpoints to Q8 at load time.
+Each session started with 137 corpus tokens. After two warmup steps,
+we timed 64 steps for 0.8B and 24 for 9B. The second run reversed
+the order of builds and batch sizes.
+
+| Qwen3.5 | Sessions | Earlier kernels | Tiled kernels |
+|---|---:|---:|---:|
+| 0.8B | 2 | 398.6 / 391.9 | 420.1 / 423.8 |
+| 0.8B | 4 | 669.4 / 666.2 | 752.4 / 748.9 |
+| 0.8B | 8 | 934.9 / 940.0 | 1252.8 / 1252.5 |
+| 0.8B | 9 | 721.0 / 717.8 | 1275.9 / 1283.4 |
+| 0.8B | 16 | 950.5 / 938.8 | 1722.5 / 1721.4 |
+| 0.8B | 24 | 945.7 / 933.6 | 1518.9 / 1499.7 |
+| 0.8B | 32 | 952.9 / 934.6 | 1738.1 / 1710.3 |
+| 9B | 2 | 47.3 / 48.1 | 50.4 / 50.3 |
+| 9B | 4 | 88.6 / 90.6 | 95.9 / 96.3 |
+| 9B | 8 | 149.0 / 154.6 | 180.0 / 178.2 |
+| 9B | 9 | 97.0 / 100.2 | 189.9 / 189.6 |
+| 9B | 16 | 145.3 / 155.3 | 292.7 / 293.8 |
+| 9B | 24 | 151.2 / 155.0 | 238.8 / 239.2 |
+| 9B | 32 | 150.1 / 155.9 | 293.0 / 294.4 |
+
+The check compared the batched logits with independent one-token
+steps at 10 batch sizes. With six timed steps on 0.8B and four
+on 9B, it covered 728 token positions
+on 0.8B and 546 on 9B, including warmups. Maximum logit
+difference and mean KL divergence were zero.
+
+```sh
+export OXINFER_ROWS_CORPUS=tools/bench/corpus.txt OXINFER_ROWS_QUANT=q8
+target/ci/examples/rows_bench "$MODEL" 64 2,4,8,9,16,24,32
+ROWS_CHECK=1 target/ci/examples/rows_bench "$MODEL" 6 2,3,4,5,8,9,12,15,16,17
+```
