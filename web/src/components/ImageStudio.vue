@@ -6,7 +6,7 @@ import SettingsPanel from './SettingsPanel.vue';
 // LCM-LoRA, 4 steps), image-to-image and inpainting with a mask. With `native`, the image models
 // of the oxinfer server instead (Stable Diffusion, FLUX.1, Qwen-Image, OmniGen2, ...), through
 // /v1/images/generations and /v1/images/edits: the same page, another session (lib/image.js).
-import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { Oxinfer, WebGpuHost, hasJspi } from '../lib/oxinfer.js';
 import { cachedBytes, loadDiffusersFromFolder, loadDiffusersFromUrl, loadLoras, sourceBase, splitLoras } from '../lib/loader.js';
 import { validSeed as validImageSeed } from '../lib/seed.js';
@@ -150,6 +150,8 @@ const caption = ref('');
 // Editing: the input image and mask ({ width, height, rgb, url }), what the model does with them.
 const inputImg = ref(null);
 const maskImg = ref(null);
+const PaintMask = defineAsyncComponent(() => import('./PaintMask.vue'));
+const painting = ref(false);
 // An image and its mask may decode concurrently, in either order.
 const pending = reactive({ image: null, mask: null });
 const reading = computed(() => !!(pending.image || pending.mask));
@@ -428,7 +430,7 @@ async function receiveImage(file, mask) {
   }
 }
 
-async function selectImage(f, isMask) {
+async function selectImage(f, isMask, keepSize = false) {
   const key = isMask ? 'mask' : 'image';
   const ticket = Symbol();
   pending[key] = ticket;
@@ -436,7 +438,7 @@ async function selectImage(f, isMask) {
   const current = () => session.value === active && pending[key] === ticket;
   try {
     const target = isMask ? maskImg : inputImg;
-    const img = await decodeImage(f);
+    const img = await decodeImage(f, keepSize);
     if (current()) {
       target.value = img;
       error.value = '';
@@ -763,6 +765,11 @@ onMounted(async () => {
           </label>
           <FileSource v-if="native && !busy" accept="image" label="Reuse mask" @pick="selectImage($event, true)" />
           <img v-if="maskImg" class="thumb" :src="maskImg.url" alt="Mask" />
+          <div v-if="inputImg || maskImg" class="row-actions wrap">
+            <button v-if="inputImg && Math.max(inputImg.width, inputImg.height) <= 4096" type="button" class="quiet" :disabled="busy || reading"
+              @click="painting = true">{{ maskImg ? 'Refine mask' : 'Draw mask' }}</button>
+            <button v-if="maskImg" type="button" class="link" :disabled="busy || reading" @click="maskImg = null">Remove mask</button>
+          </div>
         </template>
         <template v-if="usesStrength && !world && !references.length">
           <label class="inline">Strength <input v-model.number="strength" class="num" type="number" min="0.05" max="1" step="0.05" /></label>
@@ -853,6 +860,8 @@ onMounted(async () => {
         <ImageOptions v-if="native && !world && !layered" :xl="features.xl" :editing="editing" :key="nativeModel" v-model="options" />
       </section>
     </SettingsPanel>
+    <PaintMask v-if="painting && inputImg && usesMask" :image="inputImg" :mask="maskImg"
+      @apply="selectImage($event, true, true)" @close="painting = false" />
 
     <section class="canvas-pane" aria-label="Image">
       <div class="stage">

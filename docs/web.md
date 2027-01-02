@@ -387,6 +387,21 @@ reuse the selected seed, apply the LoRA mix when those adapters are
 available, or start a new edit with **Use as input**. A server file keeps
 its ID when its download link is renewed.
 
+### Painting an inpainting mask
+
+Choose an inpainting model and an input image under **Create → Image**.
+**Draw mask** opens the picture at its input resolution up to 4,096 pixels
+per side. **Refine mask** starts from an existing mask, including a selection
+from **Segment**. Paint over the parts you want the model to replace with a
+mouse, pen or finger. To use the keyboard, focus the canvas, move the brush
+with the arrow keys and press Space. Hold Shift for one-pixel movements.
+
+The orange overlay marks the selection. Use **Erase**, **Undo**, **Redo** or
+**Invert** to adjust it. **Mask only** shows the version sent to the model.
+White means repaint and black means keep. **Save mask PNG** exports the mask.
+**Apply mask** updates the input in the browser. Press **Edit** to run the
+model. **Cancel** or Escape discards changes since opening the editor.
+
 ### Stable Diffusion LoRAs
 
 For [Stable Diffusion](stable-diffusion.md) 1.x, 2.x or XL, an administrator can register
