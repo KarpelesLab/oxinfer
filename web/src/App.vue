@@ -3,7 +3,7 @@
 // tab as WebAssembly with WebGPU (lib/oxinfer.js). Served by `oxinfer web`, /api/web/info answers
 // and the page drives that machine's engine over HTTP instead (lib/api.js), with views for every
 // kind of model it serves and for setting models up.
-import { computed, defineAsyncComponent, h, nextTick, onMounted, provide, reactive, ref, shallowRef, watch } from 'vue';
+import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, shallowRef, watch } from 'vue';
 import { Oxinfer, WebGpuHost, hasJspi } from './lib/oxinfer.js';
 import { cachedBytes, clearCache, loadFromFolder, loadModel } from './lib/loader.js';
 import { WasmChat, HttpChat } from './lib/chat.js';
@@ -75,15 +75,19 @@ const hostLine = computed(() => {
   const members = store.cluster?.members.length;
   return [host, members ? members + ' nodes' : '', userKey.value ? 'User key' : ''].filter(Boolean).join(' · ');
 });
-function setMode(m, id = '') {
-  if (!modes.value.includes(m)) return;
+function showMode(m, id = '') {
   openingFile.value = null;
   openingText.value = null;
   connectId.value = m === 'connect' ? id : '';
   mode.value = m;
+}
+function setMode(m, id = '') {
+  if (!modes.value.includes(m) || (native.value && !access.value)) return;
   const u = new URL(location.href);
   u.searchParams.set('mode', m);
-  history.replaceState(null, '', u);
+  if (native.value && mode.value !== m) history.pushState(null, '', u);
+  else history.replaceState(null, '', u);
+  showMode(m, id);
 }
 
 // ---- device -------------------------------------------------------------------------------------
@@ -273,12 +277,14 @@ const httpSession = computed(() => {
 });
 watch(access, (_, old) => {
   if (!old) return;
+  connectId.value = '';
   openingFile.value = null;
   openingText.value = null;
   logs.value = [];
   store.running = {};
   store.chosen = {};
   store.placed = {};
+  store.catalogFilters = null;
 });
 // Image pipelines with their own chat interface. Capabilities also work
 // for a remote model or an alias that hides the underlying checkpoint.
@@ -319,14 +325,25 @@ async function saveKey() {
   fitMode();
 }
 
-// The page shows what the key it holds may do: a mode that is not one of them gives way.
+// Check even a history entry that used to be valid. The key may have
+// changed since then. Only the page travels through history, never an
+// input, a model selection or a command to repeat an action.
 function fitMode() {
-  if (!store.needKey && !modes.value.includes(mode.value)) mode.value = userKey.value ? 'chat' : 'models';
+  if (!native.value || !access.value) return;
+  const u = new URL(location.href);
+  let page = u.searchParams.get('mode');
+  if (!modes.value.includes(page)) {
+    page = userKey.value || modelsOf('chat').some(m => m.loaded) ? 'chat' : 'models';
+    u.searchParams.set('mode', page);
+    history.replaceState(null, '', u);
+  }
+  if (mode.value !== page) showMode(page);
 }
 
 // Status can arrive before the rest of refresh() (in particular the cluster list).
 // Resolve a restricted deep link before mounting a view that loads admin data.
-watch(userKey, fitMode);
+watch([access, modes], fitMode);
+onBeforeUnmount(() => window.removeEventListener('popstate', fitMode));
 
 function onNativeTools(on) {
   toolsOn.value = on;
@@ -340,10 +357,10 @@ onMounted(async () => {
     document.title = host ? `oxinfer on ${host}` : 'oxinfer: local models';
     const api = new HttpApi(backend.value.info);
     setup(api, backend.value.info);
+    window.addEventListener('popstate', fitMode);
     await refreshInfo();
     await refresh();
     startPolling();
-    if (!params.get('mode')) mode.value = modelsOf('chat').some((m) => m.loaded) ? 'chat' : 'models';
     fitMode();
     resetNativeSystem();
     return;
@@ -373,7 +390,7 @@ onMounted(async () => {
           <span :title="hostLine" class="host">{{ hostLine }}</span>
         </div>
       </template>
-      <ToolFinder v-if="native" :available="modes" @select="setMode" />
+      <ToolFinder v-if="native" :key="access" :available="modes" @select="setMode" />
       <Appearance />
       <a class="repo" :href="REPO" aria-label="Source on GitHub" title="Source on GitHub">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -441,7 +458,7 @@ onMounted(async () => {
         <VisionView v-else-if="mode === 'ocr'" key="ocr" kind="ocr" @manage="setMode('models')" @busy="store.running.ocr = $event" />
         <VideoView v-else-if="mode === 'video'" @manage="setMode('models')" @busy="store.running.videoJobs = $event" />
       </KeepAlive>
-      <ModelsView v-if="mode === 'models'" @use="setMode" @connect="setMode('connect', $event)" />
+      <ModelsView v-if="mode === 'models'" :key="access" @use="setMode" @connect="setMode('connect', $event)" />
       <IsolateView v-else-if="mode === 'isolate'" @manage="setMode('models')" />
       <VoiceView v-else-if="mode === 'voice'" @manage="setMode('models')" />
       <DecisionView v-else-if="mode === 'decide'" @manage="setMode('models')" />

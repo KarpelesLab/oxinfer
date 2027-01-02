@@ -73,6 +73,11 @@ first, with the group and the page both marked. A group opens on the page last u
 in the browser's session storage, so it holds across a reload of the tab), on its first page
 before that.
 
+- In the native app, use Back and Forward to move between tools. Returning
+  to a page never repeats an upload or submits a prompt. The catalog
+  remembers filters, sorting, expanded families and version choices in
+  this tab until you reload or change access. It refreshes availability
+  when you return. Search text and selections stay out of the URL.
 - A group with a single page for this backend and this key shows as that page: the wasm site has
   Chat and Image and no second row, and a user key has Chat, Create, Audio and Tools.
 - Every page has its address, `?mode=NAME`, with the names the flat row of tabs had (`models`,

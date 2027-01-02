@@ -99,7 +99,15 @@ async function smoke(page, url) {
   for (const mode of ['models', 'cluster', 'status']) {
     await page.goto(url + '?mode=' + mode);
     await page.locator('nav a[aria-current="page"][href*="mode=chat"]').waitFor();
+    assert.equal(new URL(page.url()).search, '?mode=chat');
   }
+  // A history entry might have been written under a more privileged key.
+  await page.evaluate(() => history.replaceState(null, '', '?mode=keys'));
+  await page.locator('nav a[href*="mode=transcribe"]').first().click();
+  await page.goBack();
+  await page.locator('nav a[aria-current="page"][href*="mode=chat"]').waitFor();
+  assert.equal(new URL(page.url()).search, '?mode=chat');
+  assert.equal(await page.locator('#ky-new-h').count(), 0);
   assert.deepEqual(errors, []);
 
   // Pasting and dropping use the same media checks as the file picker.
@@ -385,6 +393,26 @@ async function smoke(page, url) {
   await page.getByLabel('Availability').selectOption('downloaded');
   await none.waitFor();
   await page.getByLabel('Default execution').selectOption('gpu');
+  await page.getByLabel('Search the catalog').fill('minicpm');
+  await page.getByRole('button', { name: 'Open local in Chat' }).click();
+  await message.fill('local draft');
+  const length = await page.evaluate(() => history.length);
+  await page.getByRole('link', { name: 'Chat', exact: true }).click();
+  assert.equal(await page.evaluate(() => history.length), length);
+  await page.keyboard.press('Control+k');
+  await find.waitFor();
+  await page.goBack();
+  await find.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: 'Open local in Chat' }).waitFor();
+  assert.equal(await page.getByLabel('Search the catalog').inputValue(), 'minicpm');
+  assert.equal(await page.getByLabel('Default execution').inputValue(), 'gpu');
+  assert.equal(await page.getByLabel('Availability').inputValue(), 'downloaded');
+  assert.equal(new URL(page.url()).search, '?mode=models');
+  await page.goForward();
+  await message.waitFor();
+  assert.equal(await message.inputValue(), 'local draft');
+  assert.equal(new URL(page.url()).search, '?mode=chat');
+  await page.goBack();
   await page.getByRole('button', { name: 'Open local in Chat' }).waitFor();
   await page.getByRole('button', { name: 'Clear filters' }).click();
   await page.getByRole('button', { name: 'Open sky in Computer use' }).waitFor();

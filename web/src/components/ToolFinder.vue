@@ -69,8 +69,17 @@ function shortcutKey(e) {
   if (dialog.value.open) dialog.value.close();
   else show();
 }
-onMounted(() => document.addEventListener('keydown', shortcutKey));
-onBeforeUnmount(() => document.removeEventListener('keydown', shortcutKey));
+function dismiss() {
+  if (dialog.value?.open) dialog.value.close();
+}
+onMounted(() => {
+  document.addEventListener('keydown', shortcutKey);
+  window.addEventListener('popstate', dismiss);
+});
+onBeforeUnmount(() => {
+  document.removeEventListener('keydown', shortcutKey);
+  window.removeEventListener('popstate', dismiss);
+});
 function step(by) {
   const count = results.value.length;
   if (!count) return;

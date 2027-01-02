@@ -11,6 +11,8 @@ export const store = reactive({
   needKey: false,
   // Model chosen per kind (chat, embedding, rerank, image, transcription, speech), by id.
   chosen: {},
+  // Preserve browsing choices across tool switches, only for this access scope.
+  catalogFilters: null,
   // Native views kept alive while browsing another tool. Keys match the
   // picker kinds. A new access scope clears both selections and activity.
   running: {},

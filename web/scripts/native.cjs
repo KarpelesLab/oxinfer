@@ -211,9 +211,15 @@ async function smoke(page, url) {
   });
   await openWith('file-2', 'speech:clone');
   await page.getByText('Opening tool…').waitFor();
-  await go('Tools', 'Files');
+  await page.goBack();
+  await button('Upload files').waitFor();
+  assert.equal(new URL(page.url()).search, '?mode=files');
+  assert.equal(new URL(page.url()).hash, '');
+  assert.equal(await page.evaluate(() => history.state), null);
   resume();
-  await go('Audio', 'Speak');
+  await page.goForward();
+  assert.equal(new URL(page.url()).search, '?mode=speak');
+  assert.equal(await page.evaluate(() => history.state), null);
   await button('Retry voices').click();
   await page.getByTestId('voice-picker').waitFor();
   await label('Voice reference').first().waitFor();

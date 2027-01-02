@@ -5,7 +5,7 @@ import RuntimeSetup from './RuntimeSetup.vue';
 // quantizations, formats and derivatives), filtered by kind, ability, fit and text, sorted, and
 // expanded to pick a variant, read the note and set it up. The best variant for this machine is
 // preselected (one in use or downloaded, else the server's `family_pick`).
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, ref, toRefs, watch } from 'vue';
 import { store, allModels, modelTools, runtimeName, catalogDevice, catalogGroup, catalogGroups, catalogFamilies, catalogFit, catalogVersion, recommendedVariant, fmtParams, fmtGb, fmtWeights } from '../lib/native.js';
 
 const props = defineProps({
@@ -95,18 +95,15 @@ const SORTS = [
   ['speed', 'Speed'],
 ];
 
-const group = ref('all');
-const query = ref('');
-const caps = ref([]); // capability filters, all of which a model has
-const sort = ref('recommended');
-// Show all families at first, including the ones that need a companion service.
-const fitsOnly = ref(false);
-const availability = ref('all');
-const device = ref('all');
-const extra = ref(false);
+// Refresh inventory on each visit. Keep only the filters and family
+// choices, without caching a catalog response or an open setup dialog.
+store.catalogFilters ??= {
+  group: 'all', query: '', caps: [], sort: 'recommended', fitsOnly: false,
+  availability: 'all', device: 'all', extra: false, open: {}, chosen: {},
+};
+const { group, query, caps, sort, fitsOnly, availability, device, extra } = toRefs(store.catalogFilters);
+const { open, chosen } = store.catalogFilters;
 const filtered = computed(() => query.value || group.value !== 'all' || caps.value.length || fitsOnly.value || availability.value !== 'all' || device.value !== 'all');
-const open = reactive({}); // family id -> expanded
-const chosen = reactive({}); // family id -> the entry picked (its `model`)
 
 const budget = computed(() => props.catalog?.hardware?.memory_budget_gb || props.catalog?.hardware?.memory_gb || null);
 const fitKnown = computed(() => !!props.catalog?.hardware?.memory_gb);
