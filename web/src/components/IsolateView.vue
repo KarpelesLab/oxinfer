@@ -4,7 +4,7 @@ import OpenWith from './OpenWith.vue';
 import SettingsPanel from './SettingsPanel.vue';
 import FileSource from './FileSource.vue';
 import WavSection from './WavSection.vue';
-import { LARGE_MEDIA, mediaUrl, releaseUrl } from '../lib/files.js';
+import { expired, LARGE_MEDIA, mediaUrl, releaseUrl } from '../lib/files.js';
 import { computed, onBeforeUnmount, onDeactivated, reactive, ref, shallowRef, watch } from 'vue';
 import { fmtBytes, modelsOf, store } from '../lib/native.js';
 import { isolate, isolationBytes, isolationForm, isolationResult } from '../lib/audio.js';
@@ -23,7 +23,9 @@ function pick(value) {
   source.value = value;
 }
 const input = ref('');
-const rate = ref(48000);
+const rateChoice = ref(48000);
+const customRate = ref('');
+const rate = computed(() => rateChoice.value === 'custom' ? customRate.value : rateChoice.value);
 const output = ref('both');
 const format = ref('wav16');
 const responseFormat = computed(() => output.value === 'both' ? 'json' : format.value);
@@ -55,8 +57,26 @@ const error = ref('');
 const background = ref(null);
 const issue = computed(() => {
   if (metadata.value?.mode && tuning.value && metadata.value.mode !== tuning.value) return 'Choose settings that match the loaded checkpoint.';
+  if (rateChoice.value === 'custom' && (!Number.isInteger(rate.value) || rate.value < 1000 || rate.value > 384000)) return 'Choose a sample rate between 1000 and 384000 Hz.';
+  if (tuning.value === 'offline') {
+    if (offline.chunk_seconds !== '' && !(offline.chunk_seconds > 0 && offline.chunk_seconds <= 60)) return 'The window must be positive and at most 60 seconds.';
+    if (offline.overlap_seconds !== '' && !(offline.overlap_seconds >= 0 && offline.overlap_seconds <= 60)) return 'Overlap must be between zero and 60 seconds.';
+    if (offline.offline_passes !== '' && (!Number.isInteger(offline.offline_passes) || offline.offline_passes < 1 || offline.offline_passes > 16)) return 'Choose 1 to 16 passes.';
+  }
+  if (tuning.value === 'streaming') {
+    for (const [key, label, min, max] of [
+      ['block_frames', 'Block', 1, 1024], ['cache_frames', 'Cache', 1, 6000],
+      ['window_frames', 'Window', 0, 6000], ['crossfade_frames', 'Crossfade', 1, 6000],
+    ]) {
+      const n = options.value[key];
+      if (n != null && n !== '' && (!Number.isInteger(n) || n < min || n > max)) return label + ' must be between ' + min + ' and ' + max + ' frames.';
+    }
+  }
   if (invalidFade.value) return 'The crossfade must be shorter than the window.';
   if (file.value?.size === 0 || (inputRaw.value && file.value.size % 4)) return 'Choose a nonempty recording with complete samples.';
+  if (file.value?.file_id && expired(file.value)) return 'The recording has expired. Upload it again.';
+  if (!file.value?.file_id && store.api.files.maxBytes && file.value?.size > store.api.files.maxBytes) return 'The recording exceeds this server’s upload limit.';
+  if (estimate.value > 256 * 1024 ** 2) return 'The tracks exceed 256 MiB. Try a shorter range, lower rate or a single 16-bit track.';
   return '';
 });
 const ready = computed(() => model.value && file.value && !request.value && !issue.value && background.value?.ready !== false);
@@ -95,7 +115,7 @@ watch(model, () => {
   tuning.value = '';
   realtime.lookahead_frames = '';
 });
-watch([model, file, options], clear);
+watch([model, file], clear);
 watch(request, value => emit('busy', !!value));
 onDeactivated(() => pane.value?.querySelectorAll('audio').forEach(player => player.pause()));
 onBeforeUnmount(clear);
@@ -153,11 +173,13 @@ function pauseOthers(event) {
           <p v-if="raw" class="hint">Raw files contain mono little-endian samples without a header. Note the rate for playback in an editor.</p>
           <p v-else-if="output === 'both'" class="hint">Both tracks use 32-bit float WAV. For smaller downloads choose one track and 16-bit PCM.</p>
           <label class="block">Output sample rate
-            <select v-model="rate" class="field">
+            <select v-model="rateChoice" class="field">
               <option :value="0">Keep original</option>
               <option v-for="hz in [96000, 48000, 44100, 32000, 24000, 22050, 16000, 8000]" :key="hz" :value="hz">{{ hz / 1000 }} kHz</option>
+              <option value="custom">Custom rate</option>
             </select>
           </label>
+          <label v-if="rateChoice === 'custom'" class="inline">Custom rate (Hz) <input type="number" class="num" v-model.number="customRate" min="1000" max="384000" required /></label>
           <label class="block">Processing options
             <select v-model="tuning" class="field">
               <option value="">Checkpoint defaults</option>
@@ -168,10 +190,10 @@ function pauseOthers(event) {
           <p v-if="metadata?.mode" class="hint">{{ metadata.mode === 'streaming' ? 'Realtime' : 'Offline' }} checkpoint<template v-if="metadata.sample_rate"> · {{ metadata.sample_rate / 1000 }} kHz</template></p>
           <p v-else class="hint">Choose settings for the loaded checkpoint. Load with <code>mode=streaming</code> for the realtime model.</p>
           <template v-if="tuning === 'offline'">
-            <label class="inline">Window (s) <input v-model="offline.chunk_seconds" type="number" class="num" min="0.01" step="any" placeholder="8" /></label>
-            <label class="inline">Overlap (s) <input v-model="offline.overlap_seconds" type="number" class="num" min="0" step="any" placeholder="2" /></label>
+            <label class="inline">Window (s) <input v-model="offline.chunk_seconds" type="number" class="num" min="0" max="60" step="any" placeholder="8" /></label>
+            <label class="inline">Overlap (s) <input v-model="offline.overlap_seconds" type="number" class="num" min="0" max="60" step="any" placeholder="2" /></label>
             <p class="hint">Overlap is capped at half the window.</p>
-            <label class="inline">Passes <input v-model="offline.offline_passes" type="number" class="num" min="1" placeholder="1" /></label>
+            <label class="inline">Passes <input v-model="offline.offline_passes" type="number" class="num" min="1" max="16" placeholder="1" /></label>
           </template>
           <template v-else-if="tuning === 'streaming'">
             <label class="inline">Look-ahead
@@ -181,10 +203,10 @@ function pauseOthers(event) {
               </select>
             </label>
             <p class="hint">Each frame spans 10 ms. Set the window to 0 to use the whole cache.</p>
-            <label class="inline">Block (frames) <input v-model="realtime.block_frames" type="number" class="num" min="1" placeholder="64" /></label>
-            <label class="inline">Cache (frames) <input v-model="realtime.cache_frames" type="number" class="num" min="1" :placeholder="metadata?.attention_window_frames || 1200" /></label>
-            <label class="inline">Window (frames) <input v-model="realtime.window_frames" type="number" class="num" min="0" placeholder="600" /></label>
-            <label v-if="realtime.window_frames !== 0" class="inline">Crossfade (frames) <input v-model="realtime.crossfade_frames" type="number" class="num" min="1" placeholder="200" /></label>
+            <label class="inline">Block (frames) <input v-model="realtime.block_frames" type="number" class="num" min="1" max="1024" placeholder="64" /></label>
+            <label class="inline">Cache (frames) <input v-model="realtime.cache_frames" type="number" class="num" min="1" max="6000" :placeholder="metadata?.attention_window_frames || 1200" /></label>
+            <label class="inline">Window (frames) <input v-model="realtime.window_frames" type="number" class="num" min="0" max="6000" placeholder="600" /></label>
+            <label v-if="realtime.window_frames !== 0" class="inline">Crossfade (frames) <input v-model="realtime.crossfade_frames" type="number" class="num" min="1" max="6000" placeholder="200" /></label>
           </template>
         </form>
       </section>
@@ -218,17 +240,17 @@ function pauseOthers(event) {
         <p v-if="issue || error" class="error" role="alert">{{ issue || error }}</p>
         <template v-if="result">
           <p v-if="result.format" class="status" role="status">
-            {{ raw ? 'Raw float32' : result.format === 'wav16' ? '16-bit PCM WAV' : 'Float32 WAV' }} · mono ·
+            {{ result.format === 'pcm' ? 'Raw float32' : result.format === 'wav16' ? '16-bit PCM WAV' : 'Float32 WAV' }} · mono ·
             {{ result.rate || inputRate ? ((result.rate || inputRate) / 1000) + ' kHz' : 'original rate' }}
           </p>
           <p v-else class="status" role="status">{{ result.duration.toFixed(2) }} s · {{ result.rate / 1000 }} kHz · mono float32 WAV · processed in {{ result.seconds.toFixed(2) }} s</p>
           <section v-for="clip in tracks" :key="clip.url">
             <h3>{{ clip.label }}</h3>
-            <audio v-if="!raw" :src="clip.url" :aria-label="clip.label" controls preload="none" @play="pauseOthers" />
+            <audio v-if="result.format !== 'pcm'" :src="clip.url" :aria-label="clip.label" controls preload="none" @play="pauseOthers" />
             <div class="row-actions wrap">
-              <a :href="clip.url" :download="clip.name" referrerpolicy="no-referrer" class="link">Download {{ clip.label.toLowerCase() }} {{ raw ? 'float32' : 'WAV' }}</a>
+              <a :href="clip.url" :download="clip.name" referrerpolicy="no-referrer" class="link">Download {{ clip.label.toLowerCase() }} {{ result.format === 'pcm' ? 'float32' : 'WAV' }}</a>
               <span v-if="clip.file.size" class="hint">{{ fmtBytes(clip.file.size) }}</span>
-              <OpenWith v-if="!raw" :file="clip.file" :name="clip.name" from="isolation" />
+              <OpenWith v-if="result.format !== 'pcm'" :file="clip.file" :name="clip.name" from="isolation" />
             </div>
           </section>
         </template>

@@ -53,8 +53,14 @@ async function smoke(page, base) {
   await label('Audio file').setInputFiles(input);
   assert.equal(await options.locator('option[value=streaming]').count(), 0);
   await options.selectOption('offline');
+  await select('Output sample rate').selectOption('custom');
+  await label('Custom rate (Hz)').fill('384001');
+  assert.ok(await go.isDisabled());
+  await label('Custom rate (Hz)').fill('48000');
   await label('Window (s)').fill('6');
   await label('Overlap (s)').fill('1.5');
+  await label('Passes').fill('17');
+  assert.ok(await go.isDisabled());
   await label('Passes').fill('2');
   await go.click();
   await link('Download background WAV').waitFor();
@@ -72,6 +78,8 @@ async function smoke(page, base) {
   await label('Window (frames)').fill('120');
   assert.ok(await go.isDisabled());
   await label('Crossfade (frames)').fill('100');
+  await label('Block (frames)').fill('1025');
+  assert.ok(await go.isDisabled());
   await label('Block (frames)').fill('32');
   await select('Output tracks').selectOption('voice');
   await select('Output sample rate').selectOption('16000');
@@ -85,6 +93,7 @@ async function smoke(page, base) {
   await label('Window (frames)').fill('0');
   await select('Output tracks').selectOption('background');
   await select('Audio format').selectOption('pcm');
+  assert.equal(await link('Download voice WAV').count(), 1);
   await label('Run in background').check();
   await go.click();
   const result = link('Download background float32');
