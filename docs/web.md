@@ -185,6 +185,22 @@ replies, reasoning and timing, omitting the attachment and its file
 reference. Check the contents before sharing. Copy an answer or open it
 as a draft in Chat or Speak without resubmitting it.
 
+### Listening while a model generates speech
+
+In **Audio → Speak**, turn on **Play while generating** for a single clip.
+The page plays incoming speech at the sample rate the model reports and
+assembles a WAV from the same samples. It shows the time until the first
+audio reached your browser, the finished duration and sample rate. Some
+models send the whole clip at once. Batches and LFM3-Omni use the standard
+WAV response.
+
+**Stop playback** silences the preview while generation continues.
+**Cancel** stops the request and discards the incomplete clip. Opening
+another tool stops playback. Return to Speak for the finished WAV.
+Live playback receives the audio directly and keeps the result in the
+tab, even in temporary file mode. Leave the option off to get a server
+file or to use an older server that omits the streaming sample rate.
+
 ### Embeddings and document ranking
 
 Under **Tools → Embed** or **Rerank**, type one passage per line or select a

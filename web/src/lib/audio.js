@@ -62,11 +62,10 @@ export async function toWav(blob, rate = 16000) {
   return encodeWav(mono, rate);
 }
 
-export function encodeWav(samples, rate) {
-  const out = new DataView(new ArrayBuffer(44 + samples.length * 2));
+function wavHeader(out, rate, bytes) {
   const str = (o, s) => [...s].forEach((c, i) => out.setUint8(o + i, c.charCodeAt(0)));
   str(0, 'RIFF');
-  out.setUint32(4, 36 + samples.length * 2, true);
+  out.setUint32(4, 36 + bytes, true);
   str(8, 'WAVE');
   str(12, 'fmt ');
   out.setUint32(16, 16, true);
@@ -77,7 +76,22 @@ export function encodeWav(samples, rate) {
   out.setUint16(32, 2, true);
   out.setUint16(34, 16, true);
   str(36, 'data');
-  out.setUint32(40, samples.length * 2, true);
+  out.setUint32(40, bytes, true);
+}
+
+// Keep the original PCM16 bytes, including the values between the steps
+// of a floating point conversion. Only the header needs a new allocation.
+export function pcmWav(chunks, rate) {
+  const bytes = chunks.reduce((n, chunk) => n + chunk.byteLength, 0);
+  if (bytes > 0xffffffff - 36) throw new Error('The audio is too large for a WAV file.');
+  const header = new DataView(new ArrayBuffer(44));
+  wavHeader(header, rate, bytes);
+  return new Blob([header, ...chunks], { type: 'audio/wav' });
+}
+
+export function encodeWav(samples, rate) {
+  const out = new DataView(new ArrayBuffer(44 + samples.length * 2));
+  wavHeader(out, rate, samples.length * 2);
   for (let i = 0; i < samples.length; i++) {
     const s = Math.max(-1, Math.min(1, samples[i]));
     out.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);

@@ -8,6 +8,7 @@ import DraftInsert from './DraftInsert.vue';
 import MediaInput from './MediaInput.vue';
 import { mediaUrl, releaseUrl } from '../lib/files.js';
 import { wavResult } from '../lib/audio.js';
+import { readSpeech, SpeechPreview } from '../lib/speechStream.js';
 import { modelsOf, store } from '../lib/native.js';
 import ModelPicker from './ModelPicker.vue';
 
@@ -77,6 +78,21 @@ const references = computed({
 });
 const namedVoice = computed(() => !small.value && (!clone.value || !samples.value.length || voices.value?.family === 'drama'));
 const batch = ref(false);
+const live = ref(false);
+const liveAvailable = computed(() => batchAvailable.value && !batch.value && typeof AudioContext === 'function');
+const streaming = ref(false);
+const playing = ref(false);
+const received = ref(0);
+let preview;
+function stopPreview() {
+  preview?.close();
+  preview = null;
+  playing.value = false;
+}
+function pausePlayers() {
+  for (const player of players.value) player.pause();
+  for (const clip of clips.value) clip.autoplay = false;
+}
 const perLine = ref('');
 const sampling = ref({});
 const speakerMode = ref('');
@@ -97,16 +113,20 @@ onActivated(() => {
 });
 onDeactivated(() => {
   visible = false;
-  for (const player of players.value) player.pause();
-  for (const clip of clips.value) clip.autoplay = false;
+  stopPreview();
+  pausePlayers();
 });
 function clearClips() {
+  stopPreview();
+  pausePlayers();
   for (const clip of clips.value) releaseUrl(clip.url);
   clips.value = [];
 }
 
 watch(model, () => {
   controller?.abort();
+  stopPreview();
+  live.value = false;
   voice.value = error.value = '';
   samples.value = [];
   sound.value = false;
@@ -136,13 +156,18 @@ async function speak() {
       body.pauses = pauses.value;
     }
   }
+  const stream = liveAvailable.value && live.value;
   const files = store.api.files;
   for (const [key, value] of Object.entries(sampling.value)) {
     if (sound.value && key.endsWith('_cfg')) continue;
     if (Number.isFinite(value)) body[key] = value;
   }
   if (speakerMode.value && !refs.length) body.speaker_mode = speakerMode.value;
-  if (files.reference()) body.file_mode = 'reference';
+  if (stream) {
+    // Reference mode combines all audio chunks in one completed file.
+    body.stream_format = 'sse';
+    body.response_format = 'pcm';
+  } else if (files.reference()) body.file_mode = 'reference';
   error.value = '';
   working.value = true;
   controller = new AbortController();
@@ -150,10 +175,28 @@ async function speak() {
   const t0 = performance.now();
   try {
     if (inputs.length > 64) throw new Error('Use at most 64 lines per batch.');
+    if (small.value && body.max_tokens !== undefined) {
+      if (!Number.isInteger(body.max_tokens) || body.max_tokens < 1 || body.max_tokens > 9000) throw new Error('Use a whole number of frames from 1 to 9000.');
+      body.max_frames = body.max_tokens;
+      delete body.max_tokens;
+    }
     if (names.length) {
       if (names.length !== inputs.length) throw new Error('Enter one voice per line of speech.');
       body.voice = names;
     } else if (namedVoice.value && voice.value.trim()) body.voice = voice.value.trim();
+    stopPreview();
+    pausePlayers();
+    streaming.value = stream;
+    received.value = 0;
+    if (stream) {
+      // Request the audio device during the click, before any network await.
+      try {
+        preview = new SpeechPreview(() => { playing.value = false; });
+        playing.value = true;
+      } catch {
+        // An unavailable speaker must not prevent generation or download.
+      }
+    }
     if (refs.length) {
       if (refs.length > 16) throw new Error('Use at most 16 voice references.');
       if (transcriptRequired.value || (small.value && refs.some((s) => s.text.trim()))) {
@@ -168,8 +211,18 @@ async function speak() {
     }
 
     const r = await store.api.raw('v1/audio/speech', { method: 'POST', json: body, signal });
-    let results;
-    if (multiple) {
+    let results, metrics;
+    if (stream) {
+      let first;
+      const clip = await readSpeech(r, signal, (pcm, rate, duration) => {
+        first ??= (performance.now() - t0) / 1e3;
+        preview?.push(pcm, rate);
+        received.value = duration;
+      });
+      preview?.finish();
+      results = [clip.wav];
+      metrics = { first, duration: clip.duration, rate: clip.rate, tokens: clip.tokens };
+    } else if (multiple) {
       const { data } = await r.json();
       if (!Array.isArray(data) || data.length !== inputs.length) throw new Error('Incomplete speech batch.');
       results = data.sort((a, b) => a.index - b.index).map((item, i) =>
@@ -178,11 +231,14 @@ async function speak() {
     if (signal.aborted) return;
     const secs = (performance.now() - t0) / 1e3;
     clips.value.unshift(...results.map((audio, i) => ({
-      file: audio, url: mediaUrl(audio), autoplay: i === 0 && visible, text: inputs[i], model: model.value, voice: names[i] || speaker, secs, multiple,
+      file: audio, url: mediaUrl(audio), autoplay: !stream && i === 0 && visible, metrics, text: inputs[i], model: model.value, voice: names[i] || speaker, secs, multiple,
     })));
   } catch (e) {
+    stopPreview();
     if (!signal.aborted) error.value = e.message;
   } finally {
+    if (signal.aborted) stopPreview();
+    streaming.value = false;
     working.value = false;
     controller = null;
   }
@@ -199,10 +255,15 @@ function onKey(e) {
   }
 }
 
-onUnmounted(() => {
+function leave() {
   voiceRequest?.abort();
   controller?.abort();
   clearClips();
+}
+window.addEventListener('pagehide', leave);
+onUnmounted(() => {
+  window.removeEventListener('pagehide', leave);
+  leave();
 });
 </script>
 
@@ -255,7 +316,7 @@ onUnmounted(() => {
         <label class="inline">Temperature <input v-model="sampling.temperature" class="num" type="number" min="0" max="2" step="0.1" placeholder="default" /></label>
         <label class="inline">Top-p <input v-model="sampling.top_p" class="num" type="number" min="0.05" max="1" step="0.05" placeholder="default" /></label>
         <label v-if="small || ['zonos', 'drama', 'arktts'].includes(voices?.family)" class="inline">Top-k <input v-model="sampling.top_k" class="num" type="number" min="1" placeholder="default" /></label>
-        <label v-if="batchAvailable" class="inline">{{ small ? 'Max frames (15/s)' : 'Max tokens' }} <input v-model="sampling.max_tokens" class="num" type="number" min="1" placeholder="default" /></label>
+        <label v-if="batchAvailable" class="inline">{{ small ? 'Max frames (15/s)' : 'Max tokens' }} <input v-model="sampling.max_tokens" class="num" type="number" min="1" :max="small ? 9000 : null" placeholder="default" /></label>
         <label v-if="!['drama', 'arktts'].includes(voices?.family)" class="inline">Repetition penalty <input v-model="sampling.repetition_penalty" class="num" type="number" min="1" :max="small ? 5 : 2" step="0.05" placeholder="default" /></label>
         <label class="inline">Seed <input v-model="sampling.seed" class="num" type="number" min="0" placeholder="random" /></label>
       </section>
@@ -287,24 +348,36 @@ onUnmounted(() => {
         <h2>{{ sound ? 'Describe the sound' : 'Text' }}</h2>
         <p v-if="small && !sound" class="hint">Start each dialogue turn with <code>[speaker:1]</code>, <code>[speaker:2]</code> and so on, in the order of the clips. Add cues such as <code>[laughs]</code> or <code>[pause:0.5]</code> in the text.</p>
         <label v-if="batchAvailable" class="inline"><input type="checkbox" v-model="batch" /> Generate one clip per line (up to 64)</label>
+        <template v-if="liveAvailable">
+          <label class="inline"><input type="checkbox" v-model="live" :disabled="working" /> Play while generating</label>
+          <p v-if="live" class="hint">Receive audio directly and keep a WAV in this tab. Some voices send the whole clip at once.</p>
+        </template>
         <textarea v-model="text" class="field big" rows="5" :aria-label="sound ? 'Sound description' : 'Text to say'" @keydown="onKey"></textarea>
         <div>
           <button type="button" class="primary" :disabled="!model || !text.trim() || working" @click="speak">{{ sound ? (working ? 'Generating…' : 'Generate sound') : (working ? 'Speaking…' : 'Speak') }}</button>
           <button v-if="working" type="button" class="quiet" @click="controller?.abort()">Cancel</button>
           <span v-else class="hint key-hint">Ctrl+Enter</span>
+          <button v-if="playing" type="button" class="link" @click="stopPreview">Stop playback</button>
         </div>
         <p v-if="!model" class="hint">Set up a text-to-speech model first, such as an Orpheus GGUF.</p>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
-        <p v-if="working" class="working" role="status">Generating the audio…</p>
+        <p v-if="working" class="working" role="status">
+          <template v-if="streaming && received">Received {{ received.toFixed(1) }} s of audio…</template>
+          <template v-else>Generating the audio…</template>
+        </p>
 
         <p v-if="!clips.length && !working" class="empty">Write something, then press Speak.</p>
         <button v-if="clips.length" type="button" class="link" @click="clearClips">Clear audio results</button>
         <ul class="plain clips">
           <li v-for="(c, i) in clips" :key="c.url" class="clip">
             <p class="said">{{ c.text }}</p>
-            <audio ref="players" :src="c.url" controls class="player" :autoplay="i === 0 && c.autoplay"></audio>
+            <audio ref="players" :src="c.url" controls class="player" :autoplay="i === 0 && c.autoplay" @play="stopPreview"></audio>
             <p class="hint">
               {{ c.model }} · {{ c.voice }} · {{ c.secs.toFixed(1) }} s {{ c.multiple ? 'for batch' : 'to make' }} ·
+              <template v-if="c.metrics">
+                {{ c.metrics.first.toFixed(2) }} s to first audio · {{ c.metrics.duration.toFixed(1) }} s at {{ c.metrics.rate }} Hz ·
+                <template v-if="c.metrics.tokens != null">{{ c.metrics.tokens }} output tokens · </template>
+              </template>
               <a :href="c.url" :download="name(c, i)">Download WAV</a>
             </p>
             <OpenWith :file="c.file" :name="name(c, i)" from="speech" />

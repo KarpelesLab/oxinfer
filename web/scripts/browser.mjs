@@ -1,3 +1,4 @@
+import { readSpeech } from '../src/lib/speechStream.js';
 // Headless model loader and tool cancellation checks. Only browser I/O and the engines are fakes.
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
@@ -506,7 +507,6 @@ assert.equal(catalogFamilies([{ kind: 'audio', model: 'inworld/voice-isolator' }
   assert.equal(await tracks.voice.text(), 'a');
   assert.equal(await tracks.background.text(), 'b');
 }
-console.log('Browser loader, chat, vision, embedding and voice isolation checks passed');
 
 // Retain original inputs and options, independent of later edits. The
 // progress meter is not the original sampling schedule.
@@ -538,3 +538,21 @@ console.log('Browser loader, chat, vision, embedding and voice isolation checks 
   assert.equal(currentJob(live, { status: 'queued', progress: 0 }), live);
   assert.equal(currentJob(live, done), done);
 }
+
+// Preserve sample values across SSE boundaries without decoding to float
+// and re-quantizing. Interrupted streams do not produce a completed WAV.
+{
+  const play = (...events) => readSpeech(new Response(events.map(e => 'data: ' + JSON.stringify(e) + '\n\n').join('')),
+    new AbortController().signal, () => {});
+  const delta = { type: 'speech.audio.delta', sample_rate: 44100, audio: 'AID/fw==' };
+  const done = { type: 'speech.audio.done', sample_rate: 44100 };
+  const { wav } = await play(delta, delta, done);
+  assert.deepEqual([...new Uint8Array(await wav.arrayBuffer()).slice(44)], [0, 128, 255, 127, 0, 128, 255, 127]);
+  await assert.rejects(play(delta), /ended before/);
+  await assert.rejects(play(done), /no samples/);
+  await assert.rejects(play({ ...delta, audio: 'AA==' }, done), /Incomplete audio/);
+  await assert.rejects(play({ ...delta, sample_rate: undefined }, done), /sample rate/);
+  await assert.rejects(play(delta, { ...done, sample_rate: 24000 }), /sample rate changed/);
+  await assert.rejects(play(delta, { error: { message: 'No speech' } }), /No speech/);
+}
+console.log('Browser loader, chat, vision, embedding, voice isolation and speech streaming checks passed');
