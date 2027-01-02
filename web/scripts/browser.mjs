@@ -5,7 +5,7 @@ import { gzipSync } from 'node:zlib';
 import { isolate } from '../src/lib/audio.js';
 import { cosine, denseVectors, documentLimit, documentVectors, embedAudio, readDocuments, validCount } from '../src/lib/embeddings.js';
 import { depthAt, inspect } from '../src/lib/vision.js';
-import { currentJob, saveReplay, videoSeed } from '../src/lib/videoJobs.js';
+import { callbackIssue, currentJob, saveReplay, videoSeed } from '../src/lib/videoJobs.js';
 import { validSeed } from '../src/lib/seed.js';
 import { HttpImage, WasmImage, imageFeatures, wasmImageOptions } from '../src/lib/image.js';
 import { HttpChat, WasmChat } from '../src/lib/chat.js';
@@ -560,6 +560,17 @@ assert.equal(catalogFamilies([{ kind: 'audio', model: 'inworld/voice-isolator' }
   assert.equal(videoSeed(job), max);
   assert.equal(videoSeed({ seed: 0 }), '0');
   assert.equal(videoSeed({ seed: Number(max) }), null);
+  for (const url of ['', '  ', 'https://example.com/hook?name=job', ' HTTPS://example.com:8443/ ']) assert.equal(callbackIssue(url), '');
+  for (const url of ['x', 'http://example.com', 'https:v', 'https:///example.com', 'https://x y', 'https://user:pw@example.com', 'https://example.com/#hook']) {
+    assert.ok(callbackIssue(url));
+  }
+  const url = 'https://example.com/video';
+  assert.equal(callbackIssue(url.padEnd(2048, 'a')), '');
+  assert.ok(callbackIssue(url.padEnd(2049, 'a')));
+  assert.ok(callbackIssue(url + '/送信'));
+  f.set('callback_url', url);
+  f.set('callback_secret', 'test');
+  assert.deepEqual(currentJob(null, { ...job, callback_url: url, callback_secret: 'test' }), job);
   assert.equal(saveReplay(new Map(), job, f, 10).size, 0);
   assert.equal(saveReplay(new Map(), { seed: null }, f).size, 0);
   let recent = saveReplay(new Map(), job, f);
@@ -567,6 +578,8 @@ assert.equal(catalogFamilies([{ kind: 'audio', model: 'inworld/voice-isolator' }
   const saved = recent.get('v1').form;
   assert.equal(saved.get('seed'), max);
   assert.equal(saved.get('steps'), '8');
+  assert.equal(saved.has('callback_url'), false);
+  assert.equal(saved.has('callback_secret'), false);
   assert.deepEqual(saved.getAll('references[]'), ['file-one', 'file-two']);
   for (let i = 2; i < 10; i++) recent = saveReplay(recent, { ...job, id: 'v' + i }, f);
   assert.equal(recent.size, 8);

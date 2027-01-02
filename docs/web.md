@@ -290,6 +290,20 @@ under **Running** and **Recently finished** for individual requests.
 Some fallback events in a batch can only be attributed to the process.
 The model's device column also shows when a self-check was skipped.
 
+### Video job notifications
+
+In **Create → Video**, select **Notify a service when this job ends**.
+Enter an HTTPS callback URL of up to 2,048 ASCII characters, then select
+**Generate video**. By default the destination must be public. The server
+sends one JSON POST with the job ID, event, creation time, status and
+`status_url`. Successful jobs also include `content_url`. These paths are
+relative to the server. Prompts and API credentials stay out of that
+notification. The service needs its own access to retrieve the video.
+Leave the field blank to skip the notification.
+
+The page clears this address on submission, when you change models and when
+you leave Video. **Run again** always skips notifications.
+
 ### Working across tools
 
 Chat, Image, Speak, OCR and Transcribe keep working while you visit

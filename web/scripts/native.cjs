@@ -153,6 +153,9 @@ async function smoke(page, url) {
         return route.fulfill(sse(rows.reverse()));
       }
       case '/v1/videos':
+        if (body.get('callback_url')?.includes('private-rejected')) {
+          return route.fulfill({ status: 400, json: { error: { message: 'Rejected ' + body.get('callback_url') } } });
+        }
         videos.push(body);
         latestVideo = {
           id: video, model: body.get('model'), prompt: body.get('prompt'), status: 'completed', progress: 100,
@@ -744,9 +747,33 @@ async function smoke(page, url) {
   await go('Create', 'Video');
   await label('Prompt').fill('A boat');
   await select('Reuse soundtrack', 'file-2');
+  const notify = label('Notify a service when this job ends');
+  const callback = label('Callback URL (optional)');
+  await notify.check();
+  await callback.fill('http://example.org/hook');
+  assert(await button('Generate video').isDisabled());
+  await callback.fill('https://user:pw@example.org/hook');
+  assert(await button('Generate video').isDisabled());
+  const hook = 'https://example.org/video?job=private-test';
+  await callback.fill('https://example.org/private-rejected');
+  await button('Generate video').click();
+  await page.getByText(/Check the callback URL/).waitFor();
+  assert.equal(await page.getByText(/private-rejected/).count(), 0);
+  await notify.check();
+  await page.setViewportSize({ width: 340, height: 800 });
+  assert.equal(await page.evaluate(() => document.body.scrollWidth - innerWidth), 0);
+  await callback.fill(hook);
   await button('Generate video').click();
   await page.getByTestId('video-player').waitFor();
   assert.equal(videos[0].get('audio_input'), 'file-2');
+  assert.equal(videos[0].get('callback_url'), hook);
+  assert.equal(await callback.count(), 0);
+  assert.equal(await notify.isChecked(), false);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await notify.check();
+  assert.equal(await callback.inputValue(), '');
+  assert(!await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, history.state, location.href, document.body.innerText]).includes('private-test')));
+  await callback.fill(hook);
   await page.getByText(/ltx on worker/).waitFor();
   await button('Reuse seed').click();
   assert.equal(await label('Seed').inputValue(), '18446744073709551615');
@@ -757,12 +784,14 @@ async function smoke(page, url) {
   await go('Tools', 'Files');
   await go('Create', 'Video');
   assert.equal(await label('Prompt').inputValue(), 'New draft');
+  assert.equal(await notify.isChecked(), false);
   await Promise.all([page.waitForRequest('**/v1/videos'), button('Run again').click()]);
   await button('Generate video').waitFor();
   const replay = videos.pop();
   assert.equal(replay.get('seed'), '18446744073709551615');
   assert.equal(replay.get('audio_input'), 'file-2');
   assert.equal(replay.get('prompt'), 'A boat');
+  assert.equal(replay.has('callback_url'), false);
   assert.equal(replay.has('steps'), false);
   assert.equal(await label('Seed').inputValue(), '1234');
   await button('Delete').click();
@@ -774,7 +803,10 @@ async function smoke(page, url) {
   assert(!page.url().includes('file-movie'));
   await go('Create', 'Video');
   await label('Seed').fill('');
+  await notify.check();
+  await callback.fill(hook);
   await select('Video model', 'h3');
+  assert.equal(await notify.isChecked(), false);
   await page.getByText('Frames and motion guidance').click();
   await label('Frame count').fill('124');
   await label('Motion scale').fill('1.25');
@@ -782,15 +814,19 @@ async function smoke(page, url) {
   await Promise.all([page.waitForRequest('**/v1/videos'), button('Generate video').click()]);
   await button('Generate video').waitFor();
   assert.equal(videos[1].get('motion_scale'), '1.25');
+  assert.equal(videos[1].has('callback_url'), false);
   assert.equal(videos[1].get('frames'), '124');
   assert.equal(videos[1].has('seconds'), false);
   assert.equal(videos[1].get('references[]'), 'file-1');
   await select('Video model', 'magi2-preview');
   await select('Reuse reference images', 'file-1');
   await label('Refinement size (optional)').fill('1920x1088');
+  await notify.check();
+  await callback.fill('  ');
   await Promise.all([page.waitForRequest('**/v1/videos'), button('Generate video').click()]);
   await button('Generate video').waitFor();
   assert.equal(videos[2].get('seconds'), '10');
+  assert.equal(videos[2].has('callback_url'), false);
   assert.equal(videos[2].get('refine'), '1920x1088');
   assert.equal(videos[2].has('first_frame'), false);
   await select('Video model', 'magi-text');
