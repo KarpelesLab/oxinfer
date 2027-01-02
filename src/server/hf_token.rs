@@ -51,6 +51,8 @@ const MAX_TOKEN: usize = 512;
 const HINT_MIN: usize = 16;
 
 /// What a service said of a credential it was asked about.
+// A server without the optional download client can only report NoClient.
+#[cfg_attr(not(feature = "hf"), allow(dead_code))]
 enum Asked {
     /// It is this account's.
     Account(String),
