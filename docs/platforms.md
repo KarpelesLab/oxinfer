@@ -2886,6 +2886,31 @@ input sizes were 1280 × 4096, 2048 × 2048, 2048 × 6144, 4096 × 4096,
 6144 × 2048 and 6400 × 2560. All 240 output hashes matched between
 shaders across the five formats and eight token counts above.
 
+Use `upload` in place of the token counts to measure preparation of one
+weight on the device. The `_x4` suffix starts with four CPU rows
+interleaved. The timer includes allocation and the Vulkan transfer. It
+excludes making the host matrix, freeing the result and running inference.
+
+```sh
+OXINFER_VULKAN_STAGED=1 cargo run --profile ci --no-default-features --features gpu \
+  --example device_matmul -- vulkan 4096 4096 upload 17 Q4_K,Q4_K_x4,Q8_0,Q8_0_x4,IQ2_S 4
+```
+
+On the RTX 5080, combining staged copies and restoring interleaved rows in
+parallel reduced the following upload times. The four host workers used
+the same CPU affinity for both builds. Times are medians of four block
+medians per build, with one warm-up per block and alternating build order.
+
+| Matrix | Samples per block | Q4_K interleaved (µs) | Q8_0 interleaved (µs) | IQ2_S (µs) |
+|---|---:|---:|---:|---:|
+| 512 × 2048 | 35 | 215 → 179 | 469 → 330 | 130 → 107 |
+| 2048 × 2048 | 35 | 631 → 423 | 1849 → 966 | 200 → 176 |
+| 4096 × 4096 | 17 | 3119 → 1482 | 8417 → 4749 | 508 → 431 |
+| 8192 × 4096 | 11 | 9623 → 4208 | 27839 → 9476 | 1279 → 973 |
+
+Plain Q4_K and Q8_0 skip row restoration. Both were about 7% slower on
+the two smallest shapes in this run and within 3% at 4096 × 4096.
+
 `cargo test --lib vulkan::` runs the kernels in both memory modes against the exact (f64)
 product of the dequantized weights, the same product in the kernel's order of operations and the
 CPU kernels, for each format; the f16 scale decoding on every finite value; batches of several
