@@ -75,6 +75,7 @@ struct Funcs {
     qk: F,
     /// `co_attn_<hd / 32>` for heads of 64, 128 and 160.
     attn: [F; 3],
+    attn5_24: Option<F>,
     conv: F,
     sub_first: F,
     sub_next: F,
@@ -212,6 +213,11 @@ impl CudaCohere {
             half: get("co_half")?,
             qk: get("co_qk")?,
             attn: [get("co_attn_2")?, get("co_attn_4")?, get("co_attn_5")?],
+            attn5_24: if be.integrated && be.sm == (12, 1) {
+                get("co_attn_5x24")
+            } else {
+                None
+            },
             conv: get("co_conv")?,
             sub_first: get("co_sub_first")?,
             sub_next: get("co_sub_next")?,
@@ -554,7 +560,11 @@ impl CudaCohere {
                 ],
             );
             mark(3);
-            ok &= be.launch(f.attn[ai], (nu.div_ceil(16), nh as u32), 128, &mut args![q, k, v, att, nu, du]);
+            let (attention, queries) = match (ai, f.attn5_24) {
+                (2, Some(wide)) => (wide, 24),
+                _ => (f.attn[ai], 16),
+            };
+            ok &= be.launch(attention, (nu.div_ceil(queries), nh as u32), 128, &mut args![q, k, v, att, nu, du]);
             mark(2);
             ok &= be.launch(f.half, (nu, 1), 256, &mut args![att, xh, rs2, du]);
             mark(3);
@@ -673,6 +683,51 @@ impl Session for CudaCohere {
                 }
                 false
             }
+        }
+    }
+}
+
+#[test]
+fn gb10_encoder_attention_matches_query_and_key_tails() {
+    let Some(be) = crate::cuda::tests::backend() else { return };
+    if be.sm != (12, 1) || !be.integrated {
+        return;
+    }
+    let module = be
+        .cached_module(include_str!("cuda_cohere.cu"), "cohere-{sm}", "cohere.cu")
+        .unwrap();
+    let base = be.module_kernel(module, "co_attn_5").unwrap();
+    let wide = be.module_kernel(module, "co_attn_5x24").unwrap();
+    let d = 320u32;
+    for n in [1u32, 23, 24, 25, 31, 32, 33, 301, 400, 431] {
+        let len = (n * d) as usize;
+        let mut seed = 47u64;
+        let data = (0..len * 3)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 40) as f32 * 2.0f32.powi(-24) - 0.5
+            })
+            .collect::<Vec<_>>();
+        let q = be.upload_bytes(data.as_ptr().cast(), data.len() * 4).unwrap();
+        let (k, v) = (q + 4 * len as u64, q + 8 * len as u64);
+        let init = vec![-2.375f32; len + 32];
+        let out = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
+        let run = |f, width| {
+            let mut got = init.clone();
+            assert!(be.htod(out, &init));
+            assert!(be.launch(f, (n.div_ceil(width), 2), 128, &mut args![q, k, v, out, n, d]));
+            assert!(be.dtoh(&mut got, out));
+            got
+        };
+        assert!(
+            run(base, 16)
+                .into_iter()
+                .zip(run(wide, 24))
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{n} rows"
+        );
+        for p in [q, out] {
+            crate::cuda::mem_free(&be.cu, p);
         }
     }
 }

@@ -192,11 +192,10 @@ extern "C" __global__ void co_qk(float* q, float* k, float* v, const float* rs, 
 // key for the scores, then each query's online softmax and the 32 values' weighted sum, a lane
 // owning dims lane, lane + 32, ... (the value rows read from global memory, coalesced).
 // ND = hd / 32 (2, 4 or 5).
-#define CO_QPW 4
-#define CO_QPB (4 * CO_QPW)
-template <int ND>
+template <int ND, int CO_QPW = 4>
 __device__ __forceinline__ void co_attn_body(const float* q, const float* k, const float* v, float* o, u32 n, u32 d) {
-    constexpr u32 HD = 32 * ND, HD4 = HD / 4, KS = HD + 4;
+    constexpr u32 HD = 32 * ND, HD4 = HD / 4, KS = HD + 4, CO_QPB = 4 * CO_QPW;
+    constexpr bool overlap = CO_QPW == 6;
     __shared__ __align__(16) float qs[CO_QPB * HD];
     __shared__ __align__(16) float ks[32 * KS];
     u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -214,11 +213,27 @@ __device__ __forceinline__ void co_attn_body(const float* q, const float* k, con
         for (int c = 0; c < ND; c++) acc[i][c] = 0.f;
     }
     const float4* qw = (const float4*)(qs + warp * CO_QPW * HD);
-    for (u32 kb = 0; kb < n; kb += 32) {
-        __syncthreads();
+    auto stage = [&](u32 kb) {
         for (u32 t = tid; t < 32 * HD4; t += 128) {
             u32 jj = t / HD4, c = t % HD4;
-            ((float4*)(ks + jj * KS))[c] = ((const float4*)(k + (u64)min(kb + jj, n - 1) * d + h * HD))[c];
+            float* dst = ks + jj * KS + c * 4;
+            const float* src = k + (u64)min(kb + jj, n - 1) * d + h * HD + c * 4;
+            if constexpr (overlap) {
+                u32 addr = (u32)__cvta_generic_to_shared(dst);
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src) : "memory");
+            } else {
+                *(float4*)dst = *(const float4*)src;
+            }
+        }
+        if constexpr (overlap) asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    if constexpr (overlap) stage(0);
+    for (u32 kb = 0; kb < n; kb += 32) {
+        if constexpr (overlap) {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+        } else {
+            __syncthreads();
+            stage(kb);
         }
         __syncthreads();
         u32 j = kb + lane;
@@ -234,6 +249,12 @@ __device__ __forceinline__ void co_attn_body(const float* q, const float* k, con
                 float4 qv = qw[i * HD4 + c];
                 a[i] += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
             }
+        }
+        // On GB10 the next keys can use the same tile once all the
+        // scores are in registers. Overlap the copy with softmax and V.
+        if constexpr (overlap) {
+            __syncthreads();
+            if (kb + 32 < n) stage(kb + 32);
         }
         float p[CO_QPW];
 #pragma unroll
@@ -252,6 +273,9 @@ __device__ __forceinline__ void co_attn_body(const float* q, const float* k, con
             m[i] = mn;
         }
         u32 cnt = min(32u, n - kb);
+#if __CUDA_ARCH__ == 1210
+#pragma unroll (overlap ? 8 : 1)
+#endif
         for (u32 jj = 0; jj < cnt; jj++) {
             const float* vr = v + (u64)(kb + jj) * d + h * HD + lane;
             float vv[ND];
@@ -280,6 +304,12 @@ __device__ __forceinline__ void co_attn_body(const float* q, const float* k, con
 CO_ATTN(2)
 CO_ATTN(4)
 CO_ATTN(5)
+#if __CUDA_ARCH__ == 1210
+extern "C" __global__ void __launch_bounds__(128)
+    co_attn_5x24(const float* q, const float* k, const float* v, float* o, u32 n, u32 d) {
+    co_attn_body<5, 6>(q, k, v, o, n, d);
+}
+#endif
 
 // ---- The convolution module's middle: the GLU of the pointwise output a (`[n][2 d]`, scaled by
 // the input rows' 1 / rs, + b1: a * sigmoid of the second half), the depthwise convolution over

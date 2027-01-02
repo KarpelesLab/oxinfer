@@ -355,6 +355,29 @@ For the same 321 s clip, the BF16 decoder including setup took about 460 ms for 
 down from 697 ms. The three token sequences and all 56 reference transcripts and word times
 still matched. Sessions without this operation can use the original projection path.
 
+### Overlapping the encoder's attention reads on GB10
+
+On the released 160-wide heads, each warp scores six queries
+at a time. Once all four warps have finished scoring 32 keys,
+they can reuse that tile to fetch the next keys while evaluating
+softmax and accumulating the current values. Other head widths
+keep the 16-query block.
+
+On one DGX Spark with the BF16 model, the following medians compare
+the previous and new encoder paths in ABBA order. Each column
+includes eight warm samples for 24 seconds of audio and six per
+longer recording.
+
+| Audio | Encoder | Whole request |
+|---:|---:|---:|
+| 24 s | 73.7 → 72.5 ms | 208.8 → 208.2 ms |
+| 150 s | 402.7 → 393.2 ms | 657.1 → 648.0 ms |
+| 321 s | 865.2 → 840.5 ms | 1,324.1 → 1,298.4 ms |
+
+The CUDA test compared both kernels bit for bit at ten lengths
+from 1 to 431, including partial query and key tiles. All 56
+reference transcripts and 1,883 word times also matched.
+
 ### BF16 decoder projections on GB10
 
 The 1,024-to-3,072 gate and up matrices now share a CUDA kernel
