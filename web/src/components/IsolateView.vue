@@ -3,15 +3,23 @@ import MediaJobOption from './MediaJobOption.vue';
 import OpenWith from './OpenWith.vue';
 import SettingsPanel from './SettingsPanel.vue';
 import FileSource from './FileSource.vue';
+import WavSection from './WavSection.vue';
 import { mediaUrl, releaseUrl } from '../lib/files.js';
-import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
+import { computed, onBeforeUnmount, onDeactivated, reactive, ref, shallowRef, watch } from 'vue';
 import { store } from '../lib/native.js';
 import { isolate, isolationForm, isolationResult } from '../lib/audio.js';
 import ModelPicker from './ModelPicker.vue';
 
-const emit = defineEmits(['manage']);
+const emit = defineEmits(['manage', 'busy']);
 const model = computed({ get: () => store.chosen.isolation || '', set: (v) => (store.chosen.isolation = v) });
-const file = shallowRef(null);
+const source = shallowRef(null);
+const selection = shallowRef(null);
+const file = computed(() => selection.value?.file);
+function pick(value) {
+  if (value === source.value) return;
+  selection.value = null;
+  source.value = value;
+}
 const input = ref('');
 const rate = ref(48000);
 const tuning = ref('');
@@ -64,6 +72,8 @@ function clear() {
 
 watch(model, () => { tuning.value = ''; });
 watch([model, file, options], clear);
+watch(request, value => emit('busy', !!value));
+onDeactivated(() => pane.value?.querySelectorAll('audio').forEach(player => player.pause()));
 onBeforeUnmount(clear);
 
 async function run() {
@@ -141,13 +151,20 @@ function pauseOthers(event) {
     <section ref="pane" class="pane" aria-label="Voice isolation">
       <div class="stack">
         <h2>Separate voice and background</h2>
-        <label class="block">Audio file
-          <input type="file" :accept="store.info?.features?.media ? 'audio/*,.f32' : 'audio/wav,.wav,.f32'" @change="file = $event.target.files[0] || null" />
-        </label>
-        <FileSource target="isolation" accept="audio" @pick="file = $event" />
-        <p v-if="file?.file_id" class="hint">{{ file.name }}</p>
-        <p class="hint">The server receives the original recording. Raw .f32 input must be mono at 48 kHz, little-endian.</p>
-        <audio v-if="input" :src="input" aria-label="Original recording" controls @play="pauseOthers" />
+        <div class="row-actions wrap">
+          <label class="quiet as-button">{{ source ? 'Change recording…' : 'Choose recording…' }}
+            <input type="file" class="sr-only" aria-label="Audio file" :accept="store.info?.features?.media ? 'audio/*,.f32' : 'audio/wav,.wav,.f32'"
+              @change="pick($event.target.files[0]); $event.target.value = ''" />
+          </label>
+          <FileSource target="isolation" accept="audio" @pick="pick" />
+        </div>
+        <p class="hint">Raw .f32 input must be mono at 48 kHz, little-endian.</p>
+        <div v-if="source" class="row-actions wrap">
+          <span>{{ source.name }}</span>
+          <button type="button" class="link" @click="pick(null)">Remove recording</button>
+        </div>
+        <WavSection v-if="source" :input="source" @selection="selection = $event" />
+        <audio v-if="input" :src="input" aria-label="Original recording" :preload="file.file_id ? 'none' : 'metadata'" controls @play="pauseOthers" />
         <MediaJobOption v-if="store.api.files.enabled" ref="background" endpoint="v1/audio/isolations" :model="model" :disabled="!!request" />
         <div class="row">
           <button class="primary" type="submit" form="isolate-form" :disabled="!ready">Isolate voice</button>
@@ -171,7 +188,8 @@ function pauseOthers(event) {
 </template>
 
 <style scoped>
-.stack { grid-template-columns: minmax(0, 1fr); }
+.stack { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+.row-actions { align-items: center; }
 audio { display: block; width: 100%; max-width: 32rem; margin: 0.5rem 0; }
 h3 { margin: 0.5rem 0; }
 input[type=file] { min-width: 0; max-width: 100%; }

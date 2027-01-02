@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright');
+const { silence } = require('./fixtures/audio.cjs');
 
 async function smoke(page, url) {
   page.setDefaultTimeout(6000);
@@ -163,6 +164,23 @@ async function smoke(page, url) {
   assert.equal(requests.at(-1).fields.has('language'), false);
   assert.equal(requests.at(-1).fields.has('transcript_mode'), false);
   assert.equal(await page.locator('#stt-out-h').count(), 0);
+  await picker.selectOption('bilingual');
+  await page.getByLabel('Output').selectOption('verbose_json');
+  await page.locator('input[type=file]').setInputFiles({ name: 'range.wav', mimeType: 'audio/wav', buffer: silence(3) });
+  await page.getByLabel('Use part of the WAV').check();
+  await page.getByLabel('Start (s)').fill('1.25');
+  await page.getByLabel('End (s)').fill('4');
+  assert.ok(await button('Transcribe').isDisabled());
+  await page.getByLabel('End (s)').fill('2.25');
+  await button('Transcribe').click();
+  await page.getByText('Hello', { exact: true }).waitFor();
+  const sent = requests.at(-1).fields.get('file');
+  assert.equal(sent.name, 'range-1.250-2.250.wav');
+  assert.deepEqual(Buffer.from(await sent.arrayBuffer()), silence(1));
+  await page.getByLabel('Use part of the WAV').uncheck();
+  assert.equal(await page.locator('#stt-out-h').count(), 0);
+  await button('Remove recording').click();
+  assert.ok(await button('Transcribe').isDisabled());
   // A permission prompt can outlive the request. Its late stream
   // must be stopped without ever starting the recorder.
   await page.evaluate(() => {

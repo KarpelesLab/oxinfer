@@ -4,6 +4,7 @@ import MediaJobOption from './MediaJobOption.vue';
 import TextJobResult from './TextJobResult.vue';
 import SettingsPanel from './SettingsPanel.vue';
 import FileSource from './FileSource.vue';
+import WavSection from './WavSection.vue';
 import { appendMedia, mediaUrl, releaseUrl } from '../lib/files.js';
 // Transcription, translation and GigaAM emotion classification share the audio upload.
 import { computed, onDeactivated, onUnmounted, ref, shallowRef, watch } from 'vue';
@@ -44,6 +45,8 @@ const words = ref(false);
 const prompt = ref('');
 const temperature = ref(0);
 const beam = ref('');
+const input = shallowRef(null);
+const selection = shallowRef(null);
 const recordings = shallowRef([]);
 const multiple = computed(() => recordings.value.length > 1);
 const index = ref(0);
@@ -62,7 +65,11 @@ onDeactivated(() => player.value?.pause());
 watch(request, (value) => emit('busy', !!value));
 const error = ref('');
 const result = shallowRef(null);
-const ready = computed(() => audio.value && model.value && !recording.value && !preparing.value && !request.value && background.value?.ready !== false);
+const issue = computed(() => {
+  if (small.value && selection.value?.duration > 300) return 'Choose up to five minutes for this model.';
+  return '';
+});
+const ready = computed(() => audio.value && model.value && !issue.value && !recording.value && !preparing.value && !request.value && background.value?.ready !== false);
 watch(() => background.value?.enabled, enabled => {
   if (enabled && format.value === 'stream') format.value = nemotron.value ? 'text' : 'verbose_json';
 });
@@ -92,15 +99,27 @@ function pickFile(e) {
 
 function setRecordings(items) {
   cancel();
+  // Keep the original apart from the uploaded selection. A batch uses
+  // its existing order and a single range always starts at time zero.
+  if (items.length === 1 && input.value === items[0].blob) return;
+  selection.value = null;
+  input.value = items.length === 1 ? items[0].blob : null;
+  show(input.value ? [] : items);
+}
+function selectRange(value) {
+  selection.value = value;
+  show(value?.file ? [{ blob: value.file, name: value.file.name }] : []);
+}
+function show(items) {
   index.value = 0;
   for (const item of recordings.value) releaseUrl(item.url);
   recordings.value = items.map(item => ({ ...item, url: mediaUrl(item.blob) }));
 }
 function setAudio(blob, name) {
-  setRecordings([{ blob, name }]);
+  setRecordings([{ blob: blob.name ? blob : new File([blob], name, { type: blob.type }), name }]);
 }
 function receiveClips(files) {
-  if (recordings.value.length && !window.confirm('Replace the current recordings and results with the speech clips?')) return;
+  if ((input.value || recordings.value.length) && !window.confirm('Replace the current recordings and results with the speech clips?')) return;
   setRecordings(files.map(blob => ({ blob, name: blob.name })));
 }
 
@@ -276,10 +295,16 @@ onUnmounted(() => {
             <span role="status" class="hint">{{ preparing }}</span>
             <button type="button" class="link" @click="cancel">Cancel recording</button>
           </template>
-          <button v-else-if="!recording" type="button" class="quiet" @click="record">Record</button>
+          <button v-else-if="!recording" type="button" class="quiet" @click="player?.pause(); record()">Record</button>
           <button v-else type="button" class="primary rec" @click="stopRecording">Stop recording ({{ recSecs.toFixed(0) }} s)</button>
         </div>
-        <p v-if="!audio && !recording" class="empty">Choose one or more audio or video files, or record from the microphone.</p>
+        <p v-if="!input && !multiple && !recording" class="empty">Choose one or more audio or video files, or record from the microphone.</p>
+        <div v-if="input || multiple" class="row-actions wrap">
+          <span v-if="input">{{ input.name }}</span>
+          <button type="button" class="link" @click="setRecordings([])">{{ multiple ? 'Remove recordings' : 'Remove recording' }}</button>
+        </div>
+        <WavSection v-if="input" :input="input" @selection="selectRange" />
+        <p v-if="selection?.file && selection.file !== input" class="hint">Transcript times start at the beginning of the selected range.</p>
         <template v-if="audio">
           <template v-if="multiple">
             <label class="block">Recording in batch
@@ -289,8 +314,7 @@ onUnmounted(() => {
             </label>
             <p class="hint">All recordings use the same settings. Select a recording to hear it and review its result.</p>
           </template>
-          <p v-else class="hint">{{ audio.name }}</p>
-          <audio ref="player" :src="audio.url" controls class="player"></audio>
+          <audio ref="player" :src="audio.url" controls class="player" :preload="audio.blob.file_id ? 'none' : 'metadata'"></audio>
         </template>
         <MediaJobOption v-if="store.api.files.enabled" ref="background" :endpoint="endpoint" text-output
           :model="model" :disabled="!!request || streaming" />
@@ -300,7 +324,7 @@ onUnmounted(() => {
           <button v-else type="button" class="primary" :disabled="!ready" @click="run">{{ classify ? 'Classify emotion' : task === 'translate' ? 'Translate' : 'Transcribe' }}</button>
         </div>
         <p v-if="!model" class="hint">Choose a speech model such as openai/whisper-small or an emotion model such as gigaam:emo.</p>
-        <p v-if="error" class="error" role="alert">{{ error }}</p>
+        <p v-if="issue || error" class="error" role="alert">{{ issue || error }}</p>
         <p v-if="request" class="working" role="status">Listening… long recordings take a while.</p>
 
         <pre v-if="live" class="out" dir="auto">{{ live }}</pre>

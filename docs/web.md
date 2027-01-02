@@ -454,12 +454,12 @@ all other jobs.
 
 ### Working across tools
 
-Chat, Image, Speak, OCR and Transcribe keep working while you visit
+Chat, Image, Speak, OCR, Transcribe, Isolate, Separate and Speech regions keep working while you visit
 another page in the native app. A dot marks a tool with a request in progress.
 The conversation, drafts, recent image results, speech clips, latest OCR page
 and latest transcript stay in this tab. Leaving a recording page releases the
 microphone, even if the browser still has a permission prompt open. Leaving
-Speak or Transcribe pauses playback. Audio completed in the background waits
+any of the audio tools pauses playback. Audio completed in the background waits
 for you to play it. Dismissing a result here keeps its server file available
 in Files until it expires. Changing the chat model starts a new conversation.
 Reloading the page or signing in again clears the tab's state.
@@ -558,6 +558,12 @@ once, open the visible clips in **Transcribe**. Check the model and settings
 there before starting transcription.
 
 ### Reviewing a recording
+
+For a single local PCM or float WAV in Transcribe, Isolate, Separate or
+Speech regions, choose **Use part of the WAV** to send just a passage.
+Specify start and end times in seconds. Leaving the end blank includes
+the rest of the recording. Preview and transcript times refer to the
+selected range. Turn the option off to restore the whole recording.
 
 Select several recordings together in the file picker to process them
 in one request with the same settings. **Recording in batch** switches

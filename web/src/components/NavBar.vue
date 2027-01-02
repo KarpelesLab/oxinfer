@@ -98,6 +98,7 @@ const marks = computed(() => {
   if (store.running.speech && props.mode !== 'speak') out.speak = { kind: 'busy', text: 'generating audio' };
   if (store.running.vad && props.mode !== 'vad') out.vad = { kind: 'busy', text: 'locating speech' };
   if (store.running.separation && props.mode !== 'separate') out.separate = { kind: 'busy', text: 'separating stems' };
+  if (store.running.isolation && props.mode !== 'isolate') out.isolate = { kind: 'busy', text: 'isolating voice' };
   if (store.running.transcription && props.mode !== 'transcribe') out.transcribe = { kind: 'busy', text: 'processing a recording' };
   if (store.running.ocr && props.mode !== 'ocr') out.ocr = { kind: 'busy', text: 'recognizing text' };
   if (store.running.chat && props.mode !== 'chat') out.chat = { kind: 'busy', text: 'writing a reply' };

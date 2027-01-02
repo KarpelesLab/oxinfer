@@ -513,6 +513,7 @@ onMounted(async () => {
         <SpeechView v-else-if="mode === 'speak'" @manage="setMode('models')" @busy="store.running.speech = $event" />
         <SpeechRegionsView v-else-if="mode === 'vad'" @manage="setMode('models')" @busy="store.running.vad = $event" />
         <SeparateView v-else-if="mode === 'separate'" @manage="setMode('models')" @busy="store.running.separation = $event" />
+        <IsolateView v-else-if="mode === 'isolate'" @manage="setMode('models')" @busy="store.running.isolation = $event" />
         <TranscribeView v-else-if="mode === 'transcribe'" @manage="setMode('models')" @busy="store.running.transcription = $event" />
         <VisionView v-else-if="mode === 'ocr'" key="ocr" kind="ocr" @manage="setMode('models')" @busy="store.running.ocr = $event" />
         <VideoView v-else-if="mode === 'video'" @manage="setMode('models')" @busy="store.running.videoJobs = $event" />
@@ -527,7 +528,6 @@ onMounted(async () => {
         </section>
       </main>
       <ModelsView v-else-if="mode === 'models'" :key="access" @use="setMode" @connect="setMode('connect', $event)" />
-      <IsolateView v-else-if="mode === 'isolate'" @manage="setMode('models')" />
       <VoiceView v-else-if="mode === 'voice'" @manage="setMode('models')" />
       <DecisionView v-else-if="mode === 'decide'" @manage="setMode('models')" />
       <PerturbationView v-else-if="mode === 'perturb'" />
