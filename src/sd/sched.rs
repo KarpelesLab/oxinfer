@@ -36,11 +36,26 @@ pub enum Sampler {
 }
 
 impl Sampler {
+    /// All supported samplers, in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::Euler,
+        Self::EulerAncestral,
+        Self::EulerTrailing,
+        Self::EulerAncestralTrailing,
+        Self::Lcm,
+        Self::Dpmpp2m,
+        Self::Dpmpp2mKarras,
+        Self::Dpmpp2mSdeKarras,
+        Self::UniPc,
+        Self::Ddim,
+        Self::Kdpm2,
+    ];
+
     /// Accept canonical names and common UI or Diffusers spellings.
     pub fn parse(name: &str) -> Option<Self> {
         let key: String = name
             .chars()
-            .filter(|c| !matches!(c, '_' | '-') && !c.is_ascii_whitespace())
+            .filter(|c| !matches!(c, '_' | '-' | '\'' | '’') && !c.is_ascii_whitespace())
             .map(|c| if c == '+' { 'p' } else { c.to_ascii_lowercase() })
             .collect();
         Some(match key.as_str() {
@@ -49,9 +64,9 @@ impl Sampler {
             "eulera" | "eulerancestral" => Self::EulerAncestral,
             "eulertrailing" => Self::EulerTrailing,
             "euleratrailing" | "eulerancestraltrailing" => Self::EulerAncestralTrailing,
-            "dpms" | "dpmpp2m" | "dpmsolverpp2m" | "dpmsolvermultistepscheduler" => Self::Dpmpp2m,
+            "dpms" | "dpmpp" | "dpmsolverpp" | "dpmpp2m" | "dpmsolverpp2m" | "dpmsolvermultistepscheduler" => Self::Dpmpp2m,
             "dpmpp2mkarras" | "dpmsolverpp2mkarras" => Self::Dpmpp2mKarras,
-            "dpmpp2msdekarras" | "dpmsolverpp2msdekarras" => Self::Dpmpp2mSdeKarras,
+            "dpmpp2msdekarras" | "dpmsolverpp2msdekarras" | "spotsdpmpp2msdekarras" => Self::Dpmpp2mSdeKarras,
             "unipc" | "unipc2" | "unipcmultistepscheduler" => Self::UniPc,
             "ddim" | "ddimscheduler" => Self::Ddim,
             "kdpm2" | "dpm2" | "kdpm2discretescheduler" => Self::Kdpm2,
@@ -352,25 +367,17 @@ mod tests {
         assert_eq!(Sampler::parse("euler_trailing"), Some(Sampler::EulerTrailing));
         assert_eq!(Sampler::parse("euler_a_trailing"), Some(Sampler::EulerAncestralTrailing));
         assert_eq!(Sampler::parse("unknown"), None);
-        assert_eq!(Sampler::parse("DPMS"), Some(Sampler::Dpmpp2m));
+        for alias in ["DPMS", "DPM++", "dpmpp"] {
+            assert_eq!(Sampler::parse(alias), Some(Sampler::Dpmpp2m));
+        }
         assert_eq!(Sampler::parse("DPM++ 2M Karras"), Some(Sampler::Dpmpp2mKarras));
-        assert_eq!(Sampler::parse("DPM++2MSDEKarras"), Some(Sampler::Dpmpp2mSdeKarras));
+        for alias in ["DPM++2MSDEKarras", "Spot's DPM++2MSDEKarras", "spots_dpmpp_2m_sde_karras"] {
+            assert_eq!(Sampler::parse(alias), Some(Sampler::Dpmpp2mSdeKarras));
+        }
         assert_eq!(Sampler::parse("UniPC"), Some(Sampler::UniPc));
         assert_eq!(Sampler::parse("K-DPM-2"), Some(Sampler::Kdpm2));
-        for name in [
-            "euler",
-            "euler_a",
-            "euler_trailing",
-            "euler_a_trailing",
-            "lcm",
-            "dpmpp_2m",
-            "dpmpp_2m_karras",
-            "dpmpp_2m_sde_karras",
-            "unipc",
-            "ddim",
-            "kdpm2",
-        ] {
-            assert_eq!(Sampler::parse(name).unwrap().name(), name);
+        for &sampler in Sampler::ALL {
+            assert_eq!(Sampler::parse(sampler.name()), Some(sampler));
         }
     }
 
