@@ -45,12 +45,27 @@ async function smoke(page, url) {
   });
   const button = name => page.getByRole('button', { name, exact: true });
   await page.goto(url + '?mode=image');
+  // Oversized inputs are resized and encoded once into an immutable PNG.
+  const jpeg = await page.evaluate(() => {
+    const c = document.createElement('canvas');
+    c.width = 1536;
+    c.height = 960;
+    return c.toDataURL('image/jpeg').split(',')[1];
+  });
+  await page.locator('input[type=file]').first().setInputFiles({
+    name: 'large.jpg', mimeType: 'image/jpeg', buffer: Buffer.from(jpeg, 'base64'),
+  });
+  const resized = page.getByAltText('Input image, 1024×640');
+  const preview = await resized.getAttribute('src');
+  assert.match(preview, /^blob:/);
+  assert.equal(await resized.evaluate(async img => (await fetch(img.src)).headers.get('content-type')), 'image/png');
   await page.locator('input[type=file]').first().setInputFiles({
     name: 'input.png', mimeType: 'image/png', buffer: Buffer.from(source, 'base64'),
   });
   await page.getByLabel('Image description').fill('test');
   assert(await button('Edit').isDisabled());
   await button('Draw mask').click();
+  assert(await page.evaluate(url => fetch(url).then(() => false, () => true), preview), 'revoke replaced previews');
   const dialog = page.getByRole('dialog', { name: 'Paint a mask' });
   const layer = dialog.locator('canvas');
   const pixel = (x, y) => layer.evaluate((c, [x, y]) => c.getContext('2d').getImageData(x, y, 1, 1).data[3], [x, y]);
@@ -93,6 +108,8 @@ async function smoke(page, url) {
   const applied = page.getByAltText('Mask', { exact: true });
   await applied.waitFor();
   const urlBefore = await applied.getAttribute('src');
+  assert.match(urlBefore, /^blob:/);
+  const originalMask = Buffer.from(await applied.evaluate(async img => Array.from(new Uint8Array(await (await fetch(img.src)).arrayBuffer()))));
   const samples = await applied.evaluate(async img => {
     await img.decode();
     const c = document.createElement('canvas');
@@ -117,14 +134,16 @@ async function smoke(page, url) {
   await Promise.all([page.waitForResponse('**/v1/images/edits'), button('Edit').click()]);
   assert.equal(edits.length, 1);
   assert.equal(edits[0].get('mask').type, 'image/png');
-  assert.deepEqual(Buffer.from(await edits[0].get('mask').arrayBuffer()), Buffer.from(urlBefore.split(',')[1], 'base64'));
+  assert.deepEqual(Buffer.from(await edits[0].get('mask').arrayBuffer()), originalMask);
+  assert.deepEqual(Buffer.from(await edits[0].get('image').arrayBuffer()), Buffer.from(source, 'base64'));
   await button('Remove mask').click();
+  assert(await page.evaluate(url => fetch(url).then(() => false, () => true), urlBefore), 'revoke discarded previews');
   assert(await button('Edit').isDisabled());
   await page.getByLabel('Image description').fill('Keep my draft');
   await Promise.all([page.waitForResponse('**/v1/images/edits'), button('Run again').click()]);
   assert.equal(edits[1].get('prompt'), 'test');
   assert.equal(edits[1].get('seed'), edits[0].get('seed'));
-  assert.deepEqual(Buffer.from(await edits[1].get('mask').arrayBuffer()), Buffer.from(urlBefore.split(',')[1], 'base64'));
+  assert.deepEqual(Buffer.from(await edits[1].get('mask').arrayBuffer()), originalMask);
   assert.equal(await page.getByLabel('Image description').inputValue(), 'Keep my draft');
   assert.equal(await button('Remove mask').count(), 0);
   // Byte-identical batch members can have different seeds and positions.

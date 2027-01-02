@@ -767,7 +767,7 @@ async function smoke(page, url) {
   await button('Find objects').click();
   await page.getByRole('combobox', { name: 'Inpainting model' }).selectOption('sd');
   await button('Edit background').click();
-  const background = page.locator('img[alt="Mask"][src^="data:image/png"]');
+  const background = page.locator('img[alt="Mask"][src^="blob:"]');
   await background.waitFor();
   const pixel = await background.evaluate(async image => {
     await image.decode();

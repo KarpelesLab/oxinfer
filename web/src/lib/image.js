@@ -288,7 +288,7 @@ export async function imageFromJob(result, files, signal) {
     if (!linkExpired(v)) continue;
     const next = await files.lookup(v.file_id, signal);
     if (next.file_id !== v.file_id) throw new Error('The file ID changed while refreshing the image.');
-    images.set(i, { ...v, ...next });
+    images.set(i, { ...v, ...next, size: v.size });
   }
   return imageResult(images, layered, null, files, signal);
 }
@@ -302,7 +302,10 @@ async function imageResult(images, layered, seed, store, signal) {
     files.push({ ...file });
     return file.download_url;
   });
-  const size = await imageSize(urls[0]);
+  // Signed PNGs may be served with no-store. Decoding a second Image
+  // just to measure the first file can cost a full extra download.
+  const dimensions = files.length && /^([1-9]\d{0,4})x([1-9]\d{0,4})$/.exec(images.get(0).size);
+  const size = dimensions ? { width: Number(dimensions[1]), height: Number(dimensions[2]) } : await imageSize(urls[0]);
   signal.throwIfAborted();
   const item = (url, i) => ({ ...size, ...details(images.get(i), seed), url });
   if (layered) return { ...size, ...details(images.get(0), seed), layers: urls, files };

@@ -13,7 +13,7 @@ const props = defineProps({
   editable: Boolean,
   disabled: Boolean,
 });
-const emit = defineEmits(['use']);
+const emit = defineEmits(['use', 'unavailable']);
 const layout = defineModel('layout', { required: true });
 const visible = computed(() => layout.value.filter(layer => layer.show && layer.opacity));
 const busy = ref(false);
@@ -73,7 +73,7 @@ async function combine(save) {
     <div class="layers checker" :style="{ aspectRatio: entry.width + ' / ' + entry.height }">
       <img v-for="layer in layout" v-show="layer.show" :key="layer.id"
         :ref="el => el ? images.set(layer.id, el) : images.delete(layer.id)"
-        :src="entry.layers[layer.id]" :alt="'Layer ' + layer.id" :style="{ opacity: layer.opacity / 100 }" />
+        :src="entry.layers[layer.id]" @error="emit('unavailable')" :alt="'Layer ' + layer.id" :style="{ opacity: layer.opacity / 100 }" />
     </div>
     <p v-if="entry.caption" class="hint">Generated caption · {{ entry.caption }}</p>
     <p class="hint">Adjust the layers and save the visible ones together as a transparent PNG. Each original stays available below.</p>

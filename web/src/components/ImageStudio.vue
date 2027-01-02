@@ -12,7 +12,7 @@ import { cachedBytes, loadDiffusersFromFolder, loadDiffusersFromUrl, loadLoras, 
 import { validSeed as validImageSeed } from '../lib/seed.js';
 import { HttpImage, WasmImage, imageFeatures, imageSize, sizeFields, wasmImageOptions } from '../lib/image.js';
 import { store, modelsOf } from '../lib/native.js';
-import { expired, linkExpired } from '../lib/files.js';
+import { expired, linkExpired, releaseUrl } from '../lib/files.js';
 import { addImageResult, imageReplay, initialLayout, refreshImageLinks, resultFile } from '../lib/imageHistory.js';
 import CopyText from './CopyText.vue';
 import ImageOptions from './ImageOptions.vue';
@@ -148,6 +148,9 @@ function showResult(item) {
   if (item?.layers && !item.layout) item.layout = initialLayout(item.layers);
   if (item) renew(item);
 }
+function imageUnavailable() {
+  resultError.value = 'Could not display this image. Check your connection and whether its temporary file has expired.';
+}
 function showJob(entry) {
   const existing = recent.value.find(item => item.jobId === entry.jobId);
   if (!existing) recent.value = addImageResult(recent.value, { ...entry, id: ++serial });
@@ -262,7 +265,19 @@ if (props.native) {
       maskImg.value = null;
     }
   });
-  onBeforeUnmount(() => session.value?.stop());
+  // Native previews share the uploaded PNG's Blob. Release the display
+  // URL as soon as the input changes, keeping any replay Blob intact.
+  for (const item of [inputImg, maskImg]) {
+    watch(item, (after, before) => {
+      if (before?.url !== after?.url) releaseUrl(before?.url);
+    }, { flush: 'sync' });
+  }
+  onBeforeUnmount(() => {
+    session.value?.stop();
+    pending.image = pending.mask = null;
+    releaseUrl(inputImg.value?.url);
+    releaseUrl(maskImg.value?.url);
+  });
   watch(world, (mode, prev) => {
     if (mode || prev) {
       clearInput();
@@ -412,6 +427,10 @@ async function decodeImage(file, keepSize = false) {
   const k = retainSize ? 1 : Math.min(1, 1024 / Math.max(bmp.width, bmp.height));
   const w = Math.max(1, Math.round(bmp.width * k));
   const h = Math.max(1, Math.round(bmp.height * k));
+  if (props.native && k === 1 && file.type === 'image/png') {
+    bmp.close();
+    return { width: w, height: h, original: file };
+  }
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
@@ -419,9 +438,9 @@ async function decodeImage(file, keepSize = false) {
   ctx.drawImage(bmp, 0, 0, w, h);
   bmp.close();
   if (props.native) {
-    const url = c.toDataURL('image/png');
-    // Preserve original PNG bytes (including transparent pixels) if no resize was necessary.
-    return { width: w, height: h, url, original: k === 1 && file.type === 'image/png' ? file : null };
+    const png = await new Promise(resolve => c.toBlob(resolve, 'image/png'));
+    if (!png) throw new Error('Could not encode a PNG for this image.');
+    return { width: w, height: h, original: new File([png], 'image.png', { type: 'image/png' }) };
   }
   const rgba = ctx.getImageData(0, 0, w, h).data;
   const rgb = new Uint8Array(w * h * 3);
@@ -431,6 +450,12 @@ async function decodeImage(file, keepSize = false) {
     rgb[j + 2] = rgba[i + 2];
   }
   return { width: w, height: h, rgb, url: c.toDataURL('image/png') };
+}
+
+// Allocate only for accepted decodes. A slow or replaced file should
+// never leave an object URL behind.
+function preview(image) {
+  return image.original ? { ...image, url: URL.createObjectURL(image.original) } : image;
 }
 
 async function pick(e, isMask) {
@@ -452,8 +477,8 @@ async function receiveImage(file, mask) {
     const [image, area] = await Promise.all([decodeImage(file, true), decodeImage(mask, true)]);
     if (!current()) return;
     if (image.width !== area.width || image.height !== area.height) throw new Error('The selection and image dimensions differ.');
-    inputImg.value = image;
-    maskImg.value = area;
+    inputImg.value = preview(image);
+    maskImg.value = preview(area);
     references.value = [];
     error.value = '';
   } catch (e) {
@@ -474,7 +499,7 @@ async function selectImage(f, isMask, keepSize = false) {
     const target = isMask ? maskImg : inputImg;
     const img = await decodeImage(f, keepSize);
     if (current()) {
-      target.value = img;
+      target.value = preview(img);
       error.value = '';
     }
   } catch (err) {
@@ -952,9 +977,9 @@ onMounted(async () => {
         <canvas v-if="!native" v-show="result" ref="canvas" class="picture" :aria-label="result ? `Generated image: ${result.description}` : ''"></canvas>
         <template v-else-if="result?.url">
           <div class="comparison" :style="{ maxWidth: Math.min(768, result.width) + 'px' }">
-            <img :src="result.url" class="picture" :alt="result.description || 'Generated image'" />
+            <img :src="result.url" class="picture" @error="imageUnavailable" :alt="result.description || 'Generated image'" />
             <template v-if="comparing">
-              <img :src="comparing.url" class="reference checker" :alt="comparing.description || 'Comparison image'"
+              <img :src="comparing.url" class="reference checker" @error="imageUnavailable" :alt="comparing.description || 'Comparison image'"
                 :style="{ clipPath: 'inset(0 ' + (100 - split) + '% 0 0)' }" />
               <span class="divider" :style="{ left: split + '%' }"></span>
             </template>
@@ -967,7 +992,7 @@ onMounted(async () => {
           </div>
         </template>
         <ImageLayers v-else-if="result?.layers" :key="result.id" :entry="result" v-model:layout="result.layout"
-          :renew="renew" :check-download="checkDownload" :disabled="busy || reading" :editable="features.edit" @use="useInput" />
+          :renew="renew" :check-download="checkDownload" @unavailable="imageUnavailable" :disabled="busy || reading" :editable="features.edit" @use="useInput" />
         <p v-if="!result && !background && phase !== 'generating'" class="empty">
           <template v-if="phase !== 'ready'">{{ native ? 'Set up an image model, then describe a picture.' : 'Load an image model, then describe a picture.' }}</template>
           <template v-else-if="layered">Choose a picture, then press Separate layers.</template>
@@ -982,7 +1007,7 @@ onMounted(async () => {
         <div v-if="result?.batch" class="batch" role="group" aria-label="Image batch">
           <button v-for="(item, i) in result.batch" :key="i" type="button" class="quiet" :disabled="busy || reading"
             :aria-pressed="i === (result.batchIndex ?? 0)" :title="item.seed == null ? '' : 'Seed ' + item.seed" @click="selectBatch(i)">
-            <img :src="item.url" class="checker" loading="lazy" alt="" />
+            <img :src="item.url" class="checker" loading="lazy" @error="imageUnavailable" alt="" />
             Image {{ i + 1 }}
           </button>
         </div>

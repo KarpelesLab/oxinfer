@@ -8,14 +8,14 @@ async function smoke(page, base) {
   page.setDefaultTimeout(6000);
   const model = { id: 'sd', kind: 'image', loaded: true, source: 'sd1', capabilities: ['text-to-image', 'image-to-image'], lora_ids: ['ink'] };
   const models = [model, { ...model, id: 'other' }];
-  const errors = [], requests = [], refreshed = [], records = new Map();
+  const errors = [], requests = [], refreshed = [], downloads = [], records = new Map();
   const jobId = n => 'job_' + 'a'.repeat(32) + '_' + String(n).padStart(32, '0');
   const hook = 'https://example.org/notify?token=private';
   const file = n => ({
     file_id: 'file-' + n, download_url: '/v1/files/file-' + n + '/content?signature=download',
     status: 'ready', expires_at: Math.floor(Date.now() / 1000) + 300, content_type: 'image/png', bytes: png.length,
   });
-  const image = n => ({ ...file(n), seed_str: String(18446744073709551615n - BigInt(n)), node: 'worker', steps: 5, step_unit: 'denoising' });
+  const image = n => ({ ...file(n), size: '1x1', seed_str: String(18446744073709551615n - BigInt(n)), node: 'worker', steps: 5, step_unit: 'denoising' });
   function finish(n, ...data) {
     Object.assign(records.get(jobId(n)), { status: 'completed', result: { data } });
   }
@@ -27,7 +27,8 @@ async function smoke(page, base) {
     const auth = req.headers().authorization;
     if (searchParams.has('signature')) {
       if (auth || searchParams.get('signature') !== 'download') errors.push('unexpected signed request');
-      return route.fulfill({ contentType: 'image/png', body: png });
+      downloads.push(pathname);
+      return route.fulfill({ contentType: 'image/png', body: png, headers: { 'cache-control': 'no-store' } });
     }
     if (pathname === '/api/web/info') return send({ oxinfer: true, features: { files: true } });
     if (auth !== 'Bearer tester') errors.push('missing key on ' + pathname);
@@ -139,6 +140,7 @@ async function smoke(page, base) {
   await result(1).waitFor();
   await button('Show result').click();
   await result(2).waitFor();
+  assert.equal(downloads.filter(p => p === '/v1/files/file-2/content').length, 1, 'avoid a separate image size probe');
   await button('Forget from tab').click();
   assert(records.has(jobId(3)));
   await page.setViewportSize({ width: 340, height: 740 });

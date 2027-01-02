@@ -456,6 +456,10 @@ for (const cached of [null, 0, 9, 10, 11, -1, '4']) {
     const job = await imageFromJob({ data }, files, signal);
     assert.deepEqual(job.layers, ['/download/0', '/download/1']);
     assert.equal(job.seed, exact);
+    const sized = await imageFromJob({ data: [{ ...data[1], layers: 1, size: '768x576' }] }, files, signal);
+    assert.deepEqual([sized.width, sized.height], [768, 576]);
+    const invalid = await imageFromJob({ data: [{ ...data[1], layers: 1, size: '0x4096' }] }, files, signal);
+    assert.deepEqual([invalid.width, invalid.height], [64, 32]);
     await assert.rejects(imageFromJob({ data: [data[0], data[0]] }, files, signal), /sequence/);
     await assert.rejects(imageFromJob({ data: [data[0]] }, files, signal), /sequence/);
     await assert.rejects(imageFromJob({ data: [complete] }, files, signal), /sequence/);
