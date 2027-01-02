@@ -295,7 +295,9 @@ impl Capture {
         self.0.recv_timeout(Duration::from_secs(4)).unwrap().send(stream).unwrap();
     }
     pub(super) fn next(&self) -> Value {
-        let delivery = self.0.recv_timeout(Duration::from_secs(4)).unwrap();
+        // This also waits for any queued model load, remote inference and
+        // encoding. A debug test under load can spend seconds on each.
+        let delivery = self.0.recv_timeout(Duration::from_secs(30)).expect("no terminal callback");
         serde_json::from_slice(&delivery.body).unwrap()
     }
     pub(super) fn empty(&self) -> bool {

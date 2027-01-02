@@ -1,4 +1,4 @@
-//! Asynchronous image generation and edits. The accepting gateway owns the
+//! Asynchronous media processing. The accepting gateway owns the
 //! job. It routes one ordinary request and stores the result as references
 //! to temporary files. No bearer token is retained by the worker.
 use super::*;
@@ -8,6 +8,43 @@ use std::collections::VecDeque;
 const MAX_ACTIVE: usize = 8;
 const KEEP: usize = 64;
 const MAX_RESULT: usize = 512 << 10;
+
+/// Routes which can produce a bounded reference response. Video generation
+/// and background Responses have their own job stores and event types.
+pub(in crate::server) fn supported(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/images/generations"
+            | "/v1/images/edits"
+            | "/v1/images/world"
+            | "/v1/images/depth"
+            | "/v1/videos/depth"
+            | "/v1/images/segment"
+            | "/v1/audio/speech"
+            | "/v1/audio/isolations"
+    )
+}
+
+// Descriptors can be the whole result (WAV, GLB), a batch entry, or one
+// field of a JSON object (segmentation masks, depth and separated tracks).
+fn visit_files(v: &mut Value, f: &mut impl FnMut(&mut Value)) {
+    if v["file_id"].is_string() {
+        f(v);
+    }
+    match v {
+        Value::Array(items) => {
+            for item in items {
+                visit_files(item, f);
+            }
+        }
+        Value::Object(object) => {
+            for item in object.values_mut() {
+                visit_files(item, f);
+            }
+        }
+        _ => {}
+    }
+}
 
 pub(super) struct Options {
     callback: Option<callback::Ticket>,
@@ -24,12 +61,15 @@ impl Options {
         };
         if !requested {
             if callback.is_some() {
-                return Err(ApiError::bad("callback_url requires an asynchronous image job").param("callback_url"));
+                return Err(ApiError::bad("callback_url requires an asynchronous media job").param("callback_url"));
             }
             return Ok(None);
         }
         if !matches!(fields.get("stream"), None | Some(Value::Null | Value::Bool(false))) {
             return Err(ApiError::bad("poll asynchronous jobs instead of streaming").param("stream"));
+        }
+        if fields["stream_format"] == "sse" {
+            return Err(ApiError::bad("poll asynchronous jobs instead of streaming").param("stream_format"));
         }
         Ok(Some(Self { callback }))
     }
@@ -39,7 +79,10 @@ impl Options {
             return Ok(None);
         }
         let mut fields = json!({});
-        for p in parts.iter().filter(|p| control(&p.name) || p.name == "stream") {
+        for p in parts
+            .iter()
+            .filter(|p| control(&p.name) || matches!(p.name.as_str(), "stream" | "stream_format"))
+        {
             if fields.get(&p.name).is_some() || p.filename.is_some() {
                 return Err(ApiError::bad("expected a single text field for each job option"));
             }
@@ -87,7 +130,8 @@ impl State {
 pub(in crate::server) struct Job {
     id: String,
     owner: Owner,
-    model: String,
+    model: Option<String>,
+    endpoint: String,
     created: u64,
     state: Mutex<State>,
 }
@@ -114,13 +158,13 @@ impl Jobs {
             }
         }
         if active >= MAX_ACTIVE || mine >= MAX_ACTIVE / 2 {
-            return Err(ApiError::new(429, "too many active image jobs").code("jobs_busy"));
+            return Err(ApiError::new(429, "too many active media jobs").code("jobs_busy"));
         }
         if queue.len() >= KEEP {
             let i = queue
                 .iter()
                 .position(|j| j.state().finished.is_some())
-                .ok_or_else(|| ApiError::new(429, "image jobs full"))?;
+                .ok_or_else(|| ApiError::new(429, "media jobs full"))?;
             queue.remove(i);
         }
         queue.push_back(job.clone());
@@ -173,7 +217,7 @@ impl Job {
                 state.error = Some(if err.message.len() <= 4096 {
                     err.to_json()["error"].take()
                 } else {
-                    json!({"message":"Image generation failed"})
+                    json!({"message":"Media processing failed"})
                 });
             }
         }
@@ -182,7 +226,7 @@ impl Job {
 
     fn describe(&self, api: &Api) -> Value {
         let state = self.state();
-        let mut v = json!({"id":self.id,"object":"job","model":self.model,"created_at":self.created,
+        let mut v = json!({"id":self.id,"object":"job","model":self.model,"endpoint":self.endpoint,"created_at":self.created,
             "status":state.status(),"status_url":format!("/v1/jobs/{}",self.id)});
         if let Some(task) = &state.task {
             let p = task.snapshot();
@@ -201,20 +245,21 @@ impl Job {
         drop(state);
         // A job can outlive a short download signature. Refresh only
         // descriptors still held for this owner. Deletion stays final.
-        if let Some(items) = v.pointer_mut("/result/data").and_then(Value::as_array_mut) {
+        if let Some(result) = v.get_mut("result") {
             let mut files = api.files.entries();
-            for item in items {
-                if let Some(id) = item["file_id"].as_str() {
-                    if let Ok(entry) = files.lookup(id, Some(self.owner)) {
-                        let mut desc = api.files.describe(id, entry);
-                        item["download_url"] = desc["download_url"].take();
-                        item["url_expires_at"] = desc["url_expires_at"].take();
-                    } else {
-                        item["status"] = "unavailable".into();
-                        item.as_object_mut().unwrap().remove("download_url");
-                    }
+            visit_files(result, &mut |item| {
+                let id = item["file_id"].as_str().unwrap();
+                if let Ok(entry) = files.lookup(id, Some(self.owner)) {
+                    let mut desc = api.files.describe(id, entry);
+                    item["download_url"] = desc["download_url"].take();
+                    item["url_expires_at"] = desc["url_expires_at"].take();
+                } else {
+                    item["status"] = "unavailable".into();
+                    let object = item.as_object_mut().unwrap();
+                    object.remove("download_url");
+                    object.remove("url_expires_at");
                 }
-            }
+            });
         }
         v
     }
@@ -230,16 +275,30 @@ fn run(api: &Arc<Api>, job: &Job, req: &ApiRequest, path: &str, images: ImageInp
         files: Some(Batch::new(api, job.owner)),
     };
     let output = api.plan_and_run(&mut inference, path, user, Some(job))?;
-    let complete = || ApiError::new(502, "a background job needs a complete image response");
+    let complete = || ApiError::new(502, "a background job needs a complete media response");
     let batch = inference.files.take().ok_or_else(complete)?;
     let mut result = None;
     let out = batch.respond_checked(path, &req.body, output, |response, ids| {
         if response.body.len() > MAX_RESULT {
-            return Err(ApiError::new(413, "image result metadata exceeds the job limit"));
+            return Err(ApiError::new(413, "media result metadata exceeds the job limit"));
         }
-        let value: Value = serde_json::from_slice(&response.body).map_err(|_| complete())?;
-        let items = value["data"].as_array().ok_or_else(complete)?;
-        if items.len() != ids.len() || items.is_empty() || items.iter().zip(ids).any(|(item, id)| item["file_id"] != *id) {
+        let mut value: Value = serde_json::from_slice(&response.body).map_err(|_| complete())?;
+        // Accept only files created by this batch. Never persist a worker's
+        // arbitrary file reference and later sign it on the gateway.
+        let mut pending: std::collections::HashSet<_> = ids.iter().map(String::as_str).collect();
+        let mut valid = true;
+        visit_files(&mut value, &mut |item| {
+            valid &= pending.remove(item["file_id"].as_str().unwrap());
+        });
+        let generation = matches!(path, "/v1/images/generations" | "/v1/images/edits");
+        if !valid
+            || !pending.is_empty()
+            || (generation
+                && (ids.is_empty()
+                    || !value["data"]
+                        .as_array()
+                        .is_some_and(|a| a.len() == ids.len() && a.iter().all(|item| item["file_id"].is_string()))))
+        {
             return Err(complete());
         }
         if job.state().cancelled {
@@ -254,7 +313,7 @@ fn run(api: &Arc<Api>, job: &Job, req: &ApiRequest, path: &str, images: ImageInp
         let value: Value = serde_json::from_slice(&r.body).unwrap_or_default();
         return Err(ApiError::new(
             r.status,
-            value["error"]["message"].as_str().unwrap_or("image generation failed"),
+            value["error"]["message"].as_str().unwrap_or("media processing failed"),
         ));
     }
     result.ok_or_else(complete)
@@ -272,31 +331,35 @@ pub(super) fn start(
     // Authentication and upload resolution ran on the submitting request.
     // Keep user keys on the same no-download path in the new thread.
     req.authorization = None;
-    let model = requested_model(&req).ok_or_else(|| ApiError::bad("model is required").param("model"))?;
-    if model.len() > 4096 {
+    let model = requested_model(&req);
+    // A panorama with its own depth map needs no model.
+    if model.is_none() && path != "/v1/images/world" {
+        return Err(ApiError::bad("model is required").param("model"));
+    }
+    if model.as_ref().is_some_and(|m| m.len() > 4096) {
         return Err(ApiError::bad("model name is too long").param("model"));
     }
     let job = Arc::new(Job {
         id: format!("job_{}", random_id()),
         owner,
         model,
+        endpoint: path.to_string(),
         created: now(),
         state: Default::default(),
     });
     let created = job.describe(api);
     api.files.jobs.add(&job)?;
-    let path = path.to_string();
     let (server, active) = (api.clone(), job.clone());
     std::thread::Builder::new()
-        .name("oxinfer-image-job".into())
+        .name("oxinfer-media-job".into())
         .spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                keys::no_fetch_if(user, || run(&server, &active, &req, &path, images, user))
+                keys::no_fetch_if(user, || run(&server, &active, &req, &active.endpoint, images, user))
             }))
             .unwrap_or_else(|e| Err(panic_error(e)));
             let status = active.finish(result.map_err(|e| {
                 if user && keys::stopped_fetch(&e) {
-                    keys::not_available(&active.model, &e.message)
+                    keys::not_available(active.model.as_deref().unwrap_or_default(), &e.message)
                 } else {
                     e
                 }

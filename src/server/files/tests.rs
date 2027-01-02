@@ -537,6 +537,25 @@ fn uploaded_sam_image_returns_downloadable_masks() {
     input["file_mode"] = json!("reference");
     let files = masks(&input);
     assert_eq!(files["instances"].as_array().unwrap().len(), 2);
+    let capture = api.callbacks.capture();
+    input["callback_url"] = "https://hooks.example/segment".into();
+    for format in ["json", "boxes"] {
+        input["response_format"] = format.into();
+        let queued = json(call(&api, "POST", "/v1/images/segment", "boot", input.to_string().as_bytes(), 202));
+        let event = capture.next();
+        let done = json(call(&api, "GET", queued["status_url"].as_str().unwrap(), "boot", b"", 200));
+        assert_eq!(event["event"], "job.completed", "{done}");
+        assert_eq!(done["endpoint"], "/v1/images/segment");
+        assert_eq!(done["result"]["instances"].as_array().unwrap().len(), 2);
+        let item = &done["result"]["instances"][0];
+        if format == "boxes" {
+            assert!(item.get("mask").is_none());
+        } else {
+            let signed = item["mask"]["download_url"].as_str().unwrap();
+            let bytes = call(&api, "GET", signed, "", b"", 200).body;
+            assert_eq!(crate::b64::encode(&bytes), inline["instances"][0]["mask"]);
+        }
+    }
     for i in 0..2 {
         let mask = &files["instances"][i]["mask"];
         let bytes = call(&api, "GET", mask["download_url"].as_str().unwrap(), "", b"", 200).body;

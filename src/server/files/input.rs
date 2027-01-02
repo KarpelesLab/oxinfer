@@ -474,8 +474,9 @@ pub(super) fn prepare(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult
     let mut replacement = None;
     // Don't parse or copy ordinary inference traffic just to look for IDs.
     let may_contain = |needle: &[u8]| memchr::memmem::find(&req.body, needle).is_some();
-    let job_fields =
-        image && req.method.eq_ignore_ascii_case("POST") && (may_contain(b"async") || may_contain(b"callback_") || may_contain(b"\\u"));
+    let job_fields = jobs::supported(path)
+        && req.method.eq_ignore_ascii_case("POST")
+        && (may_contain(b"async") || may_contain(b"callback_") || may_contain(b"\\u"));
     if !req.body.is_empty()
         && (job_fields || may_contain(b"file-") || may_contain(b"file_mode") || may_contain(b"file_id") || may_contain(b"\\u"))
     {

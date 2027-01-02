@@ -334,6 +334,8 @@ impl Batch {
             let mut v = serde_json::from_slice(&r.body).map_err(|_| malformed())?;
             self.transform(path, &mut v)?;
             if self.unpublished.is_empty() {
+                // A segmentation with no matches still produced a valid result.
+                check(&r, &[])?;
                 return Ok(Output::Full(r));
             }
             v

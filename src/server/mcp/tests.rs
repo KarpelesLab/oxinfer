@@ -1265,6 +1265,28 @@ fn world_export_with_uploaded_depth_needs_no_checkpoint() {
         .handle(&ApiRequest::new("GET", desc["download_url"].as_str().unwrap(), None, vec![]))
         .collect();
     assert!(data.body.starts_with(b"glTF"));
+    let capture = api.callbacks.capture();
+    let params =
+        json!({"name":"oxinfer_world","arguments":{"image":image,"depth_map":depth,"callback_url":"https://hooks.example/panorama"}});
+    let reply = rpc(&api, "tools/call", params, "boot");
+    let job = &reply["result"]["structuredContent"];
+    assert_eq!(job["status"], "queued", "{reply}");
+    assert!(job["model"].is_null());
+    assert_eq!(job["endpoint"], "/v1/images/world");
+    let event = capture.next();
+    assert_eq!(event["event"], "job.completed", "{event}");
+    let poll = rpc(
+        &api,
+        "tools/call",
+        json!({"name":"oxinfer_media_job","arguments":{"id":event["id"]}}),
+        "boot",
+    );
+    let file = &poll["result"]["structuredContent"]["result"];
+    assert_eq!(file["filename"], "output.glb", "{poll}");
+    let glb = api
+        .handle(&ApiRequest::new("GET", file["download_url"].as_str().unwrap(), None, vec![]))
+        .collect();
+    assert!(glb.body == data.body);
 }
 
 #[test]
@@ -1390,6 +1412,18 @@ fn zonos_small_shares_one_local_speech_model_across_mcp_and_http() {
     ] {
         assert!(properties("oxinfer_speech")[field].is_object(), "{field}");
     }
+    for name in [
+        "oxinfer_generate_image",
+        "oxinfer_edit_image",
+        "oxinfer_world",
+        "oxinfer_segment",
+        "oxinfer_depth",
+        "oxinfer_speech",
+        "oxinfer_isolate_audio",
+    ] {
+        assert_eq!(properties(name)["async"]["type"], "boolean", "{name}");
+        assert_eq!(properties(name)["callback_url"]["type"], "string");
+    }
     assert!(properties("oxinfer_translate")["target_language"].is_object());
     assert!(properties("oxinfer_chat")["caption"].is_object());
     let inspect = || {
@@ -1428,6 +1462,22 @@ fn zonos_small_shares_one_local_speech_model_across_mcp_and_http() {
         let audio = crate::tts::read_wav(&crate::b64::decode(block["data"].as_str().unwrap()).unwrap()).unwrap();
         assert_eq!(audio.sample_rate, 44100);
         assert!(!audio.samples.is_empty());
+        let capture = api.callbacks.capture();
+        let speech = call(
+            "oxinfer_speech",
+            json!({"model":"voice","input":"hello","instructions":"warm","max_frames":2,"seed":37,"async":true,"callback_url":"https://hooks.example/speech"}),
+        );
+        let job = &speech["structuredContent"];
+        assert_eq!(job["status"], "queued", "{speech}");
+        let event = capture.next();
+        assert_eq!(event["id"], job["id"]);
+        let poll = call("oxinfer_media_job", json!({"id":job["id"]}));
+        let file = &poll["structuredContent"]["result"];
+        assert_eq!(file["content_type"], "audio/wav", "{poll}");
+        let wav = api
+            .handle(&ApiRequest::new("GET", file["download_url"].as_str().unwrap(), None, vec![]))
+            .collect();
+        assert_eq!(crate::b64::encode(&wav.body), block["data"]);
         let chat = call("oxinfer_chat", json!({"model":"voice","prompt":"hi","max_tokens":2}));
         assert_eq!(chat["structuredContent"]["usage"]["prompt_tokens"], 7);
         let body = json!({"model":"voice","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hi"},{"role":"user","content":"next"}],"max_tokens":2,"stream":true,"stream_options":{"include_usage":true}});

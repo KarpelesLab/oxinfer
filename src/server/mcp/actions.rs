@@ -24,11 +24,11 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
     let mut inference = |name: &str, desc: &str, mut props: Value, required: &[&str]| {
         props["model"] = json!({"type":"string","minLength":1,"description":"Served model ID."});
         props["params"] = json!({"type":"object","description":"Additional native API body fields. Omit streaming options. Do not repeat fields supplied above."});
-        let image_job = has_files && matches!(name, "generate_image" | "edit_image");
-        if image_job {
-            props["async"] = json!({"type":"boolean","description":"Return a job ID immediately. Use oxinfer_image_job to check progress and get file IDs when complete. Omit file_mode or use reference."});
+        let media_job = has_files && inference_path(name).is_some_and(super::super::files::jobs::supported);
+        if media_job {
+            props["async"] = json!({"type":"boolean","description":"Return a job ID immediately. Use oxinfer_media_job to check progress and get file IDs when complete. Omit file_mode or use reference."});
         }
-        if image_job || matches!(name, "responses" | "generate_video") {
+        if media_job || matches!(name, "responses" | "generate_video") {
             props["callback_url"] = json!({"type":"string","format":"uri","maxLength":2048,"pattern":"^https://","description":"Optional HTTPS endpoint for one POST with job id, terminal status and relative result paths. Only use a receiver the user requests. For Responses set background=true. No prompts, media or API keys are sent."});
         }
         if matches!(name, "chat" | "messages" | "responses" | "count_tokens") {
@@ -314,18 +314,18 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
     if has_files {
         for (name, desc, read_only) in [
             (
-                "oxinfer_image_job",
-                "Read the status and result of a background image generation or edit by job ID. Completed result.data contains temporary file IDs and download URLs.",
+                "oxinfer_media_job",
+                "Read a background media job by ID. On completion result contains metadata and temporary file IDs with signed download URLs.",
                 true,
             ),
             (
-                "oxinfer_cancel_image_job",
-                "Stop a background image job under the same credentials.",
+                "oxinfer_cancel_media_job",
+                "Stop a background media job under the same credentials.",
                 false,
             ),
             (
-                "oxinfer_delete_image_job",
-                "Remove a finished image job record. Its temporary files have independent lifetimes.",
+                "oxinfer_delete_media_job",
+                "Remove a finished media job record. Its temporary files have independent lifetimes.",
                 false,
             ),
         ] {
@@ -636,9 +636,9 @@ fn lookup(name: &str, args: &Value) -> Result<(&'static str, String), String> {
             Some("content") => query(format!("/v1/videos/{}/content", video()?), args, &["variant", "file_mode"])?,
             _ => return Err("video action must be list, get or content".into()),
         },
-        "image_job" => format!("/v1/jobs/{}", job()?),
-        "cancel_image_job" => return Ok(("POST", format!("/v1/jobs/{}/cancel", job()?))),
-        "delete_image_job" => return Ok(("DELETE", format!("/v1/jobs/{}", job()?))),
+        "media_job" => format!("/v1/jobs/{}", job()?),
+        "cancel_media_job" => return Ok(("POST", format!("/v1/jobs/{}/cancel", job()?))),
+        "delete_media_job" => return Ok(("DELETE", format!("/v1/jobs/{}", job()?))),
         "stored_response" => {
             let path = format!("/v1/responses/{}", response()?);
             match args.get("action") {
@@ -665,9 +665,9 @@ pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value>
         name,
         "voices"
             | "video_jobs"
-            | "image_job"
-            | "cancel_image_job"
-            | "delete_image_job"
+            | "media_job"
+            | "cancel_media_job"
+            | "delete_media_job"
             | "stored_response"
             | "cancel_response"
             | "delete_response"

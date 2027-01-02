@@ -504,16 +504,19 @@ are returned even if the server cannot retain the image.
 
 ### Background jobs
 
-With temporary files enabled, set `async` to true on
-`oxinfer_generate_image` or `oxinfer_edit_image` to get a job ID immediately.
-Call `oxinfer_image_job` with that `id` on the same server to see progress.
-On completion, use `result.data[].file_id` in the next call. Keep signed
-download URLs private. Use `oxinfer_cancel_image_job` to stop generation
-and `oxinfer_delete_image_job` to remove a finished record. Both take `id`.
+With temporary files enabled, set `async` to true to get a job ID immediately.
+Supported tools include `oxinfer_generate_image`, `oxinfer_edit_image`,
+`oxinfer_segment`, `oxinfer_depth`, `oxinfer_world`, `oxinfer_speech` and
+`oxinfer_isolate_audio`.
+Call `oxinfer_media_job` with that `id` on the same server to see progress.
+On completion, reuse the [file IDs in the result](server.md#background-media-jobs)
+in the next call. Keep signed
+download URLs private. Use `oxinfer_cancel_media_job` to stop generation
+and `oxinfer_delete_media_job` to remove a finished record. Both take `id`.
 Output files expire separately.
 
 When the user supplies a receiver, pass its HTTPS address as `callback_url`
-to either image tool, to `oxinfer_generate_video` or to `oxinfer_responses`
+to any of these tools, to `oxinfer_generate_video` or to `oxinfer_responses`
 with `background: true`.
 The [callback](server.md#https-job-callbacks) sends the terminal status,
 job ID and relative result paths. Keep credentials out of tool arguments.
