@@ -4370,7 +4370,7 @@ struct MmaQuant {
 // copied while the warps use the other. Each warp handles one block
 // from each of four superblocks. Its four partial sums stay separate
 // across the width of the matrix, preserving the original reduction.
-template <int K, int GROUPS, bool PLANES = false>
+template <int K, int GROUPS, bool PLANES = false, bool TAIL = false>
 __device__ __forceinline__ void mvqm(const W& w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys,
                                        u32 mode, u32 bx, u32 nt, u64 qs = 0, u64 ds = 0) {
     constexpr u32 SB = mv_sb<K>(), RB = 4 * SB;
@@ -4380,7 +4380,6 @@ __device__ __forceinline__ void mvqm(const W& w, const u8* xq, const float2* xd,
     // Glimmer's 6,656 and 19,968 columns end in a half tile. Skip the
     // other two superblocks in both the copy and the multiply. Those
     // lanes keep their earlier sums, matching the shorter lane loops.
-    constexpr bool TAIL = !PLANES && GROUPS == 4;
     u32 tiles = TAIL ? (nb + 31) / 32 : nb / 32;
     float a[GROUPS][4][4] = {};
     static_assert(GROUPS * 1024 * sizeof(float) <= sizeof(sm));
@@ -4443,28 +4442,28 @@ __device__ __forceinline__ void mvqm(const W& w, const u8* xq, const float2* xd,
     mma_rows_finish<!PLANES>(w, y, n_out, ys, mode, row, nt, a, (float*)sm);
 }
 
-template <int K, int GROUPS, bool PLANES = false>
+template <int K, int GROUPS, bool PLANES = false, bool TAIL = false>
 __device__ __forceinline__ void mvqm3(const W& w0, const W& w1, const W& w2, const u8* xq, const float2* xd, float* y0, float* y1,
                                        float* y2, u32 n_in, u32 n0, u32 n1, u32 n2, u32 ys0, u32 ys1, u32 ys2, u32 nt,
                                        u64 qs = 0, u64 ds = 0) {
     u32 b0 = (n0 + 15) / 16, b1 = (n1 + 15) / 16, b = blockIdx.x;
     if (b < b0)
-        mvqm<K, GROUPS, PLANES>(w0, xq, xd, y0, n_in, n0, ys0, 0, b, nt, qs, ds);
+        mvqm<K, GROUPS, PLANES, TAIL>(w0, xq, xd, y0, n_in, n0, ys0, 0, b, nt, qs, ds);
     else if (b < b0 + b1)
-        mvqm<K, GROUPS, PLANES>(w1, xq, xd, y1, n_in, n1, ys1, 0, b - b0, nt, qs, ds);
+        mvqm<K, GROUPS, PLANES, TAIL>(w1, xq, xd, y1, n_in, n1, ys1, 0, b - b0, nt, qs, ds);
     else
-        mvqm<K, GROUPS, PLANES>(w2, xq, xd, y2, n_in, n2, ys2, 0, b - b0 - b1, nt, qs, ds);
+        mvqm<K, GROUPS, PLANES, TAIL>(w2, xq, xd, y2, n_in, n2, ys2, 0, b - b0 - b1, nt, qs, ds);
 }
 
-#define WIDE_MMA_ROWS(K, T) \
-extern "C" __global__ void __launch_bounds__(256) \
+#define WIDE_MMA_ROWS(K, T, G, TAIL, BLOCKS) \
+extern "C" __global__ void __launch_bounds__(256, BLOCKS) \
     mvqm##T##_##K(W w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 mode, u32 nt) { \
-    mvqm<K, T / 8>(w, xq, xd, y, n_in, n_out, ys, mode, blockIdx.x, nt); \
+    mvqm<K, G, false, TAIL>(w, xq, xd, y, n_in, n_out, ys, mode, blockIdx.x, nt); \
 } \
-extern "C" __global__ void __launch_bounds__(256) \
+extern "C" __global__ void __launch_bounds__(256, BLOCKS) \
     mvq3m##T##_##K(W w0, W w1, W w2, const u8* xq, const float2* xd, float* y0, float* y1, float* y2, \
                u32 n_in, u32 n0, u32 n1, u32 n2, u32 ys0, u32 ys1, u32 ys2, u32 nt) { \
-    mvqm3<K, T / 8>(w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, ys0, ys1, ys2, nt); \
+    mvqm3<K, G, false, TAIL>(w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, ys0, ys1, ys2, nt); \
 }
 #define WIDE_MMA_PLANES(K, T, G) \
 extern "C" __global__ void __launch_bounds__(256) \
@@ -4477,13 +4476,20 @@ extern "C" __global__ void __launch_bounds__(256) \
                u32 n_in, u32 n0, u32 n1, u32 n2, u32 ys0, u32 ys1, u32 ys2, u32 np, u64 qs, u64 ds, u32 nt) { \
     mvqm3<K, G, true>(w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, ys0, ys1, ys2, nt, qs, ds); \
 }
-#define WIDE_MMA(K) WIDE_MMA_ROWS(K, 16) WIDE_MMA_ROWS(K, 32) \
+// From 17 through 24 rows, three groups avoid computing a whole
+// unused group and free registers for a second block on Q4_K and
+// IQ4_XS. Keep the aligned 32-row loop free of tail checks.
+#define WIDE_MMA_LARGE(K, BLOCKS) \
+    WIDE_MMA_ROWS(K, 24, 3, true, BLOCKS) \
+    WIDE_MMA_ROWS(K, 32, 4, false, 1) \
+    WIDE_MMA_ROWS(K, 32h, 4, true, 1)
+#define WIDE_MMA(K, BLOCKS) WIDE_MMA_ROWS(K, 16, 2, false, 1) WIDE_MMA_LARGE(K, BLOCKS) \
     WIDE_MMA_PLANES(K, , 1) WIDE_MMA_PLANES(K, 16, 2) WIDE_MMA_PLANES(K, 32, 4)
 #ifdef HAS_8
-WIDE_MMA_ROWS(8, 32)
+WIDE_MMA_LARGE(8, 1)
 #endif
 #else
-#define WIDE_MMA(K)
+#define WIDE_MMA(K, BLOCKS)
 #endif
 
 #if __CUDA_ARCH__ == 1210 && defined(HAS_8) && defined(GGML_ONLY)
@@ -5406,14 +5412,14 @@ WIDE_SINGLE_PLANE(11)
 KERNELS(12)
 GB10_PAIR(12, false, 1)
 WIDE_SINGLE_PLANE(12)
-WIDE_MMA(12)
+WIDE_MMA(12, 2)
 #endif
 #ifdef HAS_13
 KERNELS(13)
 GB10_PAIR(13, true, 1)
 GB10_DOWN(13)
 WIDE_SINGLE_PLANE(13)
-WIDE_MMA(13)
+WIDE_MMA(13, 1)
 #endif
 #ifdef HAS_14
 KERNELS(14)
@@ -5462,7 +5468,7 @@ WIDE_SINGLE_PLANE(22)
 KERNELS(23)
 GB10_PAIR(23, false, 1)
 WIDE_SINGLE_PLANE(23)
-WIDE_MMA(23)
+WIDE_MMA(23, 2)
 #endif
 #ifdef HAS_29
 KERNELS(29)

@@ -1676,11 +1676,12 @@ struct GgKernels {
     pub(crate) mvqt16: *mut c_void,
     pub(crate) mvqpt16: *mut c_void,
     pub(crate) mvq3t16: *mut c_void,
-    /// Single-plane tensor-core sweeps for Q4_K, Q5_K, IQ4_XS and Q8_0 (32 rows only).
-    mvqm16: *mut c_void,
-    mvq3m16: *mut c_void,
-    mvqm32: *mut c_void,
-    mvq3m32: *mut c_void,
+    /// Single-plane tensor-core sweeps for Q4_K, Q5_K, IQ4_XS and Q8_0
+    /// (from 17 rows). Each pair holds the single and triple projection.
+    mvqm16: [*mut c_void; 2],
+    mvqm24: [*mut c_void; 2],
+    mvqm32: [*mut c_void; 2],
+    mvqm32_half: [*mut c_void; 2],
     mvqm_min: u32,
     pub(crate) dq8_x: *mut c_void,
     /// `dq8_t`: `dq8_x` that also sets a flag when a value is not finite (the int8 GEMM's
@@ -1763,22 +1764,23 @@ struct GgKernels {
 }
 
 impl GgKernels {
-    /// Four superblocks per tile. The 32-row kernels can also finish
-    /// with two. Short rows and unaligned weights keep the dp4a sweep.
+    /// Four superblocks per tile. The 24-row and 32-row kernels can
+    /// also finish with two. Short rows and unaligned weights keep dp4a.
     fn single_plane_mma(&self, nt: u32, n_in: u32, weights: &[Wg]) -> Option<*mut c_void> {
-        let f = match (weights.len(), nt) {
-            (3, 17..=32) => self.mvq3m32,
-            (3, _) => self.mvq3m16,
-            (_, 17..=32) => self.mvqm32,
-            (2, ..=15) => return None,
-            _ => self.mvqm16,
+        if !(self.mvqm_min..=32).contains(&nt) || n_in < 1024 || !n_in.is_multiple_of(512) {
+            return None;
+        }
+        let whole = n_in.is_multiple_of(1024);
+        let pair = match nt {
+            ..=15 if weights.len() == 2 => return None,
+            ..=16 if !whole => return None,
+            ..=16 => self.mvqm16,
+            17..=24 => self.mvqm24,
+            _ if whole => self.mvqm32,
+            _ => self.mvqm32_half,
         };
-        (!f.is_null()
-            && (self.mvqm_min..=32).contains(&nt)
-            && n_in >= 1024
-            && n_in.is_multiple_of(if nt > 16 { 512 } else { 1024 })
-            && weights.iter().all(|w| (w.q | w.rb) & 15 == 0))
-        .then_some(f)
+        let f = pair[usize::from(weights.len() == 3)];
+        (!f.is_null() && weights.iter().all(|w| (w.q | w.rb) & 15 == 0)).then_some(f)
     }
 
     /// A GB10 tile copies 32 blocks of each row in aligned pieces of 16 bytes.
@@ -3180,11 +3182,11 @@ impl CudaBackend {
                         _ => 0,
                     }
                 };
-                let wide_mma = |kernel: &str, t| {
+                let wide_mma = |suffix: &str, t| {
                     if (1..=t).contains(&mvqm_min) {
-                        wide(kernel)
+                        [wide(&format!("mvqm{suffix}")), wide(&format!("mvq3m{suffix}"))]
                     } else {
-                        std::ptr::null_mut()
+                        [std::ptr::null_mut(); 2]
                     }
                 };
                 let gb10 = self.sm == (12, 1) && self.integrated;
@@ -3277,10 +3279,10 @@ impl CudaBackend {
                     mvqt16: wide("mvqt16"),
                     mvqpt16: wide("mvqpt16"),
                     mvq3t16: wide("mvq3t16"),
-                    mvqm16: wide_mma("mvqm16", 16),
-                    mvq3m16: wide_mma("mvq3m16", 16),
-                    mvqm32: wide_mma("mvqm32", 32),
-                    mvq3m32: wide_mma("mvq3m32", 32),
+                    mvqm16: wide_mma("16", 16),
+                    mvqm24: wide_mma("24", 24),
+                    mvqm32: wide_mma("32", 32),
+                    mvqm32_half: wide_mma("32h", 32),
                     mvqm_min,
                     dq8_x: get("dq8_x".to_string())?,
                     dq8_t: get("dq8_t".to_string()).unwrap_or(std::ptr::null_mut()),
