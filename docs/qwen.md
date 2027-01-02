@@ -62,7 +62,12 @@ oxinfer --model pewdsiepie/Ajax-9B-GPTQ-Int4 --image photo.png --prompt 'Describ
 oxinfer serve --model Ajax=pewdsiepie/Ajax-9B-GGUF:Q8_0
 ```
 
-Search for `Ajax-9B` in the web catalog or call `oxinfer_catalog` with
+In **Models → Catalog**, expand **Ajax-9B** to compare the six editions
+and see which one fits your machine. In version 0.2.2, choose **All**
+or **Vision**, search for `Ajax-9B`, then expand **Qwen3.5-9B** and
+look under **Derivatives** for **Ajax by PewDiePie**.
+
+With MCP, call `oxinfer_catalog` with
 `{"query":"Ajax-9B","capabilities":["tools","image-input"]}`. Use
 `oxinfer_models` with `{"query":"Ajax","compact":true}` to see available
 IDs and which nodes have a copy. In the server example, use `Ajax` as

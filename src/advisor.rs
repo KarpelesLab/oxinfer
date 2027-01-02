@@ -605,38 +605,40 @@ pub const CATALOG: &[Model] = &[
         .speed(5.11, 40)
         .note("a Granite 4.2 8B fine-tune that reasons at length (--think)"),
     Model::new("Qwen/Qwen3.5-9B", Kind::Chat, 9.0, 19.3, QWEN_VL).speed(15.87, 32),
+    // The required agent adapter changes the chat model. Give Ajax its own
+    // hardware recommendation across the six bundle formats.
     Model::new(crate::ajax::BASE, Kind::Chat, 9.0, 19.67, QWEN_VL)
-        .family("Qwen3.5-9B")
+        .family("Ajax-9B")
         .speed(16.22, 32)
-        .note("Ajax-9B by PewDiePie. Automatically loads the bundled rank-32 agent adapter. Trained for Odysseus tools. Ajax Router is available separately."),
+        .note("Ajax-9B by PewDiePie, based on Qwen3.5-9B. Automatically loads the bundled rank-32 agent adapter. Trained for Odysseus tools. Ajax Router is available separately."),
     Model::new("pewdsiepie/Ajax-9B-GGUF:Q4_K_M", Kind::Chat, 9.0, 7.04, QWEN_VL)
-        .family("Qwen3.5-9B")
+        .family("Ajax-9B")
         .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
         .speed(5.39, 32)
-        .note("Ajax-9B by PewDiePie. Includes the required F32 adapter and optional vision projector. Trained for Odysseus tools."),
+        .note("Ajax-9B by PewDiePie, based on Qwen3.5-9B. Includes the required F32 adapter and optional vision projector. Trained for Odysseus tools."),
     Model::new("pewdsiepie/Ajax-9B-GGUF:Q8_0", Kind::Chat, 9.0, 11.05, QWEN_VL)
-        .family("Qwen3.5-9B")
+        .family("Ajax-9B")
         .fixed(Format::GgufQ8, "GGUF Q8_0")
         .speed(8.78, 32)
-        .note("Ajax-9B by PewDiePie. Includes the required F32 adapter and optional vision projector. Trained for Odysseus tools."),
+        .note("Ajax-9B by PewDiePie, based on Qwen3.5-9B. Includes the required F32 adapter and optional vision projector. Trained for Odysseus tools."),
     Model::new(crate::ajax::MLX4, Kind::Chat, 9.0, 8.40, QWEN_VL)
-        .family("Qwen3.5-9B")
+        .family("Ajax-9B")
         .fixed(Format::Q4, "MLX 4-bit")
         .memory(14.69)
         .speed(9.71, 32)
-        .note("Ajax-9B by PewDiePie. Mixed 4/8-bit MLX with the bundled Odysseus agent adapter. Uses packed 8-bit projections on M1–M3 by default, otherwise expands them to BF16."),
+        .note("Ajax-9B by PewDiePie, based on Qwen3.5-9B. Mixed 4/8-bit MLX with the bundled Odysseus agent adapter. Uses packed 8-bit projections on M1–M3 by default, otherwise expands them to BF16."),
     Model::new(crate::ajax::MLX8, Kind::Chat, 9.0, 11.28, QWEN_VL)
-        .family("Qwen3.5-9B")
+        .family("Ajax-9B")
         .fixed(Format::Q8, "MLX 8-bit")
         .memory(20.81)
         .speed(16.22, 32)
-        .note("Ajax-9B by PewDiePie. MLX with the bundled Odysseus agent adapter. Uses packed 8-bit projections on M1–M3 by default, otherwise expands them to BF16."),
+        .note("Ajax-9B by PewDiePie, based on Qwen3.5-9B. MLX with the bundled Odysseus agent adapter. Uses packed 8-bit projections on M1–M3 by default, otherwise expands them to BF16."),
     Model::new(crate::ajax::GPTQ, Kind::Chat, 9.0, 12.26, QWEN_VL)
-        .family("Qwen3.5-9B")
+        .family("Ajax-9B")
         .fixed(Format::Q4, "GPTQ Int4")
         .memory(15.50)
         .speed(9.05, 32)
-        .note("Ajax-9B by PewDiePie. The author's recommended NVIDIA release. Mixed GPTQ Int4 and BF16 with the bundled Odysseus agent adapter."),
+        .note("Ajax-9B by PewDiePie, based on Qwen3.5-9B. The author's recommended NVIDIA release. Mixed GPTQ Int4 and BF16 with the bundled Odysseus agent adapter."),
     Model::new("HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive:Q4_K_M", Kind::Chat, 9.0, 6.55, QWEN_VL)
         .family("Qwen3.5-9B")
         .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
@@ -2682,7 +2684,6 @@ pub fn family_id(m: &Model) -> String {
 pub fn derivative(m: &Model) -> Option<&'static str> {
     let lower = m.repo.to_ascii_lowercase();
     [
-        ("pewdsiepie/ajax-9b", "Ajax by PewDiePie"),
         ("-uncensored-hauhaucs-aggressive", "HauhauCS Aggressive (Uncensored)"),
         ("-chips-abliterated-v2", "CHiPS Abliterated V2"),
         ("-enpitsu-ja-uncensored", "Enpitsu JA (日本語, Uncensored)"),
@@ -4256,9 +4257,10 @@ mod tests {
             ("pewdsiepie/Ajax-9B-GGUF:Q8_0", 1),
         ] {
             let ajax = get(repo);
-            assert_eq!(ajax["family"], qwen9["family"]);
-            assert_eq!(ajax["family_pick"], false);
-            assert_eq!(ajax["derivative"], "Ajax by PewDiePie");
+            assert_eq!(ajax["family_name"], "Ajax-9B");
+            assert_eq!(ajax["family"], "ajax-9b");
+            assert_ne!(ajax["family"], qwen9["family"]);
+            assert!(ajax["derivative"].is_null());
             assert_eq!(ajax["capabilities"], qwen9["capabilities"]);
             assert_eq!(ajax["variants"].as_array().unwrap().len(), variants);
             for gpu in [GpuKind::Cuda, GpuKind::Metal, GpuKind::Vulkan] {
