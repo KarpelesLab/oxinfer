@@ -210,6 +210,15 @@ a `text` field. By default only the text is sent. **Include documents in
 ranking JSON** in Rerank sends full records and returns the matching originals,
 including metadata. The server scores the text.
 
+**Embed** reuses a dense document set of up to 32 MiB in the same tab.
+When you edit only the query, the next request sends that query alone.
+Similarity is computed in the browser. The JSON download still includes
+the document vectors. Its `oxinfer.reused_document_vectors` field records
+the reuse count and usage covers only the new query. Changing the model,
+documents or embedding settings clears this cache. Use **Forget vectors**
+if a server replaces weights under the same model ID. Extra BGE-M3 outputs
+and **Embeddings only** bypass reuse.
+
 In **Embed**, JSON inputs also accept arrays of unsigned token IDs.
 **Embeddings only** accepts up to 2,048 inputs without adding a query.
 **Pack vectors as float32** requests base64 dense vectors and, if selected,

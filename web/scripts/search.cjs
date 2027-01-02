@@ -20,6 +20,7 @@ function vector(v, packed) {
 async function smoke(page, base) {
   page.setDefaultTimeout(6000);
   const requests = [], errors = [];
+  let mismatch;
   page.on('pageerror', e => errors.push(e.message));
   await page.route(/\/(api|v1)\//, async route => {
     const req = route.request();
@@ -33,7 +34,8 @@ async function smoke(page, base) {
       const data = body.input.map((_, index) => ({
         index, embedding: vector(vectors[index % 3], body.encoding_format === 'base64'),
       }));
-      return send({ data: data.reverse(), model: body.model, usage: { total_tokens: data.length * 5 } });
+      if (mismatch === 'dimensions') data[0].embedding = [1];
+      return send({ data: data.reverse(), model: mismatch === 'model' ? 'other' : body.model, usage: { total_tokens: data.length * 5 } });
     }
     if (pathname === '/v1/rerank') return send({
       model: body.model, results: [{ index: 1, relevance_score: .83, document: body.return_documents ? body.documents[1] : undefined }],
@@ -67,6 +69,31 @@ async function smoke(page, base) {
   const [binary] = await Promise.all([page.waitForEvent('download'), button('Save dense float32').click()]);
   assert.equal(binary.suggestedFilename(), 'embeddings-3x2.f32');
   assert.deepEqual(await fs.readFile(await binary.path()), Buffer.from(vector(vectors.flat(), true), 'base64'));
+  await label('Query').fill('Another query');
+  const next = await submit('Rank by similarity');
+  assert.deepEqual(next.input, ['Another query']);
+  await page.getByText(/2 document vectors reused, 1 query, 5 tokens/).waitFor();
+  const reused = await download('Save embeddings JSON');
+  assert.equal(reused.data.length, 3);
+  assert.equal(reused.data[2].embedding, packed.data[0].embedding);
+  assert.deepEqual(reused.oxinfer, { reused_document_vectors: 2, usage_scope: 'query' });
+  await button('Forget vectors').click();
+  assert.equal((await submit('Rank by similarity')).input.length, 3);
+  await label('Prompt name').fill('new-template');
+  const changed = await submit('Rank by similarity');
+  assert.equal(changed.prompt_name, 'new-template');
+  assert.equal(changed.input.length, 3);
+  for (const change of ['model', 'dimensions']) {
+    mismatch = change;
+    await button('Rank by similarity').click();
+    await page.getByText(/The model changed/).waitFor();
+    assert.equal(await button('Forget vectors').count(), 0);
+    mismatch = undefined;
+    assert.equal((await submit('Rank by similarity')).input.length, 3);
+  }
+  await label('Reuse document vectors for new queries').uncheck();
+  assert.equal((await submit('Rank by similarity')).input.length, 3);
+  assert.equal(await button('Forget vectors').count(), 0);
   await label('Embeddings only').check();
   await page.getByRole('combobox', { name: 'Input format' }).selectOption('json');
   await label('Documents').fill('[[-1]]');

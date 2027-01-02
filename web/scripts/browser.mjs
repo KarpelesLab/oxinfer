@@ -3,7 +3,7 @@ import { readSpeech } from '../src/lib/speechStream.js';
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
 import { isolate } from '../src/lib/audio.js';
-import { cosine, denseVectors, documentLimit, embedAudio, readDocuments, validCount } from '../src/lib/embeddings.js';
+import { cosine, denseVectors, documentLimit, documentVectors, embedAudio, readDocuments, validCount } from '../src/lib/embeddings.js';
 import { depthAt, inspect } from '../src/lib/vision.js';
 import { currentJob, saveReplay, videoSeed } from '../src/lib/videoJobs.js';
 import { validSeed } from '../src/lib/seed.js';
@@ -445,6 +445,16 @@ assert.throws(() => readDocuments('[[1, 2]]', 'json', true), /text/);
 assert.throws(() => readDocuments('"first"\n{}', 'jsonl', true), /Document 2/);
 assert.throws(() => denseVectors({ data: [{ index: 0, embedding: 'AA==' }] }, 1), /Incomplete/);
 assert.throws(() => denseVectors({ data: [{ index: 0, embedding: [1] }, { index: 0, embedding: [2] }] }, 2), /index/);
+{
+  const response = { data: [{ index: 1, embedding: [1, 0] }, { index: 0, embedding: [0, 1] }] };
+  const vectors = denseVectors(response, 2);
+  assert.equal(documentVectors(response, vectors, 15), null);
+  const cached = documentVectors(response, vectors, 16);
+  assert.deepEqual(cached.vectors, [[1, 0]]);
+  assert.equal(cached.items[0], response.data[0]);
+  response.data[0].colbert = [[1, 0]];
+  assert.equal(documentVectors(response, vectors), null);
+}
 assert.equal(documentLimit(true), 128);
 assert.equal(documentLimit(false), 2047);
 for (const n of ['', 1, 8192]) assert.equal(validCount(n), true);

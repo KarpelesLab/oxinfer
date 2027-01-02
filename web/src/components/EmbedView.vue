@@ -4,7 +4,7 @@ import SettingsPanel from './SettingsPanel.vue';
 // Embeddings compare vectors. A reranker reads the query and each document together.
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { allModels, modelsOf, saveBlob, store } from '../lib/native.js';
-import { cosine, denseVectors, documentLimit, documentText, packDense, readDocuments, validCount } from '../lib/embeddings.js';
+import { cosine, denseVectors, documentLimit, documentText, documentVectors, packDense, readDocuments, validCount } from '../lib/embeddings.js';
 import AudioEmbeddings from './AudioEmbeddings.vue';
 import ModelPicker from './ModelPicker.vue';
 
@@ -76,7 +76,22 @@ const parsed = computed(() => {
 });
 const texts = computed(() => parsed.value.docs.map(documentText));
 const reading = ref(false);
-watch([docs, query, format, vectorsOnly, returnDocs, compact], reset);
+const reuse = ref(true);
+const cache = shallowRef(null);
+const canReuse = computed(() => !props.rerank && !audio.value && !vectorsOnly.value && !include.value.length);
+const identity = computed(() => {
+  const item = allModels().find(m => m.id === model.value);
+  return JSON.stringify([model.value, item?.kind, item?.source, item?.options]);
+});
+function forget() {
+  cache.value = null;
+  reset();
+}
+// A status poll replaces the model objects. Compare serving identity, not
+// object references. Editing just the query keeps the same document set.
+watch(identity, () => { cache.value = null; });
+watch([docs, format, vectorsOnly, compact, dimensions, promptName, include, reuse, canReuse], forget, { deep: true });
+watch([query, returnDocs], reset);
 async function loadFile(event) {
   const file = event.target.files?.[0];
   event.target.value = '';
@@ -110,6 +125,8 @@ async function run() {
   const documents = texts.value;
   const originals = parsed.value.docs;
   const only = vectorsOnly.value;
+  const selected = identity.value;
+  const saved = canReuse.value && reuse.value ? cache.value : null;
   const similarity = !props.rerank || embeddingRank.value;
   const hybrid = embeddingRank.value && (weights.value.sparse > 0 || weights.value.colbert > 0);
   reset();
@@ -139,18 +156,31 @@ async function run() {
       response = await store.api.post('v1/rerank', body, { signal });
       ranked = response.results.map(({ index, relevance_score }) => ({ index, text: documents[index], score: relevance_score }));
     } else {
-      body.input = only ? documents : [query.value.trim(), ...documents];
+      body.input = only ? documents : saved ? [query.value.trim()] : [query.value.trim(), ...documents];
       if (compact.value) body.encoding_format = 'base64';
       if (promptName.value.trim()) body.prompt_name = promptName.value.trim();
       if (include.value.length) body.include = [...include.value];
       response = await store.api.post('v1/embeddings', body, { signal });
+      if (signal.aborted) return;
       vectors = denseVectors(response, body.input.length);
       dims = vectors[0].length;
+      if (saved) {
+        if (selected !== identity.value || response.model !== saved.model || dims !== saved.vectors[0].length) {
+          cache.value = null;
+          throw new Error('The model changed. Run again to refresh the document vectors.');
+        }
+        vectors.push(...saved.vectors);
+        // Keep exports complete and mark the scope of the server's usage.
+        response = { ...response, data: [...response.data, ...saved.items],
+          oxinfer: { reused_document_vectors: saved.items.length, usage_scope: 'query' } };
+      } else if (reuse.value && canReuse.value && selected === identity.value) {
+        cache.value = documentVectors(response, vectors);
+      }
       ranked = documents.map((text, index) => ({ index, text: preview(text), score: only ? null : cosine(vectors[0], vectors[index + 1]) }));
       if (!only) ranked.sort((a, b) => b.score - a.score);
     }
     if (!signal.aborted) result.value = {
-      response, ranked, dims, vectors, similarity, hybrid, only, count: documents.length,
+      response, ranked, dims, vectors, similarity, hybrid, only, reused: saved?.items.length, count: documents.length,
       secs: (performance.now() - t0) / 1e3, tokens: response.usage?.total_tokens,
     };
   } catch (e) {
@@ -259,6 +289,13 @@ const hi = computed(() => Math.max(1, ...(result.value?.ranked.map((r) => r.scor
           <template v-if="!returnDocs"> Extra fields stay in this tab.</template>
         </p>
         <p v-if="parsed.error" class="error" role="alert">{{ parsed.error }}</p>
+        <template v-if="canReuse">
+          <label class="inline"><input type="checkbox" v-model="reuse" /> Reuse document vectors for new queries</label>
+          <div v-if="cache" class="row-actions wrap">
+            <span class="hint">{{ cache.items.length }} document vectors in this tab. Only the query will be sent.</span>
+            <button type="button" class="link" :disabled="!!working" @click="forget">Forget vectors</button>
+          </div>
+        </template>
         <div>
           <button type="button" class="primary" :disabled="!ready" @click="run">
             {{ rerank ? (working ? 'Scoring…' : 'Rank by relevance') : (working ? 'Embedding…' : vectorsOnly ? 'Embed documents' : 'Rank by similarity') }}
@@ -273,6 +310,7 @@ const hi = computed(() => Math.max(1, ...(result.value?.ranked.map((r) => r.scor
           <h2 id="emb-out-h">{{ rerank ? 'Most relevant first' : result.only ? 'Embeddings' : 'Closest first' }}</h2>
           <p class="hint" role="status">
             <template v-if="rerank">Showing {{ result.ranked.length }} of {{ result.count }} documents</template>
+            <template v-else-if="result.reused">{{ result.dims }} dimensions, {{ result.reused }} document vectors reused, 1 query</template>
             <template v-else>{{ result.dims }} dimensions, {{ result.count + (result.only ? 0 : 1) }} inputs</template>{{ result.tokens ? `, ${result.tokens} tokens` : '' }}
             in {{ result.secs.toFixed(2) }} s. {{ result.only ? 'In input order.' : result.hybrid ? 'Weighted relevance scores can exceed 1.' : result.similarity ? 'Cosine similarity to the query.' : 'Scores range from 0 to 1.' }}
           </p>

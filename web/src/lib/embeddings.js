@@ -123,3 +123,19 @@ export function packDense(vectors) {
   }
   return bytes;
 }
+
+// Keep one dense document set, excluding the original query. The items
+// share storage with the response for exact JSON export across searches.
+// Count packed strings and decoded vectors, or the numeric array once.
+export function documentVectors(response, vectors, limit = 32 * 1024 * 1024) {
+  const items = response.data.filter(item => item.index > 0).sort((a, b) => a.index - b.index);
+  let bytes = 0;
+  for (const item of items) {
+    if (item.sparse || item.colbert) return null;
+    bytes += typeof item.embedding === 'string'
+      ? item.embedding.length * 2 + vectors[item.index].byteLength
+      : item.embedding.length * 8;
+    if (bytes > limit) return null;
+  }
+  return { items, vectors: vectors.slice(1), model: response.model };
+}
