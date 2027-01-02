@@ -1,4 +1,5 @@
 <script setup>
+import TextActions from './TextActions.vue';
 import { writeClipboard } from '../lib/clipboard.js';
 import { computed, ref } from 'vue';
 import { saveBlob } from '../lib/native.js';
@@ -51,6 +52,7 @@ function saveJson() {
     <div class="row">
       <button type="button" class="link" @click="copy">Copy</button>
       <button type="button" class="link" @click="save">{{ format === 'markdown' ? 'Save Markdown' : 'Save text' }}</button>
+      <TextActions :text="text" />
       <button type="button" class="link" @click="saveJson">Save JSON with boxes</button>
       <span class="hint" role="status">{{ feedback }}</span>
     </div>

@@ -7,6 +7,8 @@ import { mediaUrl, releaseUrl } from '../lib/files.js';
 // model section of the side column comes from the parent (slot "model"), and more sections can
 // follow (slot "after").
 import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from 'vue';
+import DraftInsert from './DraftInsert.vue';
+import TextActions from './TextActions.vue';
 import Reply from './Reply.vue';
 import CopyText from './CopyText.vue';
 import { runTool } from '../lib/tools.js';
@@ -527,6 +529,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
                 <button v-if="!m.caption" type="button" class="link" @click="editTurn(i)">Edit</button>
                 <button v-if="i === lastUser" type="button" class="link" @click="submit(m.text, i)">Retry</button>
               </template>
+              <TextActions v-if="native && m.role === 'model' && (!generating || i !== messages.length - 1)" :text="m.text" reply />
               <CopyText v-if="m.text" :text="m.text" :label="m.role === 'user' ? 'Copy message' : 'Copy reply'" />
               <button v-if="m.role === 'model' && m.text && m.text.length <= 131072 && (!generating || i !== messages.length - 1)"
                 type="button" class="link" @click="m.plain = !m.plain">{{ m.plain ? 'Formatted' : 'Plain text' }}</button>
@@ -571,6 +574,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
       </div>
 
       <form class="composer" @submit.prevent="send">
+        <DraftInsert v-if="native" target="chat" :draft="draft" @insert="caption = false; startWith($event)" />
         <button v-if="!follow && messages.length" type="button" class="jump quiet" @click="jumpToEnd">↓ Latest</button>
         <div v-if="attachments.length" class="attached" aria-label="Attachments">
           <span v-for="(a, i) in attachments" :key="i" class="chip">

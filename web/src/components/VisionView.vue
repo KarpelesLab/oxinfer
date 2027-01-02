@@ -13,7 +13,7 @@ import DepthResult from './DepthResult.vue';
 import OcrResult from './OcrResult.vue';
 
 const props = defineProps({ kind: { type: String, required: true } });
-const emit = defineEmits(['manage']);
+const emit = defineEmits(['manage', 'busy']);
 const ocr = props.kind === 'ocr';
 const model = computed({ get: () => store.chosen[props.kind] || '', set: (v) => (store.chosen[props.kind] = v) });
 function initialInput() {
@@ -45,6 +45,7 @@ const options = computed(() => {
 const result = shallowRef(null);
 const error = ref('');
 const busy = ref(false);
+if (ocr) watch(busy, (v) => emit('busy', v));
 let controller;
 
 function clear() {

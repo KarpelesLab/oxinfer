@@ -78,6 +78,7 @@ const hostLine = computed(() => {
 function setMode(m, id = '') {
   if (!modes.value.includes(m)) return;
   openingFile.value = null;
+  openingText.value = null;
   connectId.value = m === 'connect' ? id : '';
   mode.value = m;
   const u = new URL(location.href);
@@ -246,6 +247,13 @@ const chatModelInfo = computed(() => modelsOf('chat').find((m) => m.id === chatM
 // API key in the page URL, history state or persistent storage.
 const openingFile = shallowRef(null);
 provide('openingFile', openingFile);
+const openingText = shallowRef(null);
+provide('openingText', openingText);
+provide('openText', (target, text) => {
+  if (!text || !['chat', 'speak'].includes(target) || !modes.value.includes(target)) return;
+  setMode(target);
+  openingText.value = { target, text };
+});
 function openFile({ route, file }) {
   if (store.running[route.kind]) return;
   if (route.kind === 'chat' && chatModel.value && chatModel.value !== route.model.id &&
@@ -265,6 +273,7 @@ const httpSession = computed(() => {
 watch(access, (_, old) => {
   if (!old) return;
   openingFile.value = null;
+  openingText.value = null;
   logs.value = [];
   store.running = {};
   store.chosen = {};
@@ -427,15 +436,16 @@ onMounted(async () => {
         </ChatView>
         <ImageStudio v-else-if="mode === 'image'" :device="device" :log="log" native @manage="setMode('models')" @busy="store.running.image = $event" />
         <SpeechView v-else-if="mode === 'speak'" @manage="setMode('models')" @busy="store.running.speech = $event" />
+        <TranscribeView v-else-if="mode === 'transcribe'" @manage="setMode('models')" @busy="store.running.transcription = $event" />
+        <VisionView v-else-if="mode === 'ocr'" key="ocr" kind="ocr" @manage="setMode('models')" @busy="store.running.ocr = $event" />
       </KeepAlive>
       <ModelsView v-if="mode === 'models'" @use="setMode" @connect="setMode('connect', $event)" />
-      <TranscribeView v-else-if="mode === 'transcribe'" @manage="setMode('models')" />
       <IsolateView v-else-if="mode === 'isolate'" @manage="setMode('models')" />
       <VoiceView v-else-if="mode === 'voice'" @manage="setMode('models')" />
       <VideoView v-else-if="mode === 'video'" @manage="setMode('models')" />
       <DecisionView v-else-if="mode === 'decide'" @manage="setMode('models')" />
       <PerturbationView v-else-if="mode === 'perturb'" />
-      <VisionView v-else-if="mode === 'depth' || mode === 'ocr'" :key="mode" :kind="mode" @manage="setMode('models')" />
+      <VisionView v-else-if="mode === 'depth'" :key="mode" :kind="mode" @manage="setMode('models')" />
       <ComputerUseView v-else-if="mode === 'computer-use'" @manage="setMode('models')" />
       <SegmentView v-else-if="mode === 'segment'" @manage="setMode('models')" />
       <EmbedView v-else-if="mode === 'embed' || mode === 'rerank'" :key="mode" :rerank="mode === 'rerank'" @manage="setMode('models')" />

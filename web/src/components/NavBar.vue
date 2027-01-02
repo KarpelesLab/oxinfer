@@ -89,6 +89,8 @@ const marks = computed(() => {
   const out = {};
   if (store.running.image && props.mode !== 'image') out.image = { kind: 'busy', text: 'generating an image' };
   if (store.running.speech && props.mode !== 'speak') out.speak = { kind: 'busy', text: 'generating audio' };
+  if (store.running.transcription && props.mode !== 'transcribe') out.transcribe = { kind: 'busy', text: 'processing a recording' };
+  if (store.running.ocr && props.mode !== 'ocr') out.ocr = { kind: 'busy', text: 'recognizing text' };
   if (store.running.chat && props.mode !== 'chat') out.chat = { kind: 'busy', text: 'writing a reply' };
   const s = store.status;
   const c = store.cluster;

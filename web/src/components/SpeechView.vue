@@ -3,6 +3,7 @@ import SettingsPanel from './SettingsPanel.vue';
 // Text to speech on the native backend (/v1/audio/speech): text in, a WAV file out, played here
 // and saved on demand. Each clip stays in the list until the page is closed.
 import { computed, inject, onActivated, onDeactivated, onUnmounted, ref, watch } from 'vue';
+import DraftInsert from './DraftInsert.vue';
 import MediaInput from './MediaInput.vue';
 import { mediaUrl, releaseUrl } from '../lib/files.js';
 import { wavResult } from '../lib/audio.js';
@@ -44,7 +45,13 @@ function voiceLabel(v) {
   const extra = [v.language, v.label && v.label !== v.name ? v.label : '', v.description].filter(Boolean).join(', ');
   return extra ? `${v.name} (${extra})` : v.name;
 }
-const text = ref('Hello! This voice was made on your own computer.');
+const example = 'Hello! This voice was made on your own computer.';
+const text = ref(example);
+function insertText(value) {
+  sound.value = false;
+  batch.value = false;
+  text.value = value;
+}
 const voice = ref('');
 const selected = computed(() => modelsOf('speech').find((m) => m.id === model.value));
 const small = computed(() => selected.value?.capabilities?.includes('text-to-audio') || voices.value?.family === 'zonos3_small');
@@ -275,6 +282,7 @@ onUnmounted(() => {
 
     <section class="pane" aria-label="Text to speech">
       <div class="stack">
+        <DraftInsert target="speak" :draft="text" :example="example" @insert="insertText" />
         <h2>{{ sound ? 'Describe the sound' : 'Text' }}</h2>
         <p v-if="small && !sound" class="hint">Start each dialogue turn with <code>[speaker:1]</code>, <code>[speaker:2]</code> and so on, in the order of the clips. Add cues such as <code>[laughs]</code> or <code>[pause:0.5]</code> in the text.</p>
         <label v-if="batchAvailable" class="inline"><input type="checkbox" v-model="batch" /> Generate one clip per line (up to 64)</label>

@@ -1,15 +1,16 @@
 <script setup>
 import { writeClipboard } from '../lib/clipboard.js';
 import SettingsPanel from './SettingsPanel.vue';
+import TextActions from './TextActions.vue';
 import FileSource from './FileSource.vue';
 import { appendMedia, mediaUrl, releaseUrl } from '../lib/files.js';
 // Transcription, translation and GigaAM emotion classification share the audio upload.
-import { computed, onUnmounted, ref, shallowRef, watch } from 'vue';
+import { computed, onDeactivated, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { modelsOf, store } from '../lib/native.js';
 import { useRecorder } from '../lib/recorder.js';
 import ModelPicker from './ModelPicker.vue';
 
-const emit = defineEmits(['manage']);
+const emit = defineEmits(['manage', 'busy']);
 
 const model = computed({ get: () => store.chosen.transcription || '', set: (v) => (store.chosen.transcription = v) });
 // A user key may only see a public alias. Read the selected checkpoint's
@@ -31,6 +32,9 @@ const temperature = ref(0);
 const beam = ref('');
 const audio = ref(null); // { blob, url, name }
 const request = shallowRef(null);
+const player = ref(null);
+onDeactivated(() => player.value?.pause());
+watch(request, (value) => emit('busy', !!value));
 const error = ref('');
 const result = shallowRef(null);
 const scores = computed(() => Object.entries(result.value?.emotions || {}).sort((a, b) => b[1] - a[1]));
@@ -190,7 +194,7 @@ onUnmounted(() => {
         <p v-if="!audio && !recording" class="empty">Choose an audio or video file, or record from the microphone.</p>
         <template v-if="audio">
           <p class="hint">{{ audio.name }}</p>
-          <audio :src="audio.url" controls class="player"></audio>
+          <audio ref="player" :src="audio.url" controls class="player"></audio>
         </template>
         <div>
           <button v-if="request" type="button" class="quiet" @click="clear">Cancel</button>
@@ -207,6 +211,9 @@ onUnmounted(() => {
             <button type="button" class="link" @click="copy">{{ result.emotions ? 'Copy label' : 'Copy' }}</button> ·
             <button type="button" class="link" @click="download">{{ result.emotions ? 'Download scores (JSON)' : 'Download' }}</button>
           </p>
+          <div v-if="!result.emotions && result.text" class="row-actions wrap">
+            <TextActions :text="result.text" />
+          </div>
           <p v-if="copyStatus" role="status" class="hint">{{ copyStatus }}</p>
           <ol v-if="result.emotions" class="scores plain" aria-label="Emotion probabilities">
             <li v-for="[label, probability] in scores" :key="label">

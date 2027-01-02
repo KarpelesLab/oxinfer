@@ -17,7 +17,7 @@ const models = [
   model('small', 'speech', ['text', 'text-to-speech', 'text-to-audio', 'audio-input', 'speech-to-text', 'voice-cloning', 'translation'], { voice_reference_text: false }),
   model('haru', 'speech', ['speech-to-speech'], { audio_out: 'haru' }),
   model('sky', 'computer-use', ['image-input', 'computer-use'], { source: 'Accio-Lab/SkyCUA-27B', runtime: 'skycua' }),
-  model('depth', 'depth'), model('segment', 'segmentation'),
+  model('scan', 'ocr', ['ocr']), model('depth', 'depth'), model('segment', 'segmentation'),
   model('ltx', 'video', ['text-to-video', 'image-input', 'audio-input', 'video-input'], { video_pipeline: 'ltx' }),
   model('h3', 'video', ['image-input', 'audio-input', 'video-input'], { video_pipeline: 'h3' }),
   model('magi2-preview', 'video', ['text-to-video', 'image-input'], { video_pipeline: 'magi2-preview' }),
@@ -47,7 +47,7 @@ async function smoke(page, url) {
   const videos = [];
   let supported = true;
   let holdImage, finishImage, holdAudio, finishAudio;
-  let login = false;
+  let login = false, failVoices = true, holdTranscript, finishTranscript;
   page.on('pageerror', (e) => errors.push(e.message));
   await page.route(/\/(api|v1)\//, async (route) => {
     const req = route.request();
@@ -83,6 +83,10 @@ async function smoke(page, url) {
       }
       return send(file(id));
     }
+    if (pathname === '/v1/audio/voices' && failVoices) {
+      failVoices = false;
+      return route.fulfill({ status: 503, json: { error: { message: 'Model is starting' } } });
+    }
     if (pathname === '/v1/audio/voices' && searchParams.get('model') === 'small') return send({ family: 'zonos3_small', data: [] });
     if (pathname === '/v1/audio/voices') return send({ family: 'drama', data: [{ id: '0', name: 'Speaker' }] });
     if (pathname === '/v1/videos' && req.method() === 'GET') return send({ data: [] });
@@ -99,6 +103,13 @@ async function smoke(page, url) {
       case '/v1/chat/completions':
         if (body.audio) return send({ choices: [{ message: { audio: { ...file('reply', 'audio/wav'), transcript: 'Welcome!' } } }] });
         return route.fulfill(sse([{ choices: [{ delta: { content: 'Answer.' }, finish_reason: 'stop' }] }]));
+      case '/v1/audio/transcriptions':
+        await holdTranscript;
+        return send({ text: 'Sample transcript.' });
+      case '/v1/ocr': return send({
+        text: 'Text on the sign', width: 1, height: 1, seconds: 0.1,
+        lines: [{ text: 'Text on the sign', confidence: 1, box: [0, 0, 1, 0, 1, 1, 0, 1] }],
+      });
       case '/v1/audio/speech':
         await holdAudio;
         if (!Array.isArray(body.input)) return send(file('clip1', 'audio/wav'));
@@ -193,6 +204,8 @@ async function smoke(page, url) {
   await go('Tools', 'Files');
   resume();
   await go('Audio', 'Speak');
+  await button('Retry voices').click();
+  await page.getByTestId('voice-picker').waitFor();
   await label('Voice reference').first().waitFor();
   assert.equal(await label('Reference transcript').count(), 0);
   await go('Tools', 'Files');
@@ -265,6 +278,43 @@ async function smoke(page, url) {
   await button('Send').click();
   await button('Stop').waitFor({ state: 'hidden' });
   assert.equal(requests['/v1/chat/completions'].response_format.type, 'json_schema');
+
+  // Transfer only editable text, even across a lazy view. A transfer must
+  // neither send a prompt nor overwrite a draft without an explicit choice.
+  const original = requests['/v1/chat/completions'];
+  await label('Message').fill('Keep this');
+  await button('Use in speech').click();
+  assert.equal(await label('Text to say').inputValue(), 'Answer.');
+  assert.equal(requests['/v1/audio/speech'], undefined);
+  await go('Tools', 'Files');
+  await openWith('file-2', 'transcription:small');
+  holdTranscript = new Promise(resolve => { finishTranscript = resolve; });
+  await button('Transcribe').click();
+  await link('Chat').click();
+  const transcribing = page.locator('nav [title="processing a recording"]');
+  await transcribing.waitFor();
+  finishTranscript();
+  await transcribing.waitFor({ state: 'hidden' });
+  await go('Audio', 'Transcribe');
+  await button('Use in chat').click();
+  assert.equal(await label('Message').inputValue(), 'Keep this');
+  await button('Append text').click();
+  assert.equal(await label('Message').inputValue(), 'Keep this\n\nSample transcript.');
+  await go('Tools', 'Files');
+  await openWith('file-1', 'ocr:scan');
+  await button('Read text').click();
+  await button('Use in chat').click();
+  await button('Keep draft').click();
+  assert.equal(await label('Message').inputValue(), 'Keep this\n\nSample transcript.');
+  await go('Tools', 'OCR');
+  await button('Use in speech').click();
+  await button('Replace draft').click();
+  assert.equal(await label('Text to say').inputValue(), 'Text on the sign');
+  assert.equal(requests['/v1/audio/speech'], undefined);
+  assert.equal(requests['/v1/chat/completions'], original);
+  assert.ok(!page.url().includes('sign'));
+  await link('Chat').click();
+  await label('Message').fill('');
 
   await go('Create', 'Image');
   await select('Image model', 'janus');
