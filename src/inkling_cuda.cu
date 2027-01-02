@@ -4799,24 +4799,6 @@ __device__ __forceinline__ void mvxq_body(const W* tab, const W* tab2, const u8*
         act[(u64)t * as + (u64)s * inter + row] = a * u;
     }
 }
-#if __CUDA_ARCH__ == 1210 && (defined(HAS_12) || defined(HAS_13) || defined(HAS_23))
-extern "C" __global__ void __launch_bounds__(128)
-    mvxqpt(const W* tab, const W* tab2, const u8* xq, const float2* xd, float* act, u32 inter, u32 h, u32 r2off, u32 gelu, const float* sel,
-           u32 as, u32 ss, u32 sub, u32 np, u64 qs, u64 ds) {
-#ifdef HAS_12
-    constexpr int K = K_Q4_K;
-#elif defined(HAS_13)
-    constexpr int K = K_Q5_K;
-#else
-    constexpr int K = K_IQ4_XS;
-#endif
-    // Fix the whole shape for Q5_K. On Q4_K and IQ4_XS only
-    // specialize the warp width to keep register use down.
-    constexpr bool fixed = K == K_Q5_K;
-    mvxq_body<K, true>(tab, tab2, xq, xd, act, fixed ? 512 : inter, fixed ? 2048 : h, r2off, gelu, sel, as, ss, 32,
-                       fixed ? 3 : np, qs, ds);
-}
-#endif
 // Sum (grid (rows / (32 / sub), 1, tokens), a warp per slot): the k slots' activations, one row
 // of k inter bytes a token at `aq` (blocks' scales at `ad`); y[row] (+)= sum_s weight_s (down_e
 // act[s]), the slots added in order by one thread a row.
@@ -4851,23 +4833,6 @@ __device__ __forceinline__ void mvxsq_body(const W* tab, const u8* aq, const flo
         *o = add ? *o + acc : acc;
     }
 }
-#if __CUDA_ARCH__ == 1210 && (defined(HAS_13) || defined(HAS_14))
-// Qwen4's three-plane down projection. Each half warp takes one
-// 512-column row of one expert, and a block covers all eight slots.
-// Grid y selects the session, grid z the strip of output rows.
-// On GB10, target five resident blocks so the compiler can use
-// 48 registers per thread for the three planes and unpacked weights.
-extern "C" __global__ void __launch_bounds__(256, 5)
-    mvxsqpt(const W* tab, const u8* aq, const float2* ad, float* y, u32 h, u32 inter, u32 k, u32 add, const float* sel,
-             u32 ys, u32 ss, u32 sub, u32 np, u64 qs, u64 ds) {
-#ifdef HAS_13
-    constexpr int K = K_Q5_K;
-#else
-    constexpr int K = K_Q6_K;
-#endif
-    mvxsq_body<K, true>(tab, aq, ad, y, 2048, 512, 8, add, sel, ys, ss, 16, 3, qs, ds);
-}
-#endif
 #if __CUDA_ARCH__ == 1210 && defined(HAS_13)
 // Single-plane Q5_K down projections of eight routed experts. A
 // block covers all eight slots, two 512-column rows per warp.
@@ -5365,9 +5330,27 @@ extern "C" __global__ void __launch_bounds__(256) gemmhk_fix(GemmH p, const floa
 
 #endif
 
+#if __CUDA_ARCH__ == 1210 && defined(GGML_ONLY) && !defined(ROWS_ONLY)
+// Qwen4's three-plane gate/up pairs. Four blocks of four output rows
+// per strip, one warp per row. Fixing the shape pays on most formats.
+// For the smaller IQs cap registers for eight resident blocks.
+#define GB10_PAIR(K, FIXED, BLOCKS) \
+extern "C" __global__ void __launch_bounds__(128, BLOCKS) \
+    mvxqpt_##K(const W* tab, const W* tab2, const u8* xq, const float2* xd, float* act, u32 inter, u32 h, u32 r2off, \
+               u32 gelu, const float* sel, u32 as, u32 ss, u32 sub, u32 np, u64 qs, u64 ds) { \
+    mvxq_body<K, true>(tab, tab2, xq, xd, act, FIXED ? 512 : inter, FIXED ? 2048 : h, r2off, gelu, sel, as, ss, 32, \
+                       FIXED ? 3 : np, qs, ds); \
+}
+// Each half warp takes one 512-column down row of one expert. A block
+// covers eight slots. Five resident blocks leave 48 registers per thread.
+#define GB10_DOWN(K) \
+extern "C" __global__ void __launch_bounds__(256, 5) \
+    mvxsqpt_##K(const W* tab, const u8* aq, const float2* ad, float* y, u32 h, u32 inter, u32 k, u32 add, const float* sel, \
+                u32 ys, u32 ss, u32 sub, u32 np, u64 qs, u64 ds) { \
+    mvxsq_body<K, true>(tab, aq, ad, y, 2048, 512, 8, add, sel, ys, ss, 16, 3, qs, ds); \
+}
 // GB10, one plane. Keep the format's normal rows per warp and
 // one-token reduction order while sharing each weight across 16 sessions.
-#if __CUDA_ARCH__ == 1210 && defined(GGML_ONLY) && !defined(ROWS_ONLY)
 #define WIDE_SINGLE_BOUNDS(K, ...) \
 extern "C" __global__ void __launch_bounds__(__VA_ARGS__) \
     mvqt16_##K(W w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 mode, u32 nt) { \
@@ -5383,6 +5366,8 @@ extern "C" __global__ void __launch_bounds__(256) \
     mvq3t_body<K, false, 16>(w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, ys0, ys1, ys2, nt); \
 }
 #else
+#define GB10_PAIR(K, FIXED, BLOCKS)
+#define GB10_DOWN(K)
 #define WIDE_SINGLE_BOUNDS(K, ...)
 #endif
 #define WIDE_SINGLE_PLANE(K) WIDE_SINGLE_BOUNDS(K, 256)
@@ -5419,31 +5404,41 @@ WIDE_SINGLE_PLANE(11)
 #endif
 #ifdef HAS_12
 KERNELS(12)
+GB10_PAIR(12, false, 1)
 WIDE_SINGLE_PLANE(12)
 WIDE_MMA(12)
 #endif
 #ifdef HAS_13
 KERNELS(13)
+GB10_PAIR(13, true, 1)
+GB10_DOWN(13)
 WIDE_SINGLE_PLANE(13)
 WIDE_MMA(13)
 #endif
 #ifdef HAS_14
 KERNELS(14)
+GB10_DOWN(14)
 WIDE_SINGLE_PLANE(14)
 #endif
 #ifdef HAS_16
 KERNELS(16)
+GB10_PAIR(16, false, 8)
+GB10_DOWN(16)
 #endif
 #ifdef HAS_17
 KERNELS(17)
+GB10_PAIR(17, true, 8)
+GB10_DOWN(17)
 WIDE_SINGLE_PLANE(17)
 #endif
 #ifdef HAS_18
 KERNELS(18)
+GB10_DOWN(18)
 WIDE_SINGLE_PLANE(18)
 #endif
 #ifdef HAS_19
 KERNELS(19)
+GB10_PAIR(19, true, 8)
 #endif
 #ifdef HAS_20
 KERNELS(20)
@@ -5451,21 +5446,27 @@ WIDE_SINGLE_PLANE(20)
 #endif
 #ifdef HAS_21
 KERNELS(21)
+GB10_PAIR(21, true, 1)
+GB10_DOWN(21)
 // For IQ3_S the single-matrix kernel needs three resident blocks.
 // With two, reading the weights twice was still faster at 16 rows.
 WIDE_SINGLE_BOUNDS(21, 256, 3)
 #endif
 #ifdef HAS_22
 KERNELS(22)
+GB10_PAIR(22, true, 8)
+GB10_DOWN(22)
 WIDE_SINGLE_PLANE(22)
 #endif
 #ifdef HAS_23
 KERNELS(23)
+GB10_PAIR(23, false, 1)
 WIDE_SINGLE_PLANE(23)
 WIDE_MMA(23)
 #endif
 #ifdef HAS_29
 KERNELS(29)
+GB10_PAIR(29, true, 8)
 #endif
 #ifdef HAS_30
 KERNELS(30)

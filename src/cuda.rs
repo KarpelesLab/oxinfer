@@ -3301,8 +3301,8 @@ impl CudaBackend {
                         .then(|| get(format!("mvxqp_{id}")))
                         .flatten()
                         .unwrap_or(std::ptr::null_mut()),
-                    mvxqpt: gb10_expert(matches!(id, 12 | 13 | 23), "mvxqpt"),
-                    mvxsqpt: gb10_expert(matches!(id, 13 | 14), "mvxsqpt"),
+                    mvxqpt: gb10_expert(mvxq_kind(id), &format!("mvxqpt_{id}")),
+                    mvxsqpt: gb10_expert(mvxq_kind(id), &format!("mvxsqpt_{id}")),
                     mvxqt: gb10_expert(id == 12, "mvxqt"),
                     mvxsqt: gb10_expert(matches!(id, 12 | 14), "mvxsqt"),
                     mvxsqt8: gb10_expert(id == 13, "mvxsqt8"),

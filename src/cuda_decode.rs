@@ -585,10 +585,10 @@ fn check_wide_sweeps(be: &CudaBackend, kind: crate::ggml::GgmlType, short: u32) 
 /// the generic kernel's slot order, rounding and optional addition.
 #[test]
 fn gb10_expert_down_matches_rows() {
-    use crate::ggml::GgmlType;
-    expert_down::<8>(&[GgmlType::Q5_K, GgmlType::Q6_K], true);
-    expert_down::<8>(&[GgmlType::Q5_K], false);
-    expert_down::<16>(&[GgmlType::Q4_K, GgmlType::Q6_K], false);
+    use crate::ggml::GgmlType::{IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, Q4_K, Q5_K, Q6_K};
+    expert_down::<8>(&[Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S], true);
+    expert_down::<8>(&[Q5_K], false);
+    expert_down::<16>(&[Q4_K, Q6_K], false);
 }
 
 #[cfg(test)]
@@ -752,7 +752,8 @@ fn gb10_bf16_expert_strips_match_steps() {
 /// must keep every token's bits, including the raw projections for LoRA.
 #[test]
 fn gb10_tiled_expert_pairs_match_rows() {
-    use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+    use crate::ggml::GgmlType::{IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ4_XS, Q4_K, Q5_K};
+    use crate::ggml::{GgufMatrix, random_blocks};
     let Some(be) = super::tests::backend() else { return };
     if !be.integrated || be.sm != (12, 1) {
         return;
@@ -769,7 +770,7 @@ fn gb10_tiled_expert_pairs_match_rows() {
     let stride = slots * 2 * inter + 17;
     let init = vec![42f32; (n * stride) as usize];
     let out = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
-    for kind in [GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::IQ4_XS] {
+    for kind in [Q4_K, Q5_K, IQ4_XS, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S] {
         if !super::mvxq_kind(kind as u32) {
             continue;
         }
@@ -798,7 +799,7 @@ fn gb10_tiled_expert_pairs_match_rows() {
                 assert!(be.dtoh(&mut y, out));
                 y
             };
-            if kind == GgmlType::Q4_K {
+            if kind == Q4_K {
                 assert!(!k.mvxqt.is_null() && !k.mvxq.is_null());
                 let reference = run(k.mvxq, (inter / 4, slots, n));
                 let tiled = run(k.mvxqt, (4 * n, slots, inter / 16));
