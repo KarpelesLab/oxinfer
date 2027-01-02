@@ -8,7 +8,8 @@
 //! `cargo run --release --example decode_kl -- MODEL TEXT_FILE [TOKENS] [--gpu]` (a Qwen-family
 //! or Gemma GGUF / checkpoint; TOKENS default 256). With `--gpu`, the same
 //! one-token decoding on the GPU backend against the same reference and each `--against`
-//! file. A row labelled “A vs B” reports KL(B || A). `--worst` adds the prefix length
+//! file. Use `--device vulkan`, `--device cuda` or `--device metal` to
+//! compare a particular backend on a machine with several. A row labelled “A vs B” reports KL(B || A). `--worst` adds the prefix length
 //! and the two top token IDs at the position of maximum divergence.
 //!
 //! Against llama.cpp: `--ids-out FILE` writes the text's token ids (as many as are compared) and
@@ -19,6 +20,7 @@
 use anyhow::Context;
 use oxinfer::kernels::{PrefillGemm, set_prefill_gemm};
 use oxinfer::model::Quant;
+use oxinfer::platform::DevicePref;
 use oxinfer::safetensors::ModelFiles;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -91,14 +93,22 @@ fn load<'a>(path: &Path, files: &'a ModelFiles) -> anyhow::Result<Box<Run<'a>>> 
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: decode_kl MODEL TEXT_FILE [TOKENS] [--gpu] [--worst] [--ids-out FILE] [--against FILE]...";
+    let usage = "usage: decode_kl MODEL TEXT_FILE [TOKENS] [--gpu | --device DEVICE] [--worst] [--ids-out FILE] [--against FILE]...";
     let path = PathBuf::from(args.next().expect(usage));
     let text = std::fs::read_to_string(args.next().expect(usage))?;
     let (mut gpu, mut n, mut ids_out, mut against) = (false, 256usize, None, Vec::new());
+    let mut device = DevicePref::Auto;
     let mut worst = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--gpu" => gpu = true,
+            "--device" => {
+                let name = args.next().context("--device needs a backend")?;
+                device = DevicePref::parse(&name)
+                    .filter(|p| *p != DevicePref::Cpu)
+                    .context("--device needs cuda, metal, vulkan or auto")?;
+                gpu = true;
+            }
             "--worst" => worst = true,
             "--ids-out" => ids_out = Some(args.next().expect("--ids-out FILE")),
             "--against" => against.push(args.next().expect("--against FILE")),
@@ -168,8 +178,7 @@ fn main() -> anyhow::Result<()> {
     let gpu_rows = if gpu {
         // The CPU interleaves GGUF weights in place. Open fresh files after
         // installing the backend so the decoder builds its device plans.
-        let backend = oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Auto)?
-            .ok_or_else(|| anyhow::anyhow!("--gpu requested but no GPU backend is available"))?;
+        let backend = oxinfer::gpu::ensure(device)?.context("no GPU backend available for the requested comparison")?;
         anyhow::ensure!(backend.decodes(), "{} does not support GPU decoding", backend.name());
         let files = ModelFiles::open(&path, true)?;
         let mut run = load(&path, &files)?;
@@ -180,6 +189,9 @@ fn main() -> anyhow::Result<()> {
             anyhow::ensure!(passes().is_some_and(|n| n > start), "no decode passes ran on {}", backend.name());
         }
         eprintln!("GPU backend: {}", backend.name());
+        if let Some(stats) = backend.stats() {
+            eprintln!("{stats}");
+        }
         report("GPU decode vs f32", &reference, &dev);
         report("GPU vs CPU per 256", &q8k, &dev);
         Some(dev)
