@@ -162,6 +162,10 @@ async function smoke(page, url) {
         return send(latestVideo);
       case '/v1/tokenize':
         if (body.count_only) return send({ count: 128, max_model_len: 400 });
+        if (body.prompt === 'Large') return send({
+          tokens: Array.from({ length: 4321 }, (_, i) => i + 1),
+          token_strs: Array(4321).fill('<img>'), count: 4321, max_model_len: 4096,
+        });
         return send({ tokens: [1, 12], token_strs: ['Test', '.'], count: 2, max_model_len: 4096 });
       case '/v1/detokenize': return send({ content: 'Test.' });
       case '/v1/completions': return send({ choices: [{ index: 0, text: 'Filled', finish_reason: 'stop', logprobs: {
@@ -785,6 +789,48 @@ async function smoke(page, url) {
   assert.equal(await page.locator('.probabilities tbody tr').first().textContent(), '"Fill"100.00%');
   await button('Token 2 · ed · 0%').click();
   await page.getByText(/Character offset 4/).waitFor();
+  await page.getByLabel('Action').selectOption('tokenize');
+  await label('Apply chat template').uncheck();
+  await label('Prompt').fill('Large');
+  await label('Count only').check();
+  await button('Tokenize').click();
+  await page.getByText(/272 remaining/).waitFor();
+  assert.equal(requests['/v1/tokenize'].count_only, true);
+  assert.equal(requests['/v1/tokenize'].return_token_strs, undefined);
+  assert.equal(await button('Decode these IDs').count(), 0);
+  await label('Count only').uncheck();
+  await button('Tokenize').click();
+  await page.getByText(/225 over limit/).waitFor();
+  const list = page.getByRole('region', { name: 'Token list' });
+  assert.equal(await list.locator('tbody tr').count(), 24);
+  assert.equal(await list.locator('img').count(), 0);
+  await list.getByText(/Choose a token range/).click();
+  await label('First token').fill('4320');
+  await label('Last token').fill('4319');
+  assert(await button('Complete these IDs').isDisabled());
+  await label('Last token').fill('4321');
+  await button('Go to selection').click();
+  assert.equal(await list.locator('tbody tr:not(.outside)').count(), 1);
+  await list.getByRole('button', { name: 'Next' }).click();
+  assert.equal(await list.locator('tbody tr').count(), 1);
+  const [tokens] = await Promise.all([page.waitForEvent('download'), button('Save all tokens JSON').click()]);
+  assert.equal(tokens.suggestedFilename(), 'tokens.json');
+  await button('Complete these IDs').click();
+  assert.equal(await label('Token IDs').inputValue(), '4320, 4321');
+  await button('Complete').click();
+  await page.getByText('Filled', { exact: true }).waitFor();
+  assert.deepEqual(requests['/v1/completions'].prompt, [4320, 4321]);
+  assert.equal(requests['/v1/completions'].suffix, undefined, 'do not reapply the tokenized suffix');
+  await label('One prompt per line (up to 32)').check();
+  await label('Token IDs').fill('1 2\n[3, 4294967296]');
+  await button('Complete').click();
+  await page.getByText(/Enter nonnegative integer IDs/).waitFor();
+  await label('Token IDs').fill('1 2\n[3, 4294967295]');
+  await label('Suffix (optional)').fill('after ids');
+  await button('Complete').click();
+  await page.getByText('Filled', { exact: true }).waitFor();
+  assert.deepEqual(requests['/v1/completions'].prompt, [[1, 2], [3, 4294967295]]);
+  assert.equal(requests['/v1/completions'].suffix, 'after ids');
   assert.deepEqual(errors, []);
   const storage = await page.evaluate(() => JSON.stringify({ localStorage, sessionStorage }));
   assert.doesNotMatch(storage, /signature=|file-clip/);

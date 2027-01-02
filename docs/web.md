@@ -184,6 +184,23 @@ replies, reasoning and timing, omitting the attachment and its file
 reference. Check the contents before sharing. Copy an answer or open it
 as a draft in Chat or Speak without resubmitting it.
 
+### Token IDs and raw prompts
+
+Open **Tools → Text tools** and pick a language model. **Count only** checks how
+much room is left in its context without transferring a list of tokens. Turn it
+off to inspect IDs alongside their vocabulary spellings. Each page shows up to
+24 tokens. **Save all tokens JSON** exports the entire result.
+
+**Choose a token range** uses positions starting at 1, including both endpoints.
+Select **Decode these IDs** to recover the text or **Complete these IDs** to
+continue from those exact tokens. This preserves control tokens and partial
+characters. If you supplied a suffix at tokenization, its control tokens are
+already included. The suffix field starts empty when continuing from these IDs.
+
+You can also enter IDs directly under **Complete raw prompts → Use token IDs**.
+Separate them with commas or spaces. For several prompts, choose **One prompt
+per line** and enter up to 32 groups of IDs or 32 lines of text.
+
 ### Token probabilities
 
 In **Chat**, open *Sampling and output* and enable *Inspect token probabilities*
