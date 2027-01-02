@@ -1030,6 +1030,8 @@ pub(crate) fn tick(c: &Arc<Cluster>, api: &Arc<Api>) {
 pub(crate) struct Replicas {
     /// Requests wait here this long without a break before another copy is loaded.
     pub after: Duration,
+    /// Shorter wait for an idle GPU with the files and room to spare.
+    pub cached_after: Duration,
     /// A copy is unloaded once idle this long, while another member has the model.
     pub idle_secs: f64,
     /// After a copy was asked for, none other of that model for this long.
@@ -1044,6 +1046,7 @@ pub(crate) struct Replicas {
 
 pub(crate) const REPLICAS: Replicas = Replicas {
     after: Duration::from_secs(20),
+    cached_after: Duration::from_secs(2),
     idle_secs: 600.0,
     cooldown: Duration::from_secs(300),
     max_copies: 3,
@@ -1054,6 +1057,7 @@ pub(crate) const REPLICAS: Replicas = Replicas {
 /// The same in the tests' fast mode.
 const REPLICAS_FAST: Replicas = Replicas {
     after: Duration::from_millis(1500),
+    cached_after: Duration::from_millis(250),
     idle_secs: 3.0,
     cooldown: Duration::from_secs(5),
     ..REPLICAS
@@ -1071,7 +1075,8 @@ fn holding(raw: &Value, id: &str) -> Option<(usize, usize, usize)> {
 /// More copies of a model whose requests wait, fewer of one nobody uses.
 ///
 /// - A model loaded here whose requests have waited here for a session for
-///   [`Replicas::after`] without a break, while no member that has it loaded has a session
+///   [`Replicas::after`] (sooner for an idle GPU with a cached copy) without a break,
+///   while no member that has it loaded has a session
 ///   free, gets another copy: on the member the placement ranks first for it among those that
 ///   have room for it without unloading what is in use or was used lately, run it at a fair
 ///   speed and are ready soon ([`place::rank`]). One member decides for a model: the one with
@@ -1130,7 +1135,8 @@ fn replicas(c: &Arc<Cluster>, api: &Arc<Api>) {
             }
             *st.pressure.entry(id.clone()).or_insert_with(Instant::now)
         };
-        if since.elapsed() < r.after || lock(&a.st).decided.get(id).is_some_and(|t| t.elapsed() < r.cooldown) {
+        let waited = since.elapsed();
+        if waited < r.cached_after || lock(&a.st).decided.get(id).is_some_and(|t| t.elapsed() < r.cooldown) {
             continue;
         }
         let held: Vec<(&String, (usize, usize, usize))> = members.iter().filter_map(|(mid, raw)| Some((mid, holding(raw, id)?))).collect();
@@ -1151,7 +1157,7 @@ fn replicas(c: &Arc<Cluster>, api: &Arc<Api>) {
         if held.iter().any(|(mid, (_, _, q))| *q > 0 && mid.as_str() < me.as_str()) {
             continue;
         }
-        let Some((target, name, why)) = copy_target(c, api, m, &members, r) else {
+        let Some((target, name, why)) = copy_target(c, api, m, &members, r, waited) else {
             continue;
         };
         lock(&a.st).decided.insert(id.clone(), Instant::now());
@@ -1183,7 +1189,13 @@ fn replicas(c: &Arc<Cluster>, api: &Arc<Api>) {
 
 /// The loaded model `m` and the members that are up and not draining, as the placement sees
 /// them ([`place::rank`]): this member first.
-fn placement_of(c: &Cluster, api: &Api, m: &registry::EntryStatus, members: &[(String, Value)]) -> (place::Model, Vec<place::Node>) {
+fn placement_of(
+    c: &Cluster,
+    api: &Api,
+    m: &registry::EntryStatus,
+    members: &[(String, Value)],
+    probe_paths: bool,
+) -> (place::Model, Vec<place::Node>) {
     let id = &m.spec.id;
     let mine = peer::node_json(api);
     let mut me = place::Node::of(&c.node_id(), &mine, true).with_entry(model_entry(&mine, id), &mine, id);
@@ -1214,7 +1226,8 @@ fn placement_of(c: &Cluster, api: &Api, m: &registry::EntryStatus, members: &[(S
         };
         // (A path: the member is asked whether it has the same files, as for a split's last
         // layers.)
-        if n.files.is_none() && entry.is_none() && takes && !registry::auto_name(super::super::web::base_of(&m.spec.source)) {
+        if probe_paths && n.files.is_none() && entry.is_none() && takes && !registry::auto_name(super::super::web::base_of(&m.spec.source))
+        {
             n.files = c
                 .rpc(mid, "POST", "/v1/cluster/probe", &json!({"id": id, "source": m.spec.source}))
                 .and_then(|v| v.get("bytes").and_then(Value::as_u64));
@@ -1247,24 +1260,47 @@ fn copy_target(
     m: &registry::EntryStatus,
     members: &[(String, Value)],
     r: &Replicas,
+    waited: Duration,
 ) -> Option<(String, String, String)> {
-    let (about, nodes) = placement_of(c, api, m, members);
-    let opts = place::rank(&about, &nodes, 0, place::Purpose::Load, &place::POLICY);
-    let here = opts.iter().find(|o| o.at == 0 && o.with.is_none()).map_or(0.0, |o| o.speed);
-    let pick = opts.iter().find(|o| {
+    let (about, mut nodes) = placement_of(c, api, m, members, waited >= r.after);
+    let pick = replica_pick(&about, &mut nodes, r, waited)?;
+    let n = &nodes[pick.at];
+    Some((n.id.clone(), n.name.clone(), pick.why))
+}
+
+/// Compare the same workload on both devices. A new copy has no history,
+/// and even a single speculative reply on the original can outrun a plain decode.
+pub(crate) fn replica_pick(about: &place::Model, nodes: &mut [place::Node], r: &Replicas, waited: Duration) -> Option<place::Opt> {
+    if waited < r.cached_after {
+        return None;
+    }
+    for n in nodes.iter_mut() {
+        n.observed = None;
+    }
+    let opts = place::rank(about, nodes, 0, place::Purpose::Load, &place::POLICY);
+    let here = opts.iter().find(|o| o.at == 0 && o.with.is_none())?.speed;
+    opts.into_iter().find(|o| {
         let n = &nodes[o.at];
         o.at != 0
             && o.feasible
             && !o.manual
+            && !o.draining
             && o.with.is_none()
             && !n.loaded
             && !n.loading
             && o.evict <= n.evictable.saturating_sub(n.recent)
             && o.ready_s <= r.max_ready_s
             && o.speed >= here * r.min_speed
-    })?;
-    let n = &nodes[pick.at];
-    Some((n.id.clone(), n.name.clone(), pick.why.clone()))
+            && (waited >= r.after
+                || (o.how == place::How::Load
+                    && o.device != "cpu"
+                    && n.requests == 0
+                    && n.reserved == 0
+                    && o.evict == 0
+                    && (n.unified
+                        || n.vram_free
+                            .is_none_or(|free| free >= n.need.unwrap_or(about.need).saturating_add(place::POLICY.vram_spare)))))
+    })
 }
 
 /// The tunables of moving a loaded model to a member much faster for it ([`migrate`]).
@@ -1536,7 +1572,7 @@ fn migrate_target(
     r: &Migrate,
     work: f64,
 ) -> Option<(String, String, String)> {
-    let (about, nodes) = placement_of(c, api, m, members);
+    let (about, nodes) = placement_of(c, api, m, members, true);
     let (here, pick) = migrate_pick(&about, nodes.clone(), r, work)?;
     let n = &nodes[pick.at];
     Some((

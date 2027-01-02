@@ -695,12 +695,19 @@ reaches the member that runs it. An older member does not send on a request it w
 ignores the count. That member's model need not have been listed anywhere else when the
 request came: a copy loaded later (by hand, or as below) is found at the next look.
 
-**More copies.** A member on which requests of a model it has loaded have waited for 20 s
-without a break, while no member that has the model loaded has a session free, has another
-member load a copy: the one the placement ranks first for it among the members that take
-models on request or list it, that have the room without unloading a model in use or used in
-the last 10 minutes, that would run it at a quarter of the speed here at least, and would be
-ready within 5 minutes (no long download); never more than three members with one model. One
+**More copies.** When every loaded copy is busy and chat requests keep waiting,
+the member with the queue looks for another machine to load the model.
+
+- After **2 seconds** it can start a copy on an idle GPU with the files already there.
+  This early start requires room without evicting other models. It skips members with
+  work in progress, reserved memory or too little reported free VRAM.
+- After **20 seconds** it can also consider a download, a shared local path or freeing
+  memory held by models unused for at least 10 minutes.
+
+In either case the planner asks for a copy that can be ready within 5 minutes and run at
+least a quarter as fast as the original. It compares the same hardware estimates on both
+members, even if a speculative decoder made a previous answer unusually fast.
+At most three members hold the model through automatic replication. One
 member decides for a model: the one with the lowest node id among those that have it loaded
 and requests of it waiting (`models[].queued` of their states); none decides while a member
 loads the model, and the one that did waits 5 minutes before the next. The waiting requests

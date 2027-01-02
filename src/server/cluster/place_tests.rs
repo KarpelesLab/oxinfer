@@ -872,6 +872,47 @@ fn glimmer_placement_never_compares_a_batch_peak_to_one_session() {
     assert_eq!(est(&opts, &nodes, "gpujp"), l);
 }
 
+#[test]
+fn a_cached_glimmer_copy_can_use_an_idle_l40s_early() {
+    use super::super::auto::{REPLICAS, replica_pick};
+    let model = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q8_0";
+    let bytes = 29_612_982_752;
+    let m = Model::new(model, Some("chat"), &[], bytes, bytes, true);
+    let cluster = real_cluster(bytes);
+    let mut shiro = cluster[0].clone();
+    shiro.loaded = true;
+    shiro.observed = Some(150.7);
+    shiro.requests = 5;
+    let gpujp = cluster[3].clone();
+    let pick = |peer: &Node, waited| replica_pick(&m, &mut [shiro.clone(), peer.clone()], &REPLICAS, waited);
+    let early = REPLICAS.cached_after;
+    assert!(pick(&gpujp, std::time::Duration::ZERO).is_none());
+    let o = pick(&gpujp, early).unwrap();
+    assert_eq!((o.at, o.device, o.fetch, o.evict), (1, "cuda", 0, 0));
+    assert!((24.0..28.0).contains(&o.speed));
+    // The early path never starts a download or competes with other work.
+    let mut other = gpujp.clone();
+    other.files = None;
+    other.hub_bps = Some(200e6);
+    assert!(pick(&other, early).is_none());
+    assert!(pick(&other, REPLICAS.after).is_some_and(|o| o.fetch == bytes));
+    other = gpujp.clone();
+    other.requests = 1;
+    assert!(pick(&other, early).is_none());
+    other = gpujp.clone();
+    other.free = Some(20 * GB);
+    other.evictable = 20 * GB;
+    assert!(pick(&other, early).is_none());
+    other = gpujp.clone();
+    other.vram_free = Some(20 * GB);
+    other.vram_idle = 20 * GB;
+    assert!(pick(&other, early).is_none());
+    other = gpujp.clone();
+    other.draining = true;
+    assert!(pick(&other, REPLICAS.after).is_none());
+    assert!(pick(&cluster[1], REPLICAS.after).is_none(), "keep the speed floor for slower GPUs");
+}
+
 /// The estimate of the whole model on member `name`.
 fn est(opts: &[Opt], nodes: &[Node], name: &str) -> f64 {
     opts.iter()
