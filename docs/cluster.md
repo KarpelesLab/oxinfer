@@ -628,10 +628,12 @@ estimated from the placement's figures ([Where a model goes](#where-a-model-goes
 - where it would be **loaded**: the time until it can answer there (a download when the files
   are missing, the load, idle models to unload) and its answer at the speed expected there.
 
-Those times are compared in steps of 25%; within one step, as before: a member where the
-model is loaded and has a free session, then one that would load it, then one where it is
-loaded and the request would wait; a chat request goes to the member its **conversation**
-last ran on while that member has a session free, as with static peers below (the member the
+Those times are compared in steps of 25%. An idle GPU with the chat model already loaded
+can take a new request immediately if its expected finish time is within 25% of the best
+queued option, even across a rounding boundary. Within a step, the first choice is a member
+with the model loaded and a free session, followed by one that would load it, then one where
+the request would wait. A chat request goes to the member its **conversation** last ran on
+while that member is healthy and has a session free, as with static peers below (the member the
 client talks to also says when the conversation started, `X-Oxinfer-Conversation-Time`, so that
 a member that takes it over writes the date of its first day in the prompt, as the first member
 did: [sessions.md](sessions.md#the-default-system-prompt)). So a model

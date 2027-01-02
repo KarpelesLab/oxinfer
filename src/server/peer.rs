@@ -512,6 +512,30 @@ pub(crate) fn loaded_finish(requests: usize, parallel: usize, per: f64) -> f64 {
     (rounds as f64 + 1.0) * per
 }
 
+/// Starting immediately on an idle accelerator wins a close call against
+/// queueing for a session. Two close finish times can straddle a rounding
+/// boundary in `finish_step`. Compare them before rounding, keeping the normal
+/// order for a substantially slower copy or a machine that would need a load.
+fn rank_finish(cands: &mut [Cand], finish: &[(usize, f64, bool)]) {
+    if finish.len() != cands.len() {
+        return;
+    }
+    let queued = cands
+        .iter()
+        .zip(finish)
+        .filter(|(c, _)| c.class == 2 && !c.suspect && !c.draining && !c.never)
+        .map(|(_, (_, secs, _))| *secs)
+        .reduce(f64::min);
+    for (c, &(at, secs, gpu_chat)) in cands.iter_mut().zip(finish) {
+        debug_assert_eq!(at, c.at);
+        let time = match queued {
+            Some(wait) if gpu_chat && c.class == 0 && c.requests == 0 && secs <= wait * 1.25 => wait.min(secs),
+            _ => secs,
+        };
+        c.finish = finish_step(time);
+    }
+}
+
 /// The tunables of handing a waiting request to another machine ([`Peers::offload`]).
 pub(crate) struct Offload {
     /// A request that would start here within this many seconds stays.
@@ -2921,7 +2945,7 @@ impl Peers {
             let r = lock(&self.routes);
             if let Some(&(at, _)) = r.last.get(&k)
                 && !r.inflight.contains_key(&k)
-                && let Some(pos) = cands.iter().position(|c| c.at == at && c.class == 0)
+                && let Some(pos) = cands.iter().position(|c| c.at == at && c.class == 0 && !c.suspect)
             {
                 let c = cands.remove(pos);
                 cands.insert(0, c);
@@ -3173,7 +3197,7 @@ impl Peers {
         }
         let horizon = place::POLICY.horizon_request;
         let enough = about.class.rule().enough;
-        let mut finish: Vec<(usize, f64)> = Vec::new();
+        let mut finish = Vec::with_capacity(cands.len());
         for c in cands.iter() {
             let Some(n) = at.iter().position(|a| *a == c.at) else { continue };
             let Some(o) = opts.iter().find(|o| o.at == n && !o.manual && o.feasible) else {
@@ -3184,15 +3208,11 @@ impl Peers {
                 1 => o.cost,
                 _ => loaded_finish(c.requests, c.parallel, per),
             };
-            finish.push((c.at, t));
+            finish.push((c.at, t, kind.as_deref() == Some("chat") && o.device != "cpu"));
         }
         // (Every machine has a figure, or none is used: a machine without one is not put
         // before or after the others for that.)
-        if finish.len() == cands.len() {
-            for c in cands.iter_mut() {
-                c.finish = finish.iter().find(|f| f.0 == c.at).map_or(0, |f| finish_step(f.1));
-            }
-        }
+        rank_finish(cands, &finish);
     }
 
     /// [`Peers::prefer`] for a model no machine lists: the place of each machine of `cands` in
@@ -4337,6 +4357,38 @@ mod tests {
             rank(&mut v);
             v.iter().map(|c| c.at).collect::<Vec<_>>()
         };
+        // One whole round ahead on a busy GPU. A free session on a second
+        // one gives the caller a first token now, at similar total latency.
+        let overflow = |other: Cand, seconds, gpu| {
+            let mut v = vec![
+                Cand {
+                    requests: 1,
+                    ..c(0, 2, "1")
+                },
+                other,
+            ];
+            rank_finish(&mut v, &[(0, 10.0, true), (1, seconds, gpu)]);
+            order(v)
+        };
+        let idle = c(1, 0, "1");
+        assert!(finish_step(12.0) > finish_step(10.0));
+        assert_eq!(overflow(idle, 12.0, true), [1, 0]);
+        assert_eq!(overflow(idle, 16.0, true), [0, 1]);
+        assert_eq!(overflow(idle, 12.0, false), [0, 1]);
+        assert_eq!(
+            overflow(
+                Cand {
+                    requests: 1,
+                    parallel: 2,
+                    ..idle
+                },
+                12.0,
+                true
+            ),
+            [0, 1]
+        );
+        assert_eq!(overflow(Cand { suspect: true, ..idle }, 12.0, true), [0, 1]);
+        assert_eq!(overflow(c(1, 1, "1"), 12.0, true), [0, 1]);
         assert!(version_fields("0.0.24") < version_fields("0.0.25") && version_fields("v0.1.0-rc2") > version_fields("0.0.99"));
         assert_eq!(version_fields("0.0.24"), [0, 0, 24, 0]);
         // Among machines that would load the model: the newest oxinfer, whatever their order.
