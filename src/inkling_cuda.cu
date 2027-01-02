@@ -2459,10 +2459,15 @@ __device__ __forceinline__ float2 dqs(const u8* row, u32 b, u32 half) {
 // (expert, first entry, entries) per tile of at most GBM entries.
 // GROUP: Inkling's selected GB10 experts. Their activations have
 // already been split into pairs of halves in split_rows.
+template <int K> struct MQ;
+__device__ __forceinline__ void bytes_h2(u32 w, u32 off, u32& lo, u32& hi);
 __device__ __forceinline__ void ldsm_x4(u32* r, const void* p);
 template <int K, bool LX = false, bool GROUP = false>
 __device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p, const W* xtab = nullptr, const u32* xlist = nullptr,
                                            const u32* xtiles = nullptr, u32 adiv = 1) {
+    // These grid and E2M1 codes fit in signed bytes. Reuse the int8
+    // matvec unpacker but keep the exact f32 scales below.
+    constexpr bool PACK = GROUP && (K == K_IQ2_XS || K == K_IQ2_S || K == K_NVFP4);
     // The activations' halves, the weights' values, per 16-wide step the scales and minima of the
     // weight rows and the activations' sums; the 64 x 65 outputs of the act epilogue after.
     __shared__ __align__(16) u32 smem[GBM * 65 > 3 * GBM * GLD + 6 * 64 ? GBM * 65 : 3 * GBM * GLD + 6 * 64];
@@ -2569,12 +2574,23 @@ __device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p, const
         Xsm[lh * 64 + lr] = xs;
         // W: the 16 values of half lh (exact in f16), its scale and minimum.
         if (wok) {
+            if constexpr (PACK) {
+                MQ<K> q;
+                q.load(wrow, b);
 #pragma unroll
-            for (int i = 0; i < 4; i++) {
-                float4 v = dqi<K>(wrow, b, 4 * lh + i);
-                u32 at = lr * GLD + 8 * lh + 2 * i;
-                Bs[at] = pack_h2(v.x, v.y);
-                Bs[at + 1] = pack_h2(v.z, v.w);
+                for (int i = 0; i < 4; i++) {
+                    u32 at = lr * GLD + 8 * lh + 2 * i;
+                    // Bias each signed byte by 128 before converting to half.
+                    bytes_h2((u32)q.w[4 * lh + i] ^ 0x80808080u, 0x64806480u, Bs[at], Bs[at + 1]);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    float4 v = dqi<K>(wrow, b, 4 * lh + i);
+                    u32 at = lr * GLD + 8 * lh + 2 * i;
+                    Bs[at] = pack_h2(v.x, v.y);
+                    Bs[at + 1] = pack_h2(v.z, v.w);
+                }
             }
             float2 sm = dqs<K>(wrow, b, lh);
             if constexpr (BLOCK_SCALED(K)) {
@@ -2638,7 +2654,8 @@ __device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p, const
                 }
             }
 #pragma unroll
-            for (int mt = 0; mt < 2; mt++)
+            for (int mt = 0; mt < 2; mt++) {
+                if (PACK && wm + 16 * mt >= nr) continue;
 #pragma unroll
                 for (int nt = 0; nt < 4; nt++) {
                     float st[4] = {0.f, 0.f, 0.f, 0.f}, stl[4] = {0.f, 0.f, 0.f, 0.f};
@@ -2652,6 +2669,7 @@ __device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p, const
                         if constexpr (has_min<K>()) acc[mt][nt][q] += Smn[kk * 64 + cc] * Xsm[kk * 64 + rr];
                     }
                 }
+            }
         }
         __syncthreads();
     }
@@ -2693,20 +2711,38 @@ __device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p, const
 }
 
 #if __CUDA_ARCH__ == 1210 && !defined(GGML_ONLY)
-// Five blocks per SM leave enough registers for the unpacked rows
-// while other expert tiles wait on their weights.
-#define GROUPED_SPLIT(K) \
-extern "C" __global__ void __launch_bounds__(128, 5) gemmi_group_##K(W w, GemmP p) { \
+// Five blocks per SM for most formats. Leave the compiler its
+// choice of register count for the larger IQ gate kernels.
+#define GROUPED_SPLIT(K, ...) \
+extern "C" __global__ void __launch_bounds__(__VA_ARGS__) gemmi_group_##K(W w, GemmP p) { \
     gemmi_body<K, false, true>(w, p); \
 }
 #ifdef HAS_6
-GROUPED_SPLIT(6)
+GROUPED_SPLIT(6, 128, 5)
 #endif
 #ifdef HAS_8
-GROUPED_SPLIT(8)
+GROUPED_SPLIT(8, 128, 5)
 #endif
 #ifdef HAS_12
-GROUPED_SPLIT(12)
+GROUPED_SPLIT(12, 128, 5)
+#endif
+#ifdef HAS_16
+GROUPED_SPLIT(16, 128)
+#endif
+#ifdef HAS_17
+GROUPED_SPLIT(17, 128, 5)
+#endif
+#ifdef HAS_18
+GROUPED_SPLIT(18, 128)
+#endif
+#ifdef HAS_20
+GROUPED_SPLIT(20, 128)
+#endif
+#ifdef HAS_22
+GROUPED_SPLIT(22, 128)
+#endif
+#ifdef HAS_40
+GROUPED_SPLIT(40, 128, 5)
 #endif
 #endif
 
@@ -3062,7 +3098,6 @@ __device__ __forceinline__ GhSmem<BM, BN>& gh_smem() {
 // the local scale is at most 62 * 31 = 1922, exact in f16. Apply the
 // power-of-two divisor there, too. Multiplying by the stored f16 scale
 // last gives exactly the single rounding of dq followed by pack_h2.
-template <int K> struct MQ;
 template <int K>
 __device__ __forceinline__ void iq32h(const u8* row, u32 b, u32* out) {
     MQ<K> x;

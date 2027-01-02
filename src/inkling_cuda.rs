@@ -1820,7 +1820,7 @@ impl Engine {
                     } else {
                         get(&format!("moe_dnt_{k}"))?
                     },
-                    if be.is_gb10() && matches!(k, 6 | 8 | 12) {
+                    if be.is_gb10() && matches!(k, 6 | 8 | 12 | 16..=18 | 20 | 22 | 40) {
                         get(&format!("gemmi_group_{k}")).unwrap_or(std::ptr::null_mut())
                     } else {
                         std::ptr::null_mut()
@@ -5446,7 +5446,7 @@ mod tests {
         if !be.is_gb10() {
             return;
         }
-        let mut e = split(Engine::bare(be, &[6, 8, 12]).unwrap());
+        let mut e = split(Engine::bare(be, &[6, 8, 12, 16, 17, 18, 20, 22, 40]).unwrap());
         let mut seed = 997;
         let n = 512;
         let lengths = [1, 15, 16, 17, 31, 32, 33, 63, 64];
@@ -5467,7 +5467,8 @@ mod tests {
         e.xsplit = (zeros(&e, pairs), zeros(&e, pairs), pairs);
         let (xh, xl) = e.split(x, n, rows, n);
         assert_ne!(xh, 0);
-        for kind in [GgmlType::Q5_0, GgmlType::Q8_0, GgmlType::Q4_K] {
+        use GgmlType::{IQ2_S, IQ2_XS, IQ2_XXS, IQ3_XXS, IQ4_NL, NVFP4, Q4_K, Q5_0, Q8_0};
+        for kind in [Q5_0, Q8_0, Q4_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ4_NL, IQ2_S, NVFP4] {
             let mi = 41;
             let ws = [(); 2].map(|_| gguf(kind, 2 * mi, n, &mut seed));
             let dw = e.up_lins(&[&ws[0], &ws[1]], 2 * mi, n, &e.kfuncs).unwrap();
