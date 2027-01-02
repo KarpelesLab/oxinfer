@@ -204,6 +204,8 @@ struct Dw {
     gdown_t: F,
     /// The split GEMM with the weights' exact values and per-16 scales (`gemmi_*`).
     gemmi: F,
+    /// GB10 grouped split GEMM for pre-split activations.
+    gemmi_group: F,
     /// `mv` and `mvm` over a pass of 2 to [`MV_T`] tokens, the matrix read once for a window of
     /// 8 of them (`mvt_*`, `mvmt_*`).
     mvt: F,
@@ -215,7 +217,7 @@ struct Dw {
 }
 
 /// Kernels per weight kind ([`Dw`]'s).
-const NKF: usize = 13;
+const NKF: usize = 14;
 
 impl Dw {
     /// The prefill GEMM: by default the activations split into pairs of halves and the weights'
@@ -229,6 +231,15 @@ impl Dw {
         } else {
             // f32 / bf16 weights take the split of both operands (`gemmi_*` falls back to it).
             self.gemmi
+        }
+    }
+    /// An expert GEMM has whole 32-value blocks and a tile table.
+    /// Keep the general kernels if the split buffer is unavailable.
+    fn expert_gemm(&self, split: bool, sp: (u64, u64)) -> F {
+        if split && sp.0 != 0 && sp.1 != 0 && !self.gemmi_group.is_null() {
+            self.gemmi_group
+        } else {
+            self.gemm_f(split)
         }
     }
 }
@@ -1801,6 +1812,11 @@ impl Engine {
                     get(&format!("mvmt_{k}"))?,
                     get(&format!("moe_gut_{k}"))?,
                     get(&format!("moe_dnt_{k}"))?,
+                    if be.is_gb10() && matches!(k, 6 | 8 | 12) {
+                        get(&format!("gemmi_group_{k}")).unwrap_or(std::ptr::null_mut())
+                    } else {
+                        std::ptr::null_mut()
+                    },
                 ],
             );
         }
@@ -1840,6 +1856,7 @@ impl Engine {
                 gout: null,
                 gdown_t: null,
                 gemmi: null,
+                gemmi_group: null,
                 mvt: null,
                 mvmt: null,
                 gut: null,
@@ -2240,6 +2257,7 @@ impl Engine {
             gdown: f[5],
             gout: f[6],
             gemmi: f[7],
+            gemmi_group: f[13],
             gdown_t: f[8],
             mvt: f[9],
             mvmt: f[10],
@@ -2272,6 +2290,7 @@ impl Engine {
             gdown: f[5],
             gout: f[6],
             gemmi: f[7],
+            gemmi_group: f[13],
             gdown_t: f[8],
             mvt: f[9],
             mvmt: f[10],
@@ -2533,7 +2552,8 @@ impl Engine {
                             "mvt",
                             "mvmt",
                             "moe_gut",
-                            "moe_dnt"
+                            "moe_dnt",
+                            "gemmi_group"
                         ][i]
                     );
                 }
@@ -3336,7 +3356,7 @@ impl Engine {
             ..Default::default()
         };
         self.go(
-            gu.gemm_f(self.split_gemm()),
+            gu.expert_gemm(self.split_gemm(), sp),
             (ceil(mi, 32), max_tiles as u32, 1),
             128,
             &mut args![gu.a, p],
@@ -3359,7 +3379,7 @@ impl Engine {
             ..Default::default()
         };
         self.go(
-            dn.gemm_f(self.split_gemm()),
+            dn.expert_gemm(self.split_gemm(), sp),
             (ceil(h, 64), max_tiles as u32, 1),
             128,
             &mut args![dn.a, p],
@@ -5407,6 +5427,76 @@ mod tests {
 
     fn situ(g: f64, u: f64, beta: f64, lbeta: f64) -> f64 {
         beta * (g / beta).tanh() / (1.0 + (-g).exp()) * lbeta * (u / lbeta).tanh()
+    }
+
+    /// The GB10 grouped GEMM must match the split reference, also for
+    /// partially filled expert tiles and output groups. Exercise both
+    /// orders of the gate/up rows and the weighted down projection.
+    #[test]
+    fn gb10_grouped_prompts_match_split() {
+        let Some(be) = backend() else { return };
+        if !be.is_gb10() {
+            return;
+        }
+        let mut e = split(Engine::bare(be, &[6, 8, 12]).unwrap());
+        let mut seed = 997;
+        let n = 512;
+        let lengths = [1, 15, 16, 17, 31, 32, 33, 63, 64];
+        let rows: usize = lengths.iter().sum();
+        let mut tiles = Vec::new();
+        let mut pos = 0;
+        for (i, &len) in lengths.iter().enumerate() {
+            tiles.extend([(i % 2) as u32, pos, len as u32]);
+            pos += len as u32;
+        }
+        let indices = |v: &[u32]| e.up_bytes(&v.iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<_>>()).unwrap();
+        let ntiles = indices(&[lengths.len() as u32]);
+        let tiles = indices(&tiles);
+        let gidx = indices(&(0..rows as u32).rev().collect::<Vec<_>>());
+        let wrow = e.upf(&rnds(rows, &mut seed, 0.3)).unwrap();
+        let x = e.upf(&rnds(rows * n, &mut seed, 1.0)).unwrap();
+        let pairs = rows * n / 2;
+        e.xsplit = (zeros(&e, pairs), zeros(&e, pairs), pairs);
+        let (xh, xl) = e.split(x, n, rows, n);
+        assert_ne!(xh, 0);
+        for kind in [GgmlType::Q5_0, GgmlType::Q8_0, GgmlType::Q4_K] {
+            let mi = 41;
+            let ws = [(); 2].map(|_| gguf(kind, 2 * mi, n, &mut seed));
+            let dw = e.up_lins(&[&ws[0], &ws[1]], 2 * mi, n, &e.kfuncs).unwrap();
+            assert!(!dw.gemmi_group.is_null());
+            assert_eq!(dw.expert_gemm(false, (xh, xl)), dw.gemm);
+            assert_eq!(dw.expert_gemm(true, (0, 0)), dw.gemmi);
+            assert_eq!(dw.expert_gemm(true, (xh, xl)), dw.gemmi_group);
+            for (mode, inter) in [(2, 0), (2, 1), (3, 0)] {
+                let ys = if mode == 2 { mi + 1 } else { 2 * mi + 1 };
+                let run = |f| {
+                    let p = GemmP {
+                        x,
+                        y: zeros(&e, rows * ys),
+                        gidx: if mode == 2 { gidx } else { 0 },
+                        tiles,
+                        ntiles,
+                        wrow,
+                        xh,
+                        xl,
+                        n_in: n as u32,
+                        n_out: (2 * mi) as u32,
+                        rows: rows as u32,
+                        xs: n as u32,
+                        ys: ys as u32,
+                        mode,
+                        mi: mi as u32,
+                        inter,
+                        beta: 2.75,
+                        lbeta: 1.5,
+                        ..Default::default()
+                    };
+                    e.go(f, (2, lengths.len() as u32 + 1, 1), 128, &mut args![dw.a, p]);
+                    down_bytes(&e, p.y, rows * ys * 4)
+                };
+                assert!(run(dw.gemmi_group) == run(dw.gemmi), "{kind:?} mode {mode} inter {inter}");
+            }
+        }
     }
 
     /// The router, the top k and the experts, on the decode path (2 tokens) and the prefill path

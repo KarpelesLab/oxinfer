@@ -2434,12 +2434,15 @@ __device__ __forceinline__ float2 dqs(const u8* row, u32 b, u32 half) {
 // (`xtab[e]`) by the rows of its entries (`xlist[i] / adiv`: the token's row for the gate / up,
 // the entry's for the down) into the entries' output rows; `xtiles` holds the tiles' count then
 // (expert, first entry, entries) per tile of at most GBM entries.
-template <int K, bool LX = false>
+// GROUP: Inkling's selected GB10 experts. Their activations have
+// already been split into pairs of halves in split_rows.
+__device__ __forceinline__ void ldsm_x4(u32* r, const void* p);
+template <int K, bool LX = false, bool GROUP = false>
 __device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p, const W* xtab = nullptr, const u32* xlist = nullptr,
                                            const u32* xtiles = nullptr, u32 adiv = 1) {
     // The activations' halves, the weights' values, per 16-wide step the scales and minima of the
     // weight rows and the activations' sums; the 64 x 65 outputs of the act epilogue after.
-    __shared__ u32 smem[GBM * 65 > 3 * GBM * GLD + 6 * 64 ? GBM * 65 : 3 * GBM * GLD + 6 * 64];
+    __shared__ __align__(16) u32 smem[GBM * 65 > 3 * GBM * GLD + 6 * 64 ? GBM * 65 : 3 * GBM * GLD + 6 * 64];
     u32* As = smem;
     u32* Al = smem + GBM * GLD;
     u32* Bs = smem + 2 * GBM * GLD;
@@ -2510,7 +2513,7 @@ __device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p, const
     for (u32 b = 0; b < nb; b++) {
         // X: this thread's 16 values (half lh of the step) as split halves, and their sum.
         float xs = 0.f;
-        if (xhr) {
+        if (GROUP ? lr < nr : xhr != nullptr) {
             const uint4* ph = (const uint4*)(xhr + 16 * b + 8 * lh);
             const uint4* pl = (const uint4*)(xlr + 16 * b + 8 * lh);
             uint4 h0 = ph[0], h1 = ph[1], l0 = pl[0], l1 = pl[1];
@@ -2526,7 +2529,7 @@ __device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p, const
                     xs += (v.x + v.y) + (v.z + v.w);
                 }
             }
-        } else if (xrow) {
+        } else if (!GROUP && xrow) {
             const float4* xp = (const float4*)(xrow + 32 * b + 16 * lh);
 #pragma unroll
             for (int i = 0; i < 4; i++) {
@@ -2567,25 +2570,49 @@ __device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p, const
         __syncthreads();
 #pragma unroll
         for (int kk = 0; kk < 2; kk++) {
+            // All warps stage the weights. Only the warps with live
+            // activation rows need to multiply them.
+            if constexpr (GROUP) {
+                if (wm >= nr) continue;
+            }
             u32 kb = 8 * kk;
             u32 af[2][4], al[2][4], bf[4][2];
+            if constexpr (GROUP) {
 #pragma unroll
-            for (int mt = 0; mt < 2; mt++) {
-                u32 rb = (wm + 16 * mt + g) * GLD + kb + c4;
-                af[mt][0] = As[rb];
-                af[mt][1] = As[rb + 8 * GLD];
-                af[mt][2] = As[rb + 4];
-                af[mt][3] = As[rb + 8 * GLD + 4];
-                al[mt][0] = Al[rb];
-                al[mt][1] = Al[rb + 8 * GLD];
-                al[mt][2] = Al[rb + 4];
-                al[mt][3] = Al[rb + 8 * GLD + 4];
-            }
+                for (int mt = 0; mt < 2; mt++) {
+                    u32 rb = (wm + 16 * mt + (lane & 15)) * GLD + kb + 4 * (lane >> 4);
+                    ldsm_x4(af[mt], &As[rb]);
+                    ldsm_x4(al[mt], &Al[rb]);
+                }
 #pragma unroll
-            for (int nt = 0; nt < 4; nt++) {
-                u32 cb = (wn + 8 * nt + g) * GLD + kb + c4;
-                bf[nt][0] = Bs[cb];
-                bf[nt][1] = Bs[cb + 4];
+                for (int np = 0; np < 2; np++) {
+                    u32 r = wn + 16 * np + (lane & 7) + 8 * (lane >> 4), c = kb + 4 * ((lane >> 3) & 1);
+                    u32 t4[4];
+                    ldsm_x4(t4, &Bs[r * GLD + c]);
+                    bf[2 * np][0] = t4[0];
+                    bf[2 * np][1] = t4[1];
+                    bf[2 * np + 1][0] = t4[2];
+                    bf[2 * np + 1][1] = t4[3];
+                }
+            } else {
+#pragma unroll
+                for (int mt = 0; mt < 2; mt++) {
+                    u32 rb = (wm + 16 * mt + g) * GLD + kb + c4;
+                    af[mt][0] = As[rb];
+                    af[mt][1] = As[rb + 8 * GLD];
+                    af[mt][2] = As[rb + 4];
+                    af[mt][3] = As[rb + 8 * GLD + 4];
+                    al[mt][0] = Al[rb];
+                    al[mt][1] = Al[rb + 8 * GLD];
+                    al[mt][2] = Al[rb + 4];
+                    al[mt][3] = Al[rb + 8 * GLD + 4];
+                }
+#pragma unroll
+                for (int nt = 0; nt < 4; nt++) {
+                    u32 cb = (wn + 8 * nt + g) * GLD + kb + c4;
+                    bf[nt][0] = Bs[cb];
+                    bf[nt][1] = Bs[cb + 4];
+                }
             }
 #pragma unroll
             for (int mt = 0; mt < 2; mt++)
@@ -2641,6 +2668,24 @@ __device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p, const
                 }
             }
 }
+
+#if __CUDA_ARCH__ == 1210 && !defined(GGML_ONLY)
+// Five blocks per SM leave enough registers for the unpacked rows
+// while other expert tiles wait on their weights.
+#define GROUPED_SPLIT(K) \
+extern "C" __global__ void __launch_bounds__(128, 5) gemmi_group_##K(W w, GemmP p) { \
+    gemmi_body<K, false, true>(w, p); \
+}
+#ifdef HAS_6
+GROUPED_SPLIT(6)
+#endif
+#ifdef HAS_8
+GROUPED_SPLIT(8)
+#endif
+#ifdef HAS_12
+GROUPED_SPLIT(12)
+#endif
+#endif
 
 // ---- The fast prefill GEMM of the language models' plans (`gemmh_K`, `GGML_ONLY`): Y[m][n] (+)=
 // sum_k X[m][k] W[n][k] with X as f16 rows (`dhalf_t` converts them once per GEMM, rows `xs`

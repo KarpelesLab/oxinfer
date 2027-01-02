@@ -2632,6 +2632,11 @@ impl CudaBackend {
         unsafe { self.cu.cuCtxSetCurrent(self.ctx) == 0 }
     }
 
+    /// GB10 requires both compute capability 12.1 and integrated memory.
+    pub(crate) fn is_gb10(&self) -> bool {
+        self.sm == (12, 1) && self.integrated
+    }
+
     fn check(&self, rc: c_int, what: &str) -> Result<()> {
         check(&self.cu, rc, what)
     }
@@ -3189,7 +3194,7 @@ impl CudaBackend {
                         [std::ptr::null_mut(); 2]
                     }
                 };
-                let gb10 = self.sm == (12, 1) && self.integrated;
+                let gb10 = self.is_gb10();
                 let q8_0 = id == crate::ggml::GgmlType::Q8_0 as u32;
                 let gb10_planes = gb10 && mvqm_min > 0;
                 let mma = if gb10_planes && mvqt_rows(id) == 1 {
@@ -3654,7 +3659,7 @@ impl CudaBackend {
     /// parallelism is restricted to GB10 with ample host resources.
     fn compile_workers(&self) -> (usize, bool) {
         let setting = std::env::var("OXINFER_CUDA_PRECOMPILE").ok();
-        let automatic = setting.is_none() && self.integrated && self.sm == (12, 1);
+        let automatic = setting.is_none() && self.is_gb10();
         let requested = setting.and_then(|s| s.parse().ok()).unwrap_or(if automatic { 8 } else { 0 });
         if requested < 2 {
             return (0, automatic);
@@ -4394,8 +4399,7 @@ impl CudaBackend {
             &mut gpr as *mut u32 as *mut c_void,
             &mut gk as *mut u32 as *mut c_void,
         ];
-        if self.integrated
-            && self.sm == (12, 1)
+        if self.is_gb10()
             && t_pad >= 128
             && p_w.is_multiple_of(16)
             && n_out / TILE <= GRID_Y_MAX
@@ -6419,11 +6423,7 @@ impl Backend for CudaBackend {
                 return (0, 0);
             };
             let get = |name| self.module_kernel(module, name).map_or(0, |f| f as usize);
-            let vector = if self.sm == (12, 1) && self.integrated {
-                get("router_logits4")
-            } else {
-                0
-            };
+            let vector = if self.is_gb10() { get("router_logits4") } else { 0 };
             (get("router_logits"), vector)
         });
         // The pipelined kernel copies whole 32 × 32 tiles in aligned
@@ -6925,8 +6925,7 @@ impl Backend for CudaBackend {
     }
 
     fn wide_glimmer_rows(&self, kind: crate::ggml::GgmlType) -> bool {
-        self.sm == (12, 1)
-            && self.integrated
+        self.is_gb10()
             && decode::effective_planes(1) == 1
             && decode::mvqt_on()
             && ((mvq_nvfp4(kind) && mvqt_rows(kind as u32) == 4)
@@ -6948,7 +6947,7 @@ impl Backend for CudaBackend {
     }
 
     fn wide_qwen4_rows(&self) -> bool {
-        self.sm == (12, 1) && self.integrated
+        self.is_gb10()
     }
 
     fn decode_plan_rows<'s>(&'s self, g: &crate::gpu::decode::Graph, rows: usize) -> Option<Box<dyn crate::gpu::decode::DecodePlan + 's>> {
