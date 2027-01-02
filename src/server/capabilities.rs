@@ -484,6 +484,8 @@ fn catalog_preview(row: &mut Value, kind: Option<Kind>, entry: &super::registry:
         if no_projector || !cfg!(feature = "media") {
             caps.retain(|c| !matches!(c, ImageInput | VideoInput | AudioInput));
         }
+    } else if let Some(sd) = super::registry::SdKind::catalog(model) {
+        row["sd"] = sd.describe();
     } else if caps.contains(&Control) {
         if model.repo.contains("FLUX") {
             if matches!(entry.spec.option("vae_encoder"), Some("0" | "false" | "no")) {

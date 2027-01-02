@@ -558,7 +558,9 @@ impl Entry {
                     crate::advisor::Kind::Embedding => Some((Kind::Embedding, None)),
                     crate::advisor::Kind::Image if m.repo == "ByteDance-Seed/BAGEL-7B-MoT" => Some((Kind::Image, Some(ImageKind::Bagel))),
                     crate::advisor::Kind::Image if m.repo.starts_with("deepseek-ai/Janus") => Some((Kind::Image, Some(ImageKind::Janus))),
-                    crate::advisor::Kind::Image => SdKind::catalog(m).map(|kind| (Kind::Image, Some(ImageKind::Sd(Some(kind))))),
+                    crate::advisor::Kind::Image if m.can(crate::advisor::Cap::SizeConditioning) => {
+                        SdKind::catalog(m).map(|kind| (Kind::Image, Some(ImageKind::Sd(Some(kind)))))
+                    }
                     #[cfg(feature = "media")]
                     crate::advisor::Kind::Video if m.repo == crate::magi2::PREVIEW_REPO => Some((Kind::Video, None)),
                     crate::advisor::Kind::Video if !crate::magi2::is_repo(m.repo) => Some((Kind::Video, None)),

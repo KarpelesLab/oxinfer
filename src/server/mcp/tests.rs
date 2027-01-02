@@ -884,6 +884,10 @@ fn catalog_previews_follow_the_source_and_yield_to_detected_capabilities() {
     let rows = api.models_local_json();
     let row = |id: &str| rows.iter().find(|m| m["id"] == id).unwrap();
     assert_eq!(row("draw")["kind"], "image");
+    assert_eq!(row("draw")["capabilities_source"], "catalog");
+    assert_eq!(row("draw")["sd"]["family"], "sd2");
+    assert_eq!(row("draw")["sd"]["hires_fix"], false);
+    assert!(row("draw")["sd"].get("clip_skip_max").is_none());
     assert_eq!(row("draw")["capabilities"], json!(["text-to-image", "image-to-image"]));
     assert_eq!(row("layers")["capabilities"], json!(["layer-decomposition"]));
     assert_eq!(row("plain")["kind"], "chat");
