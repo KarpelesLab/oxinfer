@@ -999,6 +999,10 @@ impl Cluster {
         lock(&self.st).ident.node_id.clone()
     }
 
+    pub(super) fn local_name(&self) -> &str {
+        self.name.as_deref().unwrap_or("local")
+    }
+
     pub fn enabled(&self) -> bool {
         lock(&self.st).enabled
     }

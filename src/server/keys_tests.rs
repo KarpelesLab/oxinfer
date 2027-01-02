@@ -84,6 +84,7 @@ const MANAGEMENT: &[(&str, &str, bool)] = &[
     ("POST", "/v1/cluster/probe", true),
     // The cluster's models and downloads.
     ("POST", "/v1/cluster/models/place", true),
+    ("POST", "/v1/cluster/models/route", true),
     ("POST", "/v1/cluster/models/load", true),
     ("POST", "/v1/cluster/models/unload", true),
     ("GET", "/v1/cluster/downloads", true),

@@ -538,6 +538,19 @@ fn routing_and_placement() {
         .find(|x| x["id"] == "only-a")
         .expect("only-a is listed on b");
     assert_eq!(only_a["nodes"].as_array().unwrap().len(), 1);
+    // Previewing a fresh request through b points to a and leaves both models cold.
+    let preview = |body| post(b.addr(), "/v1/cluster/models/route", body);
+    assert_eq!(preview(json!({})).0, 400);
+    assert_eq!(preview(json!({"model":"  "})).0, 400);
+    let (status, unknown) = preview(json!({"model":"org/unlisted"}));
+    assert_eq!(status, 200);
+    assert_eq!(unknown["candidates"], json!([]));
+    let (status, plan) = preview(json!({"model":"only-a"}));
+    assert_eq!(status, 200, "{plan}");
+    assert_eq!(plan["candidates"][0]["id"], a.id());
+    assert_eq!(plan["candidates"][0]["state"], "load");
+    assert_eq!(plan["candidates"][0]["available"], 0);
+    assert!(a.api.models().iter().all(|x| !x.2));
     // Asked of b, run by a.
     let (status, out) = chat(b.addr(), "only-a", "hello");
     assert_eq!(status, 200, "{out}");
@@ -1160,6 +1173,7 @@ fn the_models_of_the_cluster_from_any_member() {
         ("models/load", json!({"model": m, "id": "x", "options": {"device": "cpu"}})),
         ("models/unload", json!({"id": "listed"})),
         ("models/place", json!({"model": "org/small"})),
+        ("models/route", json!({"model": "listed"})),
         ("downloads", json!({"model": "org/small", "member": "self"})),
         ("downloads/cancel", json!({"id": "dl-1"})),
     ];

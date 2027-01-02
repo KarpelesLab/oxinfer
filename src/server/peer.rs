@@ -415,6 +415,17 @@ impl Drop for Peer {
     }
 }
 
+/// Unrounded figures behind a queue comparison. The tier used for routing can
+/// promote an idle GPU with a close estimate, so report the original time.
+#[derive(Clone, Copy, Debug)]
+struct AnswerEstimate {
+    seconds: f64,
+    speed: f64,
+    device: &'static str,
+    basis: place::Basis,
+    gpu_chat: bool,
+}
+
 /// A machine a request may run on, as [`Peers::plan`] ranks it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cand {
@@ -432,6 +443,7 @@ pub(crate) struct Cand {
     /// expected there ([`Peers::prefer`]). 0 for all when nothing tells them apart, and then
     /// the class decides as before.
     pub finish: u16,
+    estimate: Option<AnswerEstimate>,
     /// The requests the model runs at once there.
     pub parallel: usize,
     /// To load, and it does not fit in the memory free now (idle models would be unloaded).
@@ -516,18 +528,19 @@ pub(crate) fn loaded_finish(requests: usize, parallel: usize, per: f64) -> f64 {
 /// queueing for a session. Two close finish times can straddle a rounding
 /// boundary in `finish_step`. Compare them before rounding, keeping the normal
 /// order for a substantially slower copy or a machine that would need a load.
-fn rank_finish(cands: &mut [Cand], finish: &[(usize, f64, bool)]) {
-    if finish.len() != cands.len() {
+fn rank_finish(cands: &mut [Cand]) {
+    if cands.iter().any(|c| c.estimate.is_none()) {
         return;
     }
     let queued = cands
         .iter()
-        .zip(finish)
-        .filter(|(c, _)| c.class == 2 && !c.suspect && !c.draining && !c.never)
-        .map(|(_, (_, secs, _))| *secs)
+        .filter(|c| c.class == 2 && !c.suspect && !c.draining && !c.never)
+        .filter_map(|c| c.estimate.map(|e| e.seconds))
         .reduce(f64::min);
-    for (c, &(at, secs, gpu_chat)) in cands.iter_mut().zip(finish) {
-        debug_assert_eq!(at, c.at);
+    for c in cands {
+        let AnswerEstimate {
+            seconds: secs, gpu_chat, ..
+        } = c.estimate.unwrap();
         let time = match queued {
             Some(wait) if gpu_chat && c.class == 0 && c.requests == 0 && secs <= wait * 1.25 => wait.min(secs),
             _ => secs,
@@ -2823,110 +2836,7 @@ impl Peers {
         let (key, started) = self.route_conversation(req, path, &model, api.opts.prompt_clock.now());
         // One request at a time from here to its count on the machine chosen.
         let _one = lock(&self.planning);
-        // A loaded model with a free session first (class 0), then one to load (1), then one
-        // whose requests would wait (2). Among machines that would load it: one with the memory
-        // free now, one with the files. Then the newest oxinfer, a GPU before a CPU, fewer
-        // requests, the nearest, this machine. A machine whose memory the model can never fit
-        // in comes last, and is left out when another can take it.
-        let class = |loaded: bool, n: usize, parallel: usize| match (loaded, n < parallel) {
-            (true, true) => 0,
-            (false, _) => 1,
-            (true, false) => 2,
-        };
-        let mut cands: Vec<Cand> = Vec::new();
-        if let Some(m) = &local {
-            let n = api
-                .activity
-                .requests()
-                .iter()
-                .filter(|r| r.peer.is_none() && r.model.as_deref().is_some_and(|x| x == model || learn::base_model(x) == model))
-                .count();
-            // (Those chosen for this machine that have not reached it yet count too.)
-            let n = n.max(lock(&self.local).get(&model).copied().unwrap_or(0));
-            // (The front of a split of it, its load under way: it has the model as much as a
-            // machine that has it loaded. It would never fit here whole.)
-            let class = class(m.loaded || m.split.is_some(), n, parallel_of(api, m));
-            let size = api.models.size_on_disk(&m.spec);
-            let need = api.models.need_of(&m.spec);
-            // (A request of it that is stuck here, or was a moment ago.)
-            let stuck =
-                self.suspect_here(&model)
-                    || api.activity.requests().iter().any(|r| {
-                        r.peer.is_none() && r.stalled.is_some() && r.model.as_deref().is_some_and(|x| learn::base_model(x) == model)
-                    });
-            cands.push(Cand {
-                draining: api.cluster.auto.draining(),
-                never: class == 1 && (api.models.budget().is_some_and(|b| need > b) || !api.models.can_hold(need)),
-                class,
-                finish: 0,
-                parallel: parallel_of(api, m),
-                suspect: stuck,
-                no_room: class == 1 && api.memory_free().is_some_and(|f| need > f),
-                no_files: class == 1 && size.is_none(),
-                pref: 0,
-                version: version_fields(api.cluster.version()),
-                device: api.cluster.device_rank(),
-                requests: n,
-                far: 0,
-                at: 0,
-            });
-        }
-        // What the model takes, for a machine that lists it without its files (it says nothing
-        // of the memory then): what it takes where the files are.
-        let said = |m: &PeerModel| m.entry.get("need").and_then(Value::as_u64);
-        let known = remote
-            .iter()
-            .flatten()
-            .filter_map(said)
-            .chain(local.as_ref().map(|m| api.models.need_of(&m.spec)).filter(|n| *n > 0))
-            .max();
-        for (i, m) in remote.iter().enumerate() {
-            let Some(m) = m else { continue };
-            let Some(s) = list[i].standing(api) else { continue };
-            let n = m.others(&self.me) + list[i].inflight(&model);
-            // A member that says it is the front of a split of the model has it, loaded or
-            // loading (it says so from the moment the split is decided, before its load ends and
-            // before its next poll says the model is loaded): the request goes there, not to a
-            // member that would load it whole (the worker that holds its last layers, say, which
-            // would refuse it for want of memory).
-            let fronted = m.entry.get("split").is_some_and(|s| !s.is_null());
-            let class = class(m.loaded || fronted || m.external_runtime(), n, m.parallel);
-            // (A peer that does not say, and nobody else does: as before, taken to have the
-            // files and the room.)
-            let size = said(m).or(known).unwrap_or(0);
-            // (What it holds and cannot unload leaves no room for it: it would refuse.)
-            let full = matches!((s.held, s.limit), (Some(h), Some(l)) if h.saturating_add(size) > l);
-            cands.push(Cand {
-                draining: s.draining,
-                never: class == 1 && (s.budget.is_some_and(|b| size > b) || full),
-                class,
-                finish: 0,
-                parallel: m.parallel.max(1),
-                suspect: s.suspect,
-                no_room: class == 1 && s.free.is_some_and(|f| size > f),
-                no_files: class == 1 && m.entry.get("on_disk").and_then(Value::as_bool) == Some(false),
-                pref: 0,
-                version: s.version,
-                device: s.device,
-                requests: n,
-                far: s.far,
-                at: i + 1,
-            });
-        }
-        // Several machines would load it, or have it: which one answers first is the
-        // placement's to say.
-        if cands.len() > 1 {
-            self.prefer(api, &list, &model, local.as_ref(), &remote, &mut cands);
-        }
-        // A user key's request: never to a machine that would have to download the model.
-        if user {
-            let downloaded = |c: &Cand| match c.at {
-                0 => local.as_ref().is_some_and(|m| m.loaded || api.models.downloaded(&m.spec)),
-                i => remote[i - 1].as_ref().is_some_and(|m| m.downloaded() || m.external_runtime()),
-            };
-            cands.retain(downloaded);
-        }
-        rank(&mut cands);
+        let mut cands = self.listed_candidates(api, &list, &model, local.as_ref(), &remote, user);
         if std::env::var_os("OXINFER_PEER_DEBUG").is_some() {
             let r = lock(&self.routes);
             eprintln!(
@@ -2960,6 +2870,171 @@ impl Peers {
             started,
             first: Mutex::new(first),
         }))
+    }
+
+    /// Candidates for a fresh request, before conversation affinity and reservation.
+    /// The operator's preview follows this very path without claiming a slot.
+    fn listed_candidates(
+        &self,
+        api: &Api,
+        list: &[Arc<Peer>],
+        model: &str,
+        local: Option<&super::registry::EntryStatus>,
+        remote: &[Option<PeerModel>],
+        user: bool,
+    ) -> Vec<Cand> {
+        // A loaded model with a free session first (class 0), then one to load (1), then one
+        // whose requests would wait (2). Among machines that would load it: one with the memory
+        // free now, one with the files. Then the newest oxinfer, a GPU before a CPU, fewer
+        // requests, the nearest, this machine. A machine whose memory the model can never fit
+        // in comes last, and is left out when another can take it.
+        let class = |loaded: bool, n: usize, parallel: usize| match (loaded, n < parallel) {
+            (true, true) => 0,
+            (false, _) => 1,
+            (true, false) => 2,
+        };
+        let mut cands: Vec<Cand> = Vec::new();
+        if let Some(m) = local {
+            let n = api
+                .activity
+                .requests()
+                .iter()
+                .filter(|r| r.peer.is_none() && r.model.as_deref().is_some_and(|x| x == model || learn::base_model(x) == model))
+                .count();
+            // (Those chosen for this machine that have not reached it yet count too.)
+            let n = n.max(lock(&self.local).get(model).copied().unwrap_or(0));
+            // (The front of a split of it, its load under way: it has the model as much as a
+            // machine that has it loaded. It would never fit here whole.)
+            let class = class(m.loaded || m.split.is_some(), n, parallel_of(api, m));
+            let size = api.models.size_on_disk(&m.spec);
+            let need = api.models.need_of(&m.spec);
+            // (A request of it that is stuck here, or was a moment ago.)
+            let stuck =
+                self.suspect_here(model)
+                    || api.activity.requests().iter().any(|r| {
+                        r.peer.is_none() && r.stalled.is_some() && r.model.as_deref().is_some_and(|x| learn::base_model(x) == model)
+                    });
+            cands.push(Cand {
+                draining: api.cluster.auto.draining(),
+                never: class == 1 && (api.models.budget().is_some_and(|b| need > b) || !api.models.can_hold(need)),
+                class,
+                finish: 0,
+                estimate: None,
+                parallel: parallel_of(api, m),
+                suspect: stuck,
+                no_room: class == 1 && api.memory_free().is_some_and(|f| need > f),
+                no_files: class == 1 && size.is_none(),
+                pref: 0,
+                version: version_fields(api.cluster.version()),
+                device: api.cluster.device_rank(),
+                requests: n,
+                far: 0,
+                at: 0,
+            });
+        }
+        // What the model takes, for a machine that lists it without its files (it says nothing
+        // of the memory then): what it takes where the files are.
+        let said = |m: &PeerModel| m.entry.get("need").and_then(Value::as_u64);
+        let known = remote
+            .iter()
+            .flatten()
+            .filter_map(said)
+            .chain(local.map(|m| api.models.need_of(&m.spec)).filter(|n| *n > 0))
+            .max();
+        for (i, m) in remote.iter().enumerate() {
+            let Some(m) = m else { continue };
+            let Some(s) = list[i].standing(api) else { continue };
+            let n = m.others(&self.me) + list[i].inflight(model);
+            // A member that says it is the front of a split of the model has it, loaded or
+            // loading (it says so from the moment the split is decided, before its load ends and
+            // before its next poll says the model is loaded): the request goes there, not to a
+            // member that would load it whole (the worker that holds its last layers, say, which
+            // would refuse it for want of memory).
+            let fronted = m.entry.get("split").is_some_and(|s| !s.is_null());
+            let class = class(m.loaded || fronted || m.external_runtime(), n, m.parallel);
+            // (A peer that does not say, and nobody else does: as before, taken to have the
+            // files and the room.)
+            let size = said(m).or(known).unwrap_or(0);
+            // (What it holds and cannot unload leaves no room for it: it would refuse.)
+            let full = matches!((s.held, s.limit), (Some(h), Some(l)) if h.saturating_add(size) > l);
+            cands.push(Cand {
+                draining: s.draining,
+                never: class == 1 && (s.budget.is_some_and(|b| size > b) || full),
+                class,
+                finish: 0,
+                estimate: None,
+                parallel: m.parallel.max(1),
+                suspect: s.suspect,
+                no_room: class == 1 && s.free.is_some_and(|f| size > f),
+                no_files: class == 1 && m.entry.get("on_disk").and_then(Value::as_bool) == Some(false),
+                pref: 0,
+                version: s.version,
+                device: s.device,
+                requests: n,
+                far: s.far,
+                at: i + 1,
+            });
+        }
+        // Several machines would load it, or have it: which one answers first is the
+        // placement's to say.
+        if cands.len() > 1 {
+            self.prefer(api, list, model, local, remote, &mut cands);
+        }
+        // A user key's request: never to a machine that would have to download the model.
+        if user {
+            let downloaded = |c: &Cand| match c.at {
+                0 => local.is_some_and(|m| m.loaded || api.models.downloaded(&m.spec)),
+                i => remote[i - 1].as_ref().is_some_and(|m| m.downloaded() || m.external_runtime()),
+            };
+            cands.retain(downloaded);
+        }
+        rank(&mut cands);
+        cands
+    }
+
+    /// Where a new request for a listed model would go. No profile, past turns,
+    /// adapters, auto-admission, downloads or changes to the counters of a plan.
+    pub(super) fn preview(&self, api: &Api, model: &str) -> Value {
+        self.freshen(api);
+        let list = self.peers();
+        let local = api.models.status().into_iter().find(|s| s.spec.id == model);
+        let remote: Vec<_> = list.iter().map(|p| p.model(model)).collect();
+        let mut cands = self.listed_candidates(api, &list, model, local.as_ref(), &remote, false);
+        // An actual request with a single option skips the timing calculation.
+        if cands.len() == 1 {
+            self.prefer(api, &list, model, local.as_ref(), &remote, &mut cands);
+        }
+        let rows = cands
+            .iter()
+            .map(|c| {
+                let (id, name) = if c.at == 0 {
+                    (api.cluster.node_id(), api.cluster.local_name().to_string())
+                } else {
+                    let p = &list[c.at - 1];
+                    let raw = p.snapshot();
+                    let field = |key| raw.as_ref().and_then(|v| v.pointer(key)).and_then(Value::as_str);
+                    (
+                        field("/node/id").unwrap_or(&p.addr).to_string(),
+                        field("/node/name").map_or_else(|| p.label(), str::to_string),
+                    )
+                };
+                let state = match c.class {
+                    0 => "ready",
+                    2 => "queued",
+                    _ if c.no_files => "download",
+                    _ => "load",
+                };
+                let available = if c.class == 0 { c.parallel.saturating_sub(c.requests) } else { 0 };
+                json!({"id":id,"name":name,"local":c.at==0,"state":state,
+                "requests":c.requests,"parallel":c.parallel,"available":available,
+                "suspect":c.suspect,"draining":c.draining,"never":c.never,
+                "finish_seconds":c.estimate.map(|e|e.seconds),
+                "tokens_per_sec":c.estimate.map(|e|e.speed),
+                "device":c.estimate.map(|e|e.device),
+                "basis":c.estimate.map(|e|e.basis.as_str())})
+            })
+            .collect::<Vec<_>>();
+        json!({"model":model,"horizon_tokens":place::POLICY.horizon_request as u64,"candidates":rows})
     }
 
     /// A request another server forwarded here: it runs here, as always. As a plan of this
@@ -3192,8 +3267,7 @@ impl Peers {
         }
         let horizon = place::POLICY.horizon_request;
         let enough = about.class.rule().enough;
-        let mut finish = Vec::with_capacity(cands.len());
-        for c in cands.iter() {
+        for c in cands.iter_mut() {
             let Some(n) = at.iter().position(|a| *a == c.at) else { continue };
             let Some(o) = opts.iter().find(|o| o.at == n && !o.manual && o.feasible) else {
                 continue;
@@ -3203,11 +3277,17 @@ impl Peers {
                 1 => o.cost,
                 _ => loaded_finish(c.requests, c.parallel, per),
             };
-            finish.push((c.at, t, kind.as_deref() == Some("chat") && o.device != "cpu"));
+            c.estimate = Some(AnswerEstimate {
+                seconds: t,
+                speed: o.speed,
+                device: o.device,
+                basis: o.basis,
+                gpu_chat: kind.as_deref() == Some("chat") && o.device != "cpu",
+            });
         }
         // (Every machine has a figure, or none is used: a machine without one is not put
         // before or after the others for that.)
-        rank_finish(cands, &finish);
+        rank_finish(cands);
     }
 
     /// [`Peers::prefer`] for a model no machine lists: the place of each machine of `cands` in
@@ -4346,6 +4426,15 @@ mod tests {
         publish(1, 0);
         assert_eq!(first(), 1);
         publish(0, 4);
+        let route = peers.preview(&api, model);
+        let lead = &route["candidates"][0];
+        assert_eq!(lead["name"], "NVIDIA L40S");
+        assert_eq!(lead["state"], "ready");
+        assert_eq!(lead["available"], 4);
+        assert!(lead["finish_seconds"].as_f64().is_some_and(|t| t > 0.0));
+        assert_eq!(route["candidates"][1]["state"], "queued");
+        assert_eq!(route["candidates"][1]["available"], 0);
+        assert_eq!(peers.preview(&api, model), route);
         assert_eq!(first(), 2);
         let start = Instant::now();
         for _ in 0..repeats {
@@ -4453,6 +4542,7 @@ mod tests {
             never: false,
             class,
             finish: 0,
+            estimate: None,
             parallel: 1,
             no_room: false,
             no_files: false,
@@ -4477,7 +4567,16 @@ mod tests {
                 },
                 other,
             ];
-            rank_finish(&mut v, &[(0, 10.0, true), (1, seconds, gpu)]);
+            for (c, (seconds, gpu_chat)) in v.iter_mut().zip([(10.0, true), (seconds, gpu)]) {
+                c.estimate = Some(AnswerEstimate {
+                    seconds,
+                    speed: 20.0,
+                    device: "cuda",
+                    basis: place::Basis::Estimated,
+                    gpu_chat,
+                });
+            }
+            rank_finish(&mut v);
             order(v)
         };
         let idle = c(1, 0, "1");

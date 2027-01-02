@@ -83,6 +83,13 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
             false,
         ),
         tool(
+            "oxinfer_model_route",
+            "Preview the order of servers for a fresh request for a listed model, without loading it or reserving a session. The first candidate is preferred now. Shows available sessions, queue and load states, and estimates for horizon_tokens when possible. Conversation affinity, adapters and profiles can change the order. For unlisted models use oxinfer_model_place.",
+            json!({"model":text("Exact served model ID from oxinfer_models.")}),
+            &["model"],
+            true,
+        ),
+        tool(
             "oxinfer_model_place",
             r#"Rank model placement without loading or downloading. Returns load candidates and reasons, placement estimates, download.have (cached copies) and download.places (including partial bytes and disk_free). Example {"model":"Qwen/Qwen3-0.6B","purpose":"load"}."#,
             json!({"model":source,"id":id,"options":options,"total":total,
@@ -304,6 +311,7 @@ pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value>
         "oxinfer_cache_verify" | "oxinfer_gguf_variants" => None,
         "oxinfer_download_start" => Some("/v1/cluster/downloads"),
         "oxinfer_download_cancel" => Some("/v1/cluster/downloads/cancel"),
+        "oxinfer_model_route" => Some("/v1/cluster/models/route"),
         "oxinfer_model_place" => Some("/v1/cluster/models/place"),
         "oxinfer_model_load" => Some("/v1/cluster/models/load"),
         "oxinfer_model_unload" => Some("/v1/cluster/models/unload"),
@@ -413,6 +421,10 @@ mod tests {
         assert_eq!(plan["missing"], 0);
         assert_eq!(plan["cached_bytes"], 0);
         assert!(plan.get("free").is_some());
+        let v = call(&ctx, "oxinfer_model_route", &args).unwrap();
+        assert_eq!(v["structuredContent"]["candidates"][0]["local"], true, "{v}");
+        assert_eq!(v["structuredContent"]["candidates"][0]["available"], 0, "{v}");
+        assert!(api.models().iter().all(|m| !m.2));
         let v = call(&ctx, "oxinfer_model_place", &args).unwrap();
         assert_eq!(v["structuredContent"]["load"][0]["self"], true, "{v}");
         assert!(api.models().iter().all(|m| !m.2));

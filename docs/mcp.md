@@ -568,6 +568,15 @@ into the planner to include projectors, draft models and other sidecars.
    **Omitting the member targets the whole cluster.** The listing and
    downloaded weights remain available.
 
+### Preview a cluster route
+
+As an administrator, pass the exact served ID from `oxinfer_models` to
+`oxinfer_model_route`, for example `{"model":"my-chat"}`. The first candidate
+is the predicted destination of a fresh request. Compare free sessions,
+queue and load states, and the estimated seconds to finish the same answer
+on each machine. The preview reserves no capacity and starts no downloads.
+See [routing details](cluster.md#previewing-a-new-request) for assumptions.
+
 ### Inspect local caches
 
 Administrators can call `oxinfer_cache_status` even with the web UI disabled.

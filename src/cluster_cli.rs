@@ -26,6 +26,8 @@ commands:\n\
 \x20                      (an error while another running server is the member of its state\n\
 \x20                      directory, as for join and secret: one member per directory)\n\
 \x20 forget ID            drop a member that is gone for good from the map (its node id)\n\
+\x20 route MODEL          preview the order for a fresh request for a listed ID, including\n\
+\x20                      available sessions, queues and estimated finish times\n\
 \x20 place MODEL          where MODEL (an id of the cluster's list, a repo id or a path) would be\n\
 \x20                      loaded now, and why: every placement with the speed and the time to be\n\
 \x20                      ready that are expected of it, best first (--request: where a request\n\
@@ -191,6 +193,46 @@ fn print_status(v: &Value) {
         t["tokens_per_sec"],
         t["peak_tokens_per_sec"]
     );
+}
+
+/// A snapshot for a fresh request. Session counts are distinct from decode speed.
+fn print_route(model: &str, r: &Value) {
+    let rows = r["candidates"].as_array().map_or(&[][..], Vec::as_slice);
+    if rows.is_empty() {
+        println!("{model} has no available listing. Use oxinfer cluster place to check placement.");
+        return;
+    }
+    println!(
+        "{model} · fresh request · {} output tokens · no session reserved",
+        r["horizon_tokens"]
+    );
+    for (i, row) in rows.iter().enumerate() {
+        let name = row["name"].as_str().unwrap_or("?");
+        let state = row["state"].as_str().unwrap_or("?");
+        let mut info = vec![format!(
+            "{state}, {}/{} sessions free, {} requests",
+            row["available"], row["parallel"], row["requests"]
+        )];
+        if let Some(t) = row["finish_seconds"].as_f64() {
+            info.push(format!("estimated finish in {t:.1}s"));
+        }
+        if let Some(v) = row["tokens_per_sec"].as_f64() {
+            let basis = row["basis"].as_str().unwrap_or("estimated");
+            let device = row["device"].as_str().unwrap_or("?");
+            info.push(format!("{v:.1} tok/s ({basis}, {device})"));
+        }
+        for (key, label) in [
+            ("local", "local"),
+            ("draining", "draining"),
+            ("suspect", "recent stall"),
+            ("never", "over memory budget"),
+        ] {
+            if row[key] == true {
+                info.push(label.to_string());
+            }
+        }
+        println!("  {}. {name} · {}", i + 1, info.join(" · "));
+    }
 }
 
 /// `oxinfer cluster place`: the placements of a model, best first, with what is expected of
@@ -387,6 +429,14 @@ pub fn run(args: &[String]) -> Result<()> {
         ["enable"] => {
             let v = call("POST", "/v1/cluster/enable", Some(json!({})))?;
             done(&v, "the cluster port is open");
+        }
+        ["route", model] => {
+            let v = call("POST", "/v1/cluster/models/route", Some(json!({"model":model})))?;
+            if as_json {
+                println!("{v}");
+            } else {
+                print_route(model, &v);
+            }
         }
         ["place", model] => {
             // A model of the cluster's list is asked about as it is listed there (its source

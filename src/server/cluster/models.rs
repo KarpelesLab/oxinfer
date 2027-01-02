@@ -1309,7 +1309,7 @@ fn cancel_download(api: &Arc<Api>, b: &Value) -> ApiResult<Value> {
 }
 
 /// The cluster's models and their management: `GET /v1/cluster/models`, the operator's `POST
-/// /v1/cluster/models/place`, `/load`, `/unload`, `/v1/cluster/downloads`, `/downloads/cancel`,
+/// /v1/cluster/models/place`, `/route`, `/load`, `/unload`, `/v1/cluster/downloads`, `/downloads/cancel`,
 /// and what a member asks of another over a cluster link, `POST /v1/cluster/node/...`. None for
 /// any other path.
 pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiResult<Output>> {
@@ -1318,6 +1318,7 @@ pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiR
         rest,
         "models"
             | "models/place"
+            | "models/route"
             | "models/load"
             | "models/unload"
             | "downloads"
@@ -1370,6 +1371,14 @@ pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiR
             api.manage(req, false)?;
             api.cluster.watch(api);
             json_ok(json!({"data": downloads(&seats_for(api, View::Downloads))}))
+        }
+        "models/route" if post => {
+            operator(true)?;
+            let b = body()?;
+            let id = text(&b, "model")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| ApiError::bad("a listed model ID is required").param("model"))?;
+            json_ok(api.peers.preview(api, id))
         }
         "models/place" if post => {
             operator(true)?;

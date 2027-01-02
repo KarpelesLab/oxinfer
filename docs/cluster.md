@@ -473,7 +473,7 @@ member's own state (`node`), so one exchange brings both sides up to date.
   this way: while it moves the member is in motion and polled every 2 s.
 - **Before a decision, the members are asked.** Where a request that names a model runs,
   whether a model is split, and where a load or a download by hand goes (`models/load`,
-  `models/place`, `downloads`) are decided on states at most 3 s old: a member that answers
+  `models/place`, `models/route`, `downloads`) are decided on states at most 3 s old: a member that answers
   and was last heard longer ago is polled first, all such members at once, and waited for at
   most 2 s (then the decision is made with what there is; a request sent to a member that died
   is passed on or fails as said under [Failures](#failures)). While requests come, the members
@@ -612,7 +612,7 @@ Over cluster links only: `GET /v1/cluster/ping`, `POST /v1/cluster/gossip`, `/pr
 and `POST /v1/cluster/node/load`, `/node/unload`, `/node/download`, `/node/download/cancel`.
 For the operator (the management API's rules): `POST /v1/cluster/enable`, `/join` (`addr`,
 `secret`), `/leave`, `/forget` (`id`), `/secret`, and the models' `POST
-/v1/cluster/models/load`, `/models/unload`, `/models/place`, `/v1/cluster/downloads`,
+/v1/cluster/models/load`, `/models/unload`, `/models/place`, `/models/route`, `/v1/cluster/downloads`,
 `/downloads/cancel`. For any client with the API key: `GET /v1/cluster/models`, `GET
 /v1/cluster/downloads` ([The models of a cluster](#the-models-of-a-cluster)).
 
@@ -674,6 +674,36 @@ is used. A loaded model is not moved by a request (only by the member that has i
 faster member is free for it: [below](#a-request-that-waits-and-more-copies-of-a-busy-model)),
 and a member where a load or a download of the model already runs is taken before any member
 that would start one.
+
+### Previewing a new request
+
+Run `oxinfer cluster route MODEL` against the server that will receive the request.
+Use the exact ID from `/v1/models`, including any quant suffix or local alias.
+The first row is the predicted destination. Later rows are the fallbacks in order.
+The command reads the current state without loading anything or reserving a session.
+
+```sh
+oxinfer cluster route AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q8_0
+oxinfer cluster route my-chat --server 127.0.0.1:8080 --json
+```
+
+The same preview is available to administrators through
+`POST /v1/cluster/models/route` with `{"model":"my-chat"}` or the MCP tool
+`oxinfer_model_route`. The response includes the model ID, `horizon_tokens` and
+an ordered `candidates` array. Each row gives the member's `id`, `name`, `local`
+flag, active and waiting `requests`, `parallel` limit, free sessions (`available`)
+and `state` (`ready`, `queued`, `load` or `download`). Check `suspect`, `draining`
+and `never` (over budget) for restrictions. An empty list means no reachable
+server lists that ID. For models available only in a cache, use `cluster place`
+to check possible placements.
+
+`finish_seconds` includes an estimated wait or load and an answer of
+`horizon_tokens` tokens. Its inputs include estimated `device`, `tokens_per_sec`
+and the rate's `basis`. These fields can be null when the planner skips the
+estimate, for example on a split. The first row can have a slightly longer
+estimate when an idle GPU can start immediately. A live route can change as
+requests arrive or complete. Existing conversations, profiles, required
+adapters and user keys with download restrictions can narrow the choices.
 
 ### A request that waits, and more copies of a busy model
 
