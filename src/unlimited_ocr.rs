@@ -1220,13 +1220,17 @@ pub struct OcrSession {
     pub pos: usize,
     layers: Vec<LayerState>,
     pages: Pages,
-    gpu: crate::gpu::decode::Slot,
+    // Slot erases the backend cache behind dyn Any. Only an exclusive
+    // session borrow can change it, and shared callers cannot observe it.
+    // Keep the unwind-safety assertion local to this private cache.
+    gpu: std::panic::AssertUnwindSafe<crate::gpu::decode::Slot>,
 }
 
 impl OcrSession {
     #[cfg(test)]
     pub(crate) fn on_device(&self) -> bool {
-        self.gpu.0.is_some()
+        let crate::gpu::decode::Slot(slot) = &*self.gpu;
+        slot.is_some()
     }
 
     /// Drops the cache: the next pass is a prompt again.
@@ -1883,6 +1887,12 @@ impl crate::generate::TextLm for OcrModel<'_> {
 mod tests {
     use super::*;
     use crate::sampler::TokenFilter;
+
+    #[test]
+    fn session_is_unwind_safe() {
+        fn check<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        check::<OcrSession>();
+    }
 
     #[test]
     fn python_rounding() {
