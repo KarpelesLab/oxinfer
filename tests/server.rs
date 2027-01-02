@@ -2977,6 +2977,9 @@ fn videos_routing_and_jobs() {
         (json!({"model": "v", "prompt": "x", "size": "100x100"}), 400, "size"),
         (json!({"model": "v", "prompt": "x", "seconds": 0}), 400, "seconds"),
         (json!({"model": "v", "prompt": "x", "steps": 1}), 400, "steps"),
+        (json!({"model": "v", "prompt": "x", "seed": -1}), 400, "seed"),
+        (json!({"model": "v", "prompt": "x", "seed": "18446744073709551616"}), 400, "seed"),
+        (json!({"model": "v", "prompt": "x", "seed": 1.25}), 400, "seed"),
         (
             json!({"model": "v", "prompt": "x", "first_frame": "/etc/passwd"}),
             400,
@@ -3005,13 +3008,16 @@ fn videos_routing_and_jobs() {
     );
     let id = v["id"].as_str().unwrap().to_string();
     assert!(id.starts_with("video_"));
+    assert_eq!(v["seed_str"], v["seed"].as_u64().unwrap().to_string());
+    assert!(v["node"].as_str().is_some_and(|n| !n.is_empty()));
     let done = wait_video(a, &id, &["failed", "completed"]);
     assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["seed_str"], v["seed_str"]);
     assert!(done["error"]["message"].as_str().unwrap().contains("v"), "{done}");
     let (st, body) = request(a, "GET", &format!("/v1/videos/{id}/content?variant=video"), "");
     assert_eq!(st, 409, "{body}");
     // The multipart form (OpenAI's shape) and the alias route.
-    let form = "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nv\r\n--B\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nwaves\r\n--B--\r\n";
+    let form = "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nv\r\n--B\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nwaves\r\n--B\r\nContent-Disposition: form-data; name=\"seed\"\r\n\r\n18446744073709551615\r\n--B--\r\n";
     let (st, body) = request_with(
         a,
         "POST",
@@ -3020,16 +3026,19 @@ fn videos_routing_and_jobs() {
         form,
     );
     assert_eq!(st, 200, "{body}");
-    let id2 = serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+    let queued: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(queued["seed_str"], u64::MAX.to_string());
+    assert_eq!(queued["seed"], u64::MAX);
+    let id2 = queued["id"].as_str().unwrap();
     let (st, body) = request(a, "POST", &format!("/v1/videos/{id2}/cancel"), "");
     assert_eq!(st, 200, "{body}");
-    let v = wait_video(a, &id2, &["failed", "cancelled", "completed"]);
+    let v = wait_video(a, id2, &["failed", "cancelled", "completed"]);
     assert_ne!(v["status"], "completed");
     // The list, newest first, then deletion.
     let (st, body) = request(a, "GET", "/v1/videos?limit=10", "");
     let list: Value = serde_json::from_str(&body).unwrap();
     assert_eq!((st, list["object"].as_str()), (200, Some("list")));
-    assert_eq!(list["data"][0]["id"], id2.as_str());
+    assert_eq!(list["data"][0]["id"], id2);
     assert_eq!(list["data"][1]["id"], id.as_str());
     let (st, body) = request(a, "GET", "/v1/videos?limit=1", "");
     assert_eq!(
@@ -3863,11 +3872,12 @@ fn video_jobs_with_a_tiny_ltx() {
     let s = serve(&format!("model=ltx={},device=cpu", base.display()));
     let a = s.addr();
     // Two stages; the frame count from `seconds` at the request's rate.
-    let req = json!({"model": "ltx", "prompt": "A red fox trots across the snow.", "size": "64x128", "seconds": 0.5, "fps": 16, "seed": 3});
+    let req = json!({"model": "ltx", "prompt": "A red fox trots across the snow.", "size": "64x128", "seconds": 0.5, "fps": 16, "seed": u64::MAX.to_string()});
     let (st, body) = request(a, "POST", "/v1/videos", &req.to_string());
     assert_eq!(st, 200, "{body}");
     let id = serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
     let v = wait_video(a, &id, &["completed", "failed"]);
+    assert_eq!(v["seed_str"], u64::MAX.to_string());
     assert_eq!(v["status"], "completed", "{v}");
     assert_eq!(
         (

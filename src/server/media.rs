@@ -378,16 +378,7 @@ impl ImageJob {
         {
             return Err(ApiError::bad("partial_images must be between 0 and 3").param("partial_images"));
         }
-        // Multipart fields arrive as strings. Keep all 64 bits of either
-        // representation, including seeds copied from an earlier response.
-        let seed = match get("seed") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(
-                v.as_u64()
-                    .or_else(|| v.as_str()?.trim().parse::<u64>().ok())
-                    .ok_or_else(|| ApiError::bad("seed must be an unsigned 64-bit integer").param("seed"))?,
-            ),
-        };
+        let seed = parse_seed(get("seed").as_ref())?;
         Ok(Self {
             model,
             prompt_missing: prompt.is_none(),
@@ -993,6 +984,19 @@ fn stream_images(api: &Arc<Api>, job: &ImageJob, event: &'static str, mut files:
         Err(e) => {
             sse_event(sink, &json!({ "type": "error", "error": e.to_json()["error"] }));
         }
+    }
+}
+
+/// Parse a JSON number or decimal string without losing precision through f64.
+/// This also handles multipart fields and seed_str from a previous result.
+pub(super) fn parse_seed(value: Option<&Value>) -> ApiResult<Option<u64>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .or_else(|| v.as_str()?.trim().parse::<u64>().ok())
+            .map(Some)
+            .ok_or_else(|| ApiError::bad("seed must be an unsigned 64-bit integer").param("seed")),
     }
 }
 

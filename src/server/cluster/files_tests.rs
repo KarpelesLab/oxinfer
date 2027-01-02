@@ -299,12 +299,15 @@ fn remote_video_jobs_cancel_and_download_each_variant() {
     wait_for("the video model is known at the gateway and both keys work on the worker", || {
         gateway.api.peers.has_downloaded("h3") && role_on(&worker, &alice) == Some("user") && role_on(&worker, &bob) == Some("user")
     });
-    let spec = json!({"model":"h3","prompt":"a red fox","size":"64x64","frames":22,"steps":4,"seed":3}).to_string();
+    let spec = json!({"model":"h3","prompt":"a red fox","size":"64x64","frames":22,"steps":4,"seed":"9007199254740993"}).to_string();
     let submit = |url: &str| {
         let bytes = call(&gateway, "POST", url, Some(&alice), spec.as_bytes(), 200);
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         let id = v["id"].as_str().unwrap();
         assert!(id.starts_with(&format!("video_{}_", worker.id())));
+        assert_eq!(v["seed_str"], "9007199254740993");
+        assert_eq!(v["node_id"], worker.id());
+        assert_eq!(v["requested_steps"], 4);
         format!("/v1/videos/{id}")
     };
     let events = |path: &str| {
@@ -328,7 +331,11 @@ fn remote_video_jobs_cancel_and_download_each_variant() {
     assert_eq!(events(&first)["status"], "cancelled");
 
     let path = submit("/v1/videos");
-    assert_eq!(events(&path)["status"], "completed");
+    let done = events(&path);
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["seed"], 9007199254740993u64);
+    assert_eq!(done["seed_str"], "9007199254740993");
+    assert_eq!(done["node_id"], worker.id());
     for n in [&gateway, &worker] {
         let list: Value = serde_json::from_slice(&call(n, "GET", "/v1/videos?limit=1", Some(&alice), &[], 200)).unwrap();
         assert_eq!(list["first_id"], path.trim_start_matches("/v1/videos/"));

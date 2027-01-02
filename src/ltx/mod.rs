@@ -1133,7 +1133,7 @@ impl Pipeline {
             let (dv, da) = (self.dit.video_connector.dim(), self.dit.audio_connector.dim());
             return Ok((0..prompts.len())
                 .map(|i| {
-                    let mut g = NoiseGen::new(&Noise::Oxinfer, seed + i as u64);
+                    let mut g = NoiseGen::new(&Noise::Oxinfer, seed.wrapping_add(i as u64));
                     self.context(&text::Features {
                         video: g.normals(n * dv),
                         audio: g.normals(n * da),
@@ -2034,7 +2034,7 @@ impl Pipeline {
             p,
             &Run {
                 sigmas: &sig1,
-                seed: p.seed + STAGE_1_NOISE_OFFSET,
+                seed: p.seed.wrapping_add(STAGE_1_NOISE_OFFSET),
                 eta,
                 frozen_audio: source_rows.is_some(),
                 frozen_video: false,
@@ -2147,7 +2147,7 @@ impl Pipeline {
                 p,
                 &Run {
                     sigmas: &p.stage2_sigmas,
-                    seed: p.seed + STAGE_2_NOISE_OFFSET,
+                    seed: p.seed.wrapping_add(STAGE_2_NOISE_OFFSET),
                     eta,
                     frozen_audio: frozen,
                     frozen_video: false,
@@ -2297,7 +2297,7 @@ impl Pipeline {
                         &pt,
                         &Run {
                             sigmas: &dfr::TEMPORAL_SIGMAS,
-                            seed: p.seed + 1000 * r as u64 + ti as u64,
+                            seed: p.seed.wrapping_add(1000 * r as u64 + ti as u64),
                             eta: p.eta.unwrap_or(dfr::TEMPORAL_ETA),
                             frozen_audio: true,
                             frozen_video: false,
@@ -2660,7 +2660,7 @@ impl Pipeline {
             p,
             &Run {
                 sigmas: &sig,
-                seed: p.seed + STAGE_1_NOISE_OFFSET,
+                seed: p.seed.wrapping_add(STAGE_1_NOISE_OFFSET),
                 eta: p.eta.unwrap_or(0.0),
                 frozen_audio,
                 frozen_video,
@@ -2741,7 +2741,7 @@ impl Pipeline {
             p,
             &Run {
                 sigmas: &sig,
-                seed: p.seed + STAGE_1_NOISE_OFFSET,
+                seed: p.seed.wrapping_add(STAGE_1_NOISE_OFFSET),
                 // (`T2AOneStagePipeline` takes plain Euler steps.)
                 eta: p.eta.unwrap_or(0.0),
                 frozen_audio: false,

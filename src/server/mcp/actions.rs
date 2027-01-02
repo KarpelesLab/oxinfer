@@ -280,7 +280,7 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
         "Start a video job. Use data URLs for inline media. Joi requires first_frame (portrait), accepts audio_input (speech) or seconds (silent clip), and takes an optional motion prompt. Omit other settings for Joi. LongCat avatar requires prompt and audio_input, optionally first_frame. Use 4n+1 frames (5 to 93) and 8 steps. For MAGI-2-preview use prompt, optional first_frame or image references, seconds, size and optional refine size. Poll oxinfer_video_jobs with the returned id.",
         json!({"prompt":text,"seconds":{"type":"number","minimum":0.1,"maximum":60},"frames":{"type":"integer","minimum":1,"maximum":1441},
             "size":{"type":"string","description":"WIDTHxHEIGHT in multiples of 32, e.g. 1024x576."},
-            "steps":{"type":"integer","minimum":2,"maximum":200},"seed":int,"first_frame":text,"last_frame":text,"references":refs,
+            "steps":{"type":"integer","minimum":2,"maximum":200},"seed":{"type":["integer","string"],"description":"Unsigned 64-bit integer. Reuse seed_str from a video job. Omit for Joi."},"first_frame":text,"last_frame":text,"references":refs,
             "segments":{"type":"integer","minimum":1,"description":"LongCat avatar clips. Each additional clip adds frames minus 13."},
             "audio_input":{"type":"string","description":media("Audio data URL for Joi or LongCat speech or the LTX soundtrack.", "Audio file ID or data URL for Joi or LongCat speech or the LTX soundtrack.")},
             "video_input":{"type":"string","description":media("LTX retake source video data URL. Requires retake_end.", "LTX retake source video file ID or data URL. Requires retake_end.")},

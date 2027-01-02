@@ -512,6 +512,14 @@ curl -s localhost:8080/v1/videos -F model=h3 -F prompt="..." -F input_reference=
 | `references` | images, audio clips and videos, in the order the prompt names them (ref2va: a model whose folder is the release's `Ref2VA/`); `ref_image_edge` the short edge image references are encoded at |
 | `response_format` | the video file: `mp4` (H.264 + AAC, the default), `webm` (VP9 + Opus) or `avi` (Motion JPEG + PCM) |
 
+The worker resolves the seed when it accepts a job. The creation response, status,
+events and job list include `node`, `node_id`, `seed` and its exact decimal spelling
+`seed_str`. Pass `seed_str` back as the `seed` string to preserve all 64 bits, even
+in clients using JavaScript numbers. Joi chooses settings externally and reports
+a null seed. Keep the same model, inputs and settings for replay. `requested_steps`
+is the caller’s optional value. The progress counter `steps` can differ, for
+example when a grid of 50 points gives 49 denoising steps.
+
 In JSON the media can be [file IDs](files.md), `data:` or `http(s)://` URLs (`input_reference` may be OpenAI's
 `{"image_url": ...}`); in a multipart body files (`references[]` repeated) or URL fields. The
 `video` object has OpenAI's fields (`id`, `object`, `model`, `status` `queued` / `in_progress` /

@@ -86,6 +86,10 @@ pub(crate) struct Job {
     created_at: u64,
     seconds: f64,
     requested_size: Option<(usize, usize)>,
+    requested_steps: Option<usize>,
+    seed: Option<u64>,
+    node: String,
+    node_id: String,
     cancel: Arc<AtomicBool>,
     st: Mutex<State>,
 }
@@ -118,6 +122,11 @@ impl Job {
             "error": s.error.as_ref().map(|m| json!({"code": if s.status == "cancelled" { "cancelled" } else { "generation_failed" }, "message": m})),
             "remixed_from_video_id": null,
             // Extensions.
+            "seed": self.seed,
+            "seed_str": self.seed.map(|v| v.to_string()),
+            "node": self.node,
+            "node_id": self.node_id,
+            "requested_steps": self.requested_steps,
             "stage": s.stage,
             "step": s.step,
             "steps": s.steps,
@@ -451,7 +460,7 @@ impl Request {
             seconds,
             size,
             steps,
-            seed: num("seed")?.map(|v| v as u64),
+            seed: super::media::parse_seed(fields.get("seed").filter(|v| !v.as_str().is_some_and(|s| s.trim().is_empty())))?,
             #[cfg(feature = "media")]
             ref_image_edge: num("ref_image_edge")?.map(|v| v as usize),
             guidance,
@@ -507,7 +516,7 @@ pub(super) fn create(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
 }
 
 pub(super) fn create_local(api: &Arc<Api>, req: &ApiRequest, owner: [u8; 32]) -> ApiResult<Output> {
-    let r = Request::parse(api, req)?;
+    let mut r = Request::parse(api, req)?;
     api.models.check(&r.model, Kind::Video)?;
     let joi = api.joi(&r.model);
     if joi.is_some() {
@@ -540,7 +549,9 @@ pub(super) fn create_local(api: &Arc<Api>, req: &ApiRequest, owner: [u8; 32]) ->
     }
     #[cfg(feature = "media")]
     let magi_seconds = if magi::is_source(&api.models.find(&r.model)?.spec.source) {
-        Some(f64::from(magi::params(&r)?.seconds))
+        let params = magi::params(&r)?;
+        r.seed = Some(params.seed);
+        Some(f64::from(params.seconds))
     } else {
         None
     };
@@ -559,6 +570,13 @@ pub(super) fn create_local(api: &Arc<Api>, req: &ApiRequest, owner: [u8; 32]) ->
     };
     #[cfg(not(feature = "media"))]
     let avatar_frames = None::<usize>;
+    // Resolve once on the worker, before reporting a queued job. LongCat
+    // defaults to 42, MAGI uses its own pipeline defaults above, and Joi
+    // chooses settings in its external runtime.
+    if joi.is_none() && r.seed.is_none() {
+        r.seed = Some(if avatar_frames.is_some() { 42 } else { super::media::random_seed() });
+    }
+    let node_id = api.cluster.node_id();
     let job = Arc::new(Job {
         id: cluster::videos::new_id(api),
         owner,
@@ -567,6 +585,10 @@ pub(super) fn create_local(api: &Arc<Api>, req: &ApiRequest, owner: [u8; 32]) ->
         created_at: now(),
         seconds,
         requested_size: r.size,
+        requested_steps: r.steps,
+        seed: r.seed,
+        node: super::web::hostname().unwrap_or_else(|| node_id.chars().take(8).collect()),
+        node_id,
         cancel: Arc::new(AtomicBool::new(false)),
         st: Mutex::new(State {
             status: "queued",
@@ -740,7 +762,7 @@ fn run_h3(
     if let Some(s) = r.steps.or(steps) {
         p.steps = s;
     }
-    p.seed = r.seed.unwrap_or_else(super::media::random_seed);
+    p.seed = r.seed.unwrap_or(p.seed);
     p.cancel = Some(j.cancel.clone());
     p.guidance = r.guidance.clone();
     p.still_prompt = r.still_prompt.clone();
@@ -826,7 +848,7 @@ fn run_ltx(j: &Job, r: &Request, pipe: &crate::ltx::Pipeline) -> ApiResult<crate
     } else if let Some(sec) = r.seconds {
         p.frames = Some((sec * p.fps as f64).round().max(1.0) as usize);
     }
-    p.seed = r.seed.unwrap_or_else(super::media::random_seed);
+    p.seed = r.seed.unwrap_or(p.seed);
     p.cancel = Some(j.cancel.clone());
     let mut imgs = Vec::new();
     if let Some(f) = &r.first {
