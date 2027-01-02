@@ -7,6 +7,10 @@
 //! `start_over=1` starts each run as a server's request that shares nothing with its session's
 //! does (`Engine::start_over`: the session's buffers kept), not in a new session;
 //! `chain_ab=1` alternates device chains off and on, including at each requested depth.
+//! `startup=1` times model load and the first request (the existing warm-up, up to four
+//! reply tokens). Request TTFT starts at complete_ids. From-load TTFT starts at Engine::load
+//! and includes corpus I/O and tokenization. Both end at the first token callback.
+//! `warmup_pp=N` sets the warm-up prompt length (default 64). Use `pp= tg=0` for startup only.
 //! `temperature=0.7 top_k=40 top_p=0.95 min_p=0 repetition_penalty=1.05 seed=42`
 //! selects sampled decoding, reseeded before each run. Defaults match the engine.
 //! `hash=1` lists the distinct token hashes after each decode timing, as in `dec_ab`.
@@ -22,6 +26,7 @@
 
 use anyhow::{Context, ensure};
 use oxinfer::engine::{Engine, EngineOptions, Family, Flow, SamplingParams};
+use std::time::{Duration, Instant};
 
 /// The CLI's allocator (large buffers on transparent huge pages, Linux), so the tool measures
 /// what the CLI runs.
@@ -29,7 +34,8 @@ use oxinfer::engine::{Engine, EngineOptions, Family, Flow, SamplingParams};
 #[global_allocator]
 static ALLOC: oxinfer::huge_alloc::HugeAlloc = oxinfer::huge_alloc::HugeAlloc;
 
-fn prompt_length(pps: &[usize], depths: &[usize], pp_depths: &[usize]) -> anyhow::Result<usize> {
+fn prompt_length(pps: &[usize], depths: &[usize], pp_depths: &[usize], warmup_pp: usize) -> anyhow::Result<usize> {
+    ensure!(warmup_pp > 0, "warmup_pp must be positive");
     ensure!(
         !pps.iter().chain(depths).chain(pp_depths).any(|&n| n == 0),
         "lengths must be positive"
@@ -37,7 +43,8 @@ fn prompt_length(pps: &[usize], depths: &[usize], pp_depths: &[usize]) -> anyhow
     let n = pps.iter().copied().max().unwrap_or(0);
     let d = pp_depths.iter().copied().max().unwrap_or(0);
     let total = d.checked_add(n).context("pp_depth + pp overflows")?;
-    Ok(total.max(64).max(depths.iter().copied().max().unwrap_or(0)))
+    // With no explicit depth, decode uses a 16-token prompt.
+    Ok(total.max(warmup_pp).max(depths.iter().copied().max().unwrap_or(16)))
 }
 
 // Keep the same word-wise FNV-1a variant as dec_ab for token IDs.
@@ -68,6 +75,19 @@ fn logit_lengths(pps: &[usize], depths: &[usize], pp_depths: &[usize], tg: usize
     lengths
 }
 
+/// No token callback (for example, an immediate stop) has no measurable TTFT.
+fn startup_times(load: Duration, before_request: Duration, first: Option<Duration>, request: Duration) -> String {
+    let ms = |t: Duration| format!("{:.3}", t.as_secs_f64() * 1e3);
+    let ttft = |offset| first.map_or_else(|| "none".into(), |t| ms(offset + t));
+    format!(
+        "load_ms={} request_ttft_ms={} from_load_ttft_ms={} request_ms={}",
+        ms(load),
+        ttft(Duration::ZERO),
+        ttft(before_request),
+        ms(request),
+    )
+}
+
 fn main() -> anyhow::Result<()> {
     // `OXINFER_BENCH_CARD_MB=N`: a CUDA card of N MiB (`cuda::set_card`: its free memory what this
     // process has not allocated of them), to measure a smaller card's splits on a larger one.
@@ -84,6 +104,8 @@ fn main() -> anyhow::Result<()> {
     let mut depths: Vec<usize> = Vec::new();
     let mut pp_depths: Vec<usize> = Vec::new();
     let mut chain_ab = false;
+    let mut startup = false;
+    let mut warmup_pp = 64usize;
     let mut sampling = SamplingParams::default();
     let mut hash = false;
     let mut logit_hash = false;
@@ -116,6 +138,8 @@ fn main() -> anyhow::Result<()> {
             }
             "reps" => reps = v.parse()?,
             "chain_ab" => chain_ab = v == "1",
+            "startup" => startup = v == "1",
+            "warmup_pp" => warmup_pp = v.parse()?,
             "temperature" => sampling.temperature = v.parse()?,
             "top_k" => sampling.top_k = v.parse()?,
             "top_p" => sampling.top_p = v.parse()?,
@@ -142,8 +166,10 @@ fn main() -> anyhow::Result<()> {
     ensure!(reps > 0, "reps must be positive");
     ensure!(pp_depths.is_empty() || !pps.is_empty(), "pp_depth needs pp lengths");
     ensure!(depths.is_empty() || tg > 0, "depth needs tg > 0");
-    let longest = prompt_length(&pps, &depths, &pp_depths)?;
+    let longest = prompt_length(&pps, &depths, &pp_depths, warmup_pp)?;
+    let started = startup.then(Instant::now);
     let mut e = Engine::load(&model, &opts)?;
+    let mut startup = started.map(|start| (start, start.elapsed()));
     let i = e.info();
     eprintln!(
         "[{} ({:?}, {:?}) on {} with {} threads]",
@@ -164,7 +190,7 @@ fn main() -> anyhow::Result<()> {
         ids.push(e.tokenizer().token_to_id("<bos>").context("missing Gemma BOS")?);
     }
     ids.extend(body.iter().copied().cycle().take(longest - ids.len()));
-    let run = |e: &mut Engine, prompt: &[u32], max: usize| -> anyhow::Result<(usize, f64, usize, f64, u64)> {
+    let mut run = |e: &mut Engine, prompt: &[u32], max: usize| -> anyhow::Result<(usize, f64, usize, f64, u64)> {
         if start_over {
             e.start_over();
         } else {
@@ -172,12 +198,29 @@ fn main() -> anyhow::Result<()> {
         }
         e.config_mut().max_tokens = max;
         e.set_sampling(sampling);
-        let reply = e.complete_ids(prompt, &mut |_| Flow::Continue)?;
+        let (reply, timing) = if let Some((start, load)) = startup.take() {
+            let mut first = None;
+            let request = Instant::now();
+            let reply = e.complete_ids(prompt, &mut |delta| {
+                if delta.token.is_some() {
+                    first.get_or_insert_with(|| request.elapsed());
+                }
+                Flow::Continue
+            })?;
+            let timing = startup_times(load, request.duration_since(start), first, request.elapsed());
+            (reply, Some(timing))
+        } else {
+            (e.complete_ids(prompt, &mut |_| Flow::Continue)?, None)
+        };
         let digest = if hash { fingerprint(reply.tokens.iter().copied()) } else { 0 };
         let s = e.stats();
+        if let Some(timing) = timing {
+            let tokens = if hash { format!(" tokens {digest:016x}") } else { String::new() };
+            println!("startup pp{} tg{} {timing}{tokens}", prompt.len(), s.generated_tokens);
+        }
         Ok((s.prompt_tokens, s.prefill_tok_s(), s.generated_tokens, s.decode_tok_s(), digest))
     };
-    run(&mut e, &ids[..64], 4)?;
+    run(&mut e, &ids[..warmup_pp], 4)?;
     let stat = |mut v: Vec<f64>| {
         v.sort_by(|a, b| b.total_cmp(a));
         format!(
@@ -289,6 +332,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn startup_uses_the_first_token_and_distinct_time_origins() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            startup_times(ms(10), ms(13), Some(ms(17)), ms(21)),
+            "load_ms=10.000 request_ttft_ms=17.000 from_load_ttft_ms=30.000 request_ms=21.000"
+        );
+        assert_eq!(
+            startup_times(ms(10), ms(13), None, ms(21)),
+            "load_ms=10.000 request_ttft_ms=none from_load_ttft_ms=none request_ms=21.000"
+        );
+    }
+
+    #[test]
     fn logit_lengths_match_timed_prefixes() {
         assert_eq!(logit_lengths(&[32, 8], &[], &[], 1), [8, 16, 32].into());
         assert_eq!(logit_lengths(&[16], &[16, 64], &[], 1), [16, 64].into());
@@ -307,10 +363,13 @@ mod tests {
 
     #[test]
     fn includes_warmup_and_continuation() {
-        assert_eq!(prompt_length(&[], &[], &[]).unwrap(), 64);
-        assert_eq!(prompt_length(&[8, 24], &[16], &[32, 64]).unwrap(), 88);
-        assert_eq!(prompt_length(&[8], &[256], &[32]).unwrap(), 256);
-        assert!(prompt_length(&[1], &[], &[usize::MAX]).is_err());
-        assert!(prompt_length(&[0], &[], &[]).is_err());
+        assert_eq!(prompt_length(&[], &[], &[], 64).unwrap(), 64);
+        assert_eq!(prompt_length(&[], &[], &[], 8).unwrap(), 16);
+        assert_eq!(prompt_length(&[8, 24], &[16], &[32, 64], 64).unwrap(), 88);
+        assert_eq!(prompt_length(&[8], &[256], &[], 64).unwrap(), 256);
+        assert_eq!(prompt_length(&[8], &[256], &[], 512).unwrap(), 512);
+        assert!(prompt_length(&[1], &[], &[usize::MAX], 64).is_err());
+        assert!(prompt_length(&[0], &[], &[], 64).is_err());
+        assert!(prompt_length(&[], &[], &[], 0).is_err());
     }
 }

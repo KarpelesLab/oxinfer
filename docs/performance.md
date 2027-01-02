@@ -80,6 +80,30 @@ jobs, so +-15%):
 | Qwen3-8B Q8_0, CPU (8 KV heads) | 855 | 20.1-20.3 | 19.3-20.3 |
 | | 4291 | 9.0-10.5 | 9.6-12.6 |
 
+## Measuring startup and time to the first token
+
+`parity_bench startup=1` times the first request in a fresh process.
+It uses the benchmark's existing warm-up, with a 64-token prompt and
+up to four generated tokens. Set `warmup_pp` to vary the prompt length.
+Use `pp= tg=0` to skip the subsequent throughput measurements.
+
+```sh
+cargo build --locked --profile ci --all-features --example parity_bench
+target/ci/examples/parity_bench "$MODEL" startup=1 warmup_pp=512 pp= tg=0 hash=1
+```
+
+| Field | Interval in milliseconds |
+|---|---|
+| `load_ms` | The call to `Engine::load` |
+| `request_ttft_ms` | Start of `complete_ids` to the first streamed token |
+| `from_load_ttft_ms` | Start of model loading to the same token, including reading and tokenizing the corpus |
+| `request_ms` | The entire first `complete_ids` call |
+
+A token callback counts even when the token's text is empty. If there
+is no token callback, both TTFT values print `none`. Run each startup
+in a separate process and record whether the kernel and operating
+system file caches were warm. `reps` applies to throughput only.
+
 ## Loading Qwen3.5-9B on a DGX Spark
 
 On Linux, parallel checkpoint reads and Q4/Q8 quantization start with
