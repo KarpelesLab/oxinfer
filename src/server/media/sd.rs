@@ -250,6 +250,8 @@ mod tests {
         assert_eq!(image["original_size"], json!([64, 128]));
         assert_eq!(image["crops_coords_top_left"], json!([0, 0]));
         for (key, value) in [
+            ("hires_fix", json!(true)),
+            ("clip_skip", json!(2)),
             ("original_size", json!([0, 320])),
             ("target_size", json!([1, 2, 3])),
             ("negative_original_size", json!([4.5, 7])),
@@ -333,6 +335,17 @@ mod tests {
         assert_eq!(default["guidance"], 7.5);
         for (key, value) in [
             ("image_guidance", json!(1.5)),
+            ("hires_fix", json!(1)),
+            ("hires_scale", json!("nan")),
+            ("hires_scale", json!(1.0001)),
+            ("hires_scale", json!(5)),
+            ("hires_strength", json!(0)),
+            ("hires_strength", json!(0.001)),
+            ("hires_strength", json!(1.1)),
+            ("hires_steps", json!(0)),
+            ("hires_steps", json!(201)),
+            ("clip_skip", json!(0)),
+            ("clip_skip", json!(2)),
             ("sampler", json!("unknown")),
             ("sampler", json!(["euler"])),
             ("prompt_syntax", json!("invalid")),
@@ -346,6 +359,26 @@ mod tests {
             assert_eq!(status, 400, "{item}");
             assert_eq!(item["error"]["param"], key, "{item}");
         }
+        let mut refine = v.clone();
+        refine["hires_fix"] = json!(false);
+        refine["hires_strength"] = json!(0.75);
+        assert_eq!(call(&refine).1["error"]["param"], "hires_fix");
+        refine["hires_fix"] = json!(true);
+        refine["hires_steps"] = json!(4);
+        refine["stream"] = json!(true);
+        refine["sampler"] = json!("DPMS");
+        let final_item = call(&refine).1;
+        assert_eq!(final_item["size"], "96x96");
+        assert_eq!(final_item["sampler"], "dpmpp_2m");
+        assert_eq!(final_item["requested_steps"], 3);
+        assert_eq!(final_item["steps"], 6);
+        assert_eq!(final_item["hires_scale"], 1.5);
+        assert_eq!(final_item["hires_denoise_steps"], 3);
+        assert_eq!(final_item["hires_fix"], true);
+        assert_eq!(final_item["clip_skip"], 1);
+        refine["stream"] = json!(false);
+        refine["image"] = default["b64_json"].clone();
+        assert_eq!(call(&refine).1["error"]["param"], "hires_fix");
         let mut lcm = v.clone();
         lcm["sampler"] = json!("lcm");
         lcm["steps"] = Value::Null;

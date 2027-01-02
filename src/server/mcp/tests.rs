@@ -1181,6 +1181,7 @@ fn edit_a_generated_file_and_read_the_result_without_inline_media() {
     let dir = TestDir::new("mcp-reference-edit");
     let path = dir.join("tiny");
     crate::sd::tiny::write_pipeline(&path).unwrap();
+    crate::sd::tiny::write_deep_clip(&path).unwrap();
     let adapter = dir.join("private-weights.safetensors");
     crate::sd::tiny::write_lora(&adapter).unwrap();
     let api = server(
@@ -1195,12 +1196,17 @@ fn edit_a_generated_file_and_read_the_result_without_inline_media() {
     let call = |name: &str, args: Value, key: &str| rpc(&api, "tools/call", json!({"name":name,"arguments":args}), key)["result"].clone();
     let list = call(
         "oxinfer_models",
-        json!({"compact":true,"lora_id":"ink","action":"oxinfer_edit_image"}),
+        json!({"compact":true,"lora_id":"ink","capabilities":["clip-skip","hires-fix"],"action":"oxinfer_edit_image"}),
         &user,
     );
     let model = &list["structuredContent"]["models"][0];
     assert_eq!(model["id"], "paint", "{list}");
     assert_eq!(model["lora_ids"], json!(["ink"]));
+    assert_eq!(model["sd"]["family"], "sd1");
+    assert_eq!(model["sd"]["hires_fix"], true);
+    assert_eq!(model["sd"]["clip_skip_max"], 3);
+    assert_eq!(model["sd"]["size_multiple"], 16);
+    assert!(model["sd"]["samplers"].as_array().unwrap().contains(&json!("dpmpp_2m_sde_karras")));
     assert!(!list.to_string().contains("private-weights"));
     let invalid = call(
         "oxinfer_generate_image",
@@ -1232,6 +1238,23 @@ fn edit_a_generated_file_and_read_the_result_without_inline_media() {
         (item["file_id"].clone(), output.body)
     };
     let (first, _) = check(&generated);
+    let hires = call(
+        "oxinfer_generate_image",
+        json!({"model":"paint","prompt":"cat","size":"64x64",
+        "steps":2, "seed":42, "sampler":"DPM++2MSDEKarras","clip_skip":2,"hires_scale":1.5,
+        "hires_strength":0.5,"hires_steps":4,"file_mode":"reference","loras":[{"id":"ink","scale":0.75}]}),
+        &user,
+    );
+    let (_, png) = check(&hires);
+    let item = &hires["structuredContent"]["data"][0];
+    assert_eq!(item["sampler"], "dpmpp_2m_sde_karras");
+    assert_eq!(item["size"], "96x96");
+    assert_eq!(item["base_width"], 64);
+    assert_eq!(item["hires_denoise_steps"], 2);
+    assert_eq!(item["steps"], 4);
+    assert_eq!(item["clip_skip"], 2);
+    assert_eq!(item["loras"], json!([{"id":"ink","scale":0.75}]));
+    assert_eq!(&png[16..24], &[0, 0, 0, 96, 0, 0, 0, 96]);
     let generated_item = &generated["structuredContent"]["data"][0];
     assert_eq!(generated_item["sampler"], "euler_trailing");
     assert_eq!(generated_item["prompt_syntax"], "compel");

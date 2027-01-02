@@ -176,3 +176,120 @@ impl Pipeline {
         Ok(results)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sd::{compel::PromptSyntax, lora::LoraSpec, tiny};
+    use crate::testdir::TestDir;
+
+    #[test]
+    fn settings_and_schedules() {
+        assert_eq!(HiresFix::resolve(None, None, None, None).unwrap(), None);
+        let h = HiresFix::resolve(Some(true), None, None, None).unwrap().unwrap();
+        assert_eq!((h.scale, h.steps, h.strength, h.denoise_steps()), (1.5, 36, 0.5, 18));
+        assert!(HiresFix::resolve(Some(false), Some(2.), None, None).is_err());
+        assert!(HiresFix::resolve(None, None, Some(1), Some(0.5)).is_err());
+        assert!(HiresFix::resolve(None, None, Some(201), None).is_err());
+        for scale in [1., 4.1, f64::NAN, f64::INFINITY] {
+            assert!(HiresFix::resolve(None, Some(scale), None, None).is_err());
+        }
+        for strength in [0., 1.01, f32::NAN, f32::INFINITY] {
+            assert!(HiresFix::resolve(None, None, None, Some(strength)).is_err());
+        }
+    }
+
+    #[test]
+    fn hires_batch_matches_manual_upscale_and_edit_with_lora_and_clip_skip() -> Result<()> {
+        crate::gpu::on_cpu(|| {
+            let dir = TestDir::new("sd-hires");
+            tiny::write_pipeline(&dir)?;
+            tiny::write_deep_clip(&dir)?;
+            let path = dir.join("ink.safetensors");
+            tiny::write_lora(&path)?;
+            let pipe = Pipeline::load_with_loras(&dir, &[LoraSpec::new(path, 0.75)], &mut |_| {})?;
+            let mut p = pipe.params("a (cat)1.2");
+            p.negative = "(dog)0.7".into();
+            p.prompt_syntax = PromptSyntax::Compel;
+            p.clip_skip = 2;
+            p.seed = u64::MAX;
+            p.steps = 3;
+            p.width = 80;
+            p.height = 64;
+            p.guidance = 3.5;
+            p.sampler = Sampler::Dpmpp2mSdeKarras;
+            p.hires_fix = HiresFix::resolve(None, Some(1.5), Some(5), Some(0.4))?;
+            assert_eq!(pipe.hires_size(&p)?, Some((128, 96)));
+            let mut progress = Vec::new();
+            let batch = pipe.generate_batch(&p, None, 2, &mut |i, k, n| {
+                progress.push((i, k, n));
+                true
+            })?;
+            let expected = (0..2).flat_map(|i| (1..=5).map(move |k| (i, k, 5))).collect::<Vec<_>>();
+            assert_eq!(progress, expected);
+            assert_eq!(batch.len(), 2);
+            assert!(batch[0].0.rgb != batch[1].0.rgb);
+            assert_eq!(batch[1].1.text, 0.);
+            for (i, (img, timing)) in batch.into_iter().enumerate() {
+                assert_eq!((img.width, img.height, timing.unet_calls), (128, 96, 10));
+                let mut manual = p.clone();
+                manual.seed = p.seed.wrapping_add(i as u64);
+                manual.hires_fix = None;
+                let (base, _) = pipe.generate(&manual, &mut |_, _| {})?;
+                let up = RgbImage {
+                    width: 128,
+                    height: 96,
+                    data: crate::resample::resize_bicubic_rgb8(&base.rgb, 80, 64, 128, 96),
+                };
+                manual.steps = 5;
+                manual.width = 128;
+                manual.height = 96;
+                let (reference, _) = pipe.img2img(&manual, &up, 0.4, &mut |_, _| {})?;
+                assert!(img.rgb == reference.rgb, "seed {}", manual.seed);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn hires_validation_cancellation_and_midpoints() -> Result<()> {
+        crate::gpu::on_cpu(|| {
+            let dir = TestDir::new("sd-hires-cancel");
+            tiny::write_pipeline(&dir)?;
+            let pipe = Pipeline::load(&dir)?;
+            let mut p = pipe.params("forest");
+            p.hires_fix = HiresFix::resolve(None, Some(1.01), None, None)?;
+            assert!(pipe.hires_size(&p).is_err());
+            p.hires_fix = HiresFix::resolve(None, None, Some(4), None)?;
+            p.width = 4096;
+            assert!(pipe.hires_size(&p).is_err());
+            p.width = 64;
+            p.steps = 2;
+            p.sampler = Sampler::Kdpm2;
+            p.guidance = 1.;
+            let cancel = pipe.cancel_flag();
+            let stopped = pipe.generate(&p, &mut |k, n| {
+                assert!(k <= 2);
+                assert_eq!(n, 4);
+                if k == 2 {
+                    cancel.store(true, Relaxed);
+                }
+            });
+            assert!(stopped.err().unwrap().to_string().contains("cancelled"));
+            let interrupted = pipe.generate_batch(&p, None, 2, &mut |i, k, _| i == 0 && k < 3);
+            assert!(interrupted.err().unwrap().to_string().contains("cancelled"));
+            let (img, timing) = pipe.generate(&p, &mut |_, _| {})?;
+            assert_eq!(timing.unet_calls, 6);
+            let e = EditInput::new(RgbImage {
+                width: img.width,
+                height: img.height,
+                data: img.rgb,
+            });
+            assert!(pipe.generate_from(&p, &e, &mut |_, _| {}).is_err());
+            tiny::write_xl_pipeline(&dir)?;
+            let xl = Pipeline::load(&dir)?;
+            assert!(xl.hires_size(&p).is_err());
+            Ok(())
+        })
+    }
+}

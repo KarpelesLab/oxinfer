@@ -144,35 +144,42 @@ pub fn write_clip(dir: &Path, tok: &Path) -> Result<()> {
 /// [`write_clip`] of width `h` and (`proj`) a `text_projection` to that many values, as SDXL's
 /// second encoder (`CLIPTextModelWithProjection`).
 fn write_clip_with(dir: &Path, tok: &Path, h: usize, proj: Option<usize>) -> Result<()> {
-    write_clip_named(dir, tok, h, proj, "text_model.")
+    write_clip_named(dir, tok, h, proj, "text_model.", 1)
 }
 
 /// [`write_clip`] as transformers 5 saves a `CLIPTextModel`: without the `text_model.` level.
 /// The same weights.
 #[cfg(test)]
 pub(crate) fn write_clip_flat(dir: &Path, tok: &Path) -> Result<()> {
-    write_clip_named(dir, tok, CROSS, None, "")
+    write_clip_named(dir, tok, CROSS, None, "", 1)
 }
 
-fn write_clip_named(dir: &Path, tok: &Path, h: usize, proj: Option<usize>, p: &str) -> Result<()> {
+#[cfg(test)]
+pub(crate) fn write_deep_clip(dir: &Path) -> Result<()> {
+    write_clip_named(&dir.join("text_encoder"), &dir.join("tokenizer"), CROSS, None, "text_model.", 3)
+}
+
+fn write_clip_named(dir: &Path, tok: &Path, h: usize, proj: Option<usize>, p: &str, depth: usize) -> Result<()> {
     let (ff, pos) = (48, 8);
     let vocab = clip_vocab();
     let cfg = json!({
         "architectures": [if proj.is_some() { "CLIPTextModelWithProjection" } else { "CLIPTextModel" }], "hidden_size": h, "intermediate_size": ff,
-        "num_attention_heads": 2, "num_hidden_layers": 1, "max_position_embeddings": pos,
+        "num_attention_heads": 2, "num_hidden_layers": depth, "max_position_embeddings": pos,
         "vocab_size": vocab.len(), "hidden_act": "quick_gelu", "layer_norm_eps": 1e-5,
     });
     let mut t = Writer::new(0xc1);
     t.add(&format!("{p}embeddings.token_embedding.weight"), &[vocab.len(), h], 0.5, 0.0);
     t.add(&format!("{p}embeddings.position_embedding.weight"), &[pos, h], 0.2, 0.0);
-    let l = format!("{p}encoder.layers.0");
-    norm(&mut t, &format!("{l}.layer_norm1"), h);
-    for n in ["q_proj", "k_proj", "v_proj", "out_proj"] {
-        t.linear(&format!("{l}.self_attn.{n}"), h, h);
+    for i in 0..depth {
+        let l = format!("{p}encoder.layers.{i}");
+        norm(&mut t, &format!("{l}.layer_norm1"), h);
+        for n in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+            t.linear(&format!("{l}.self_attn.{n}"), h, h);
+        }
+        norm(&mut t, &format!("{l}.layer_norm2"), h);
+        t.linear(&format!("{l}.mlp.fc1"), ff, h);
+        t.linear(&format!("{l}.mlp.fc2"), h, ff);
     }
-    norm(&mut t, &format!("{l}.layer_norm2"), h);
-    t.linear(&format!("{l}.mlp.fc1"), ff, h);
-    t.linear(&format!("{l}.mlp.fc2"), h, ff);
     norm(&mut t, &format!("{p}final_layer_norm"), h);
     if let Some(n) = proj {
         t.add("text_projection.weight", &[n, h], 0.3, 0.0);

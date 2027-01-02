@@ -600,3 +600,31 @@ mod tests {
         }
     }
 }
+
+#[test]
+fn clip_skip_normalizes_the_selected_layer_and_keys_the_cache() -> anyhow::Result<()> {
+    crate::gpu::on_cpu(|| {
+        let dir = crate::testdir::TestDir::new("clip-skip");
+        super::tiny::write_pipeline(&dir)?;
+        super::tiny::write_deep_clip(&dir)?;
+        let mut pipe = super::Pipeline::load(&dir)?;
+        pipe.set_clip_cache(8);
+        let text = &pipe.text;
+        let ids = pipe.tokenizer.encode("a cat");
+        let normal = text.forward(&ids);
+        let pen = text.forward_penultimate(&ids).0;
+        let expected = text.final_ln.forward(&pen, ids.len());
+        let skip = text.forward_prompt(&ids, false, 2);
+        assert_eq!(skip, expected);
+        assert!(skip != normal);
+        assert!(text.forward_prompt(&ids, false, 3) != skip);
+        assert_eq!(normal, text.forward(&ids));
+        let mut mask = vec![true; ids.len()];
+        mask[1] = false;
+        let masked_pen = text.hidden_states(&ids, Some(&mask), true);
+        let masked = text.hidden_states_skip(&ids, Some(&mask), false, 2);
+        assert!(masked != skip);
+        assert_eq!(masked, text.final_ln.forward(&masked_pen, ids.len()));
+        Ok(())
+    })
+}

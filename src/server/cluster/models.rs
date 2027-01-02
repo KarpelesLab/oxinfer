@@ -693,6 +693,18 @@ fn public_sd(v: &Value) -> Option<Value> {
     Some(sd)
 }
 
+#[test]
+fn sd_inventory_only_keeps_known_fields_and_samplers() {
+    let advert = json!({"family":"sd1","default_size":512,"size_multiple":64,"samplers":["ddim","private","ddim"],
+        "clip_skip_max":12,"hires_fix":true,"extra":"private"});
+    let info = public_sd(&advert).unwrap();
+    assert_eq!(info["samplers"], json!(["ddim"]));
+    assert_eq!(info["clip_skip_max"], 12);
+    assert_eq!(info["hires_fix"], true);
+    assert!(info.get("extra").is_none());
+    assert!(public_sd(&json!({"family":"private"})).is_none());
+}
+
 /// Only public capability labels may cross into the user inventory.
 /// An empty list is meaningful for a pipeline with no API operations.
 fn capabilities(model: &Value) -> Option<Operations> {
