@@ -5010,7 +5010,7 @@ The largest gains were on short prompts. Changes of a few percent on
 512-token prompts varied across runs. These numbers cover the M3 Ultra.
 In a separate run the final logit hashes matched on all nine files at
 19 lengths from 5 to 512 tokens, including partial 8-row blocks. The
-Metal test `gguf_prompt_tiles_match_regular_grid` compares every output
+Metal test `dense_prompt_tiles_match_regular_grid` compares every output
 element for all six weight formats against the regular grid.
 
 To repeat on a local model, set `MODEL` to its GGUF file or first shard.
@@ -5023,6 +5023,36 @@ do
         mtp=0 pp=8,16,24,32,48,64,128,256,512 tg=0 reps=5 logit_hash=1
 done
 ```
+
+#### BF16 and native Q8/Q4 prompts on Metal (January 2027)
+
+The same M1–M3 Ultra GPUs use smaller grids for native Q8 and symmetric Q4,
+including weights packed by `quant=q8` or `quant=q4`. Affine Q4 keeps
+its existing kernels. The BF16 SIMD-group kernel used to run two batches
+of 64 outputs in sequence. Each can now run independently. Eligible BF16
+projections use 16 or 32 outputs per group, including in the SAM and CLIP
+feed-forward layers. The optimized BF16 grid starts at 256 inputs and
+256 outputs and stays active for long prompts.
+
+M3 Ultra prompt tokens/s under the same conditions as the GGUF table.
+Set `OXINFER_METAL_NATIVE_TILES` to 0 then 1 in place of the GGUF switch
+and add the indicated `quant` option to the command above.
+The last-position logit hashes matched at all nine lengths on each row.
+
+| Model | Quant | 16 tokens | 32 tokens | 128 tokens | 512 tokens |
+|---|---|---:|---:|---:|---:|
+| CellGemma E4B | bf16 | 318 → 655 | 541 → 1178 | 1653 → 2513 | 2579 → 3170 |
+| CellGemma E4B | q8 | 605 → 798 | 942 → 1417 | 2375 → 2866 | 3253 → 3417 |
+| CellGemma E4B | q4 | 670 → 887 | 996 → 1572 | 2449 → 2866 | 3305 → 3411 |
+| MiniCPM5 15B A2.5B | bf16 | 333 → 462 | 542 → 747 | 1513 → 1809 | 2737 → 2910 |
+| MiniCPM5 15B A2.5B | q8 | 587 → 665 | 933 → 1073 | 2232 → 2372 | 3324 → 3369 |
+| MiniCPM5 15B A2.5B | q4 | 665 → 753 | 1032 → 1207 | 2307 → 2460 | 3356 → 3409 |
+| Unlimited-SVG decoder | bf16 | 777 → 797 | 1961 → 2880 | 5731 → 7729 | 13174 → 13893 |
+
+A separate 2,048-token test with three repetitions per run gave
+3,591 → 3,978 tokens/s for CellGemma BF16 and 3,320 → 3,428 for
+MiniCPM5 BF16. The SVG measurements used raw text IDs. They cover
+the decoder alone and exclude image processing.
 
 #### Long contexts (November 2026)
 

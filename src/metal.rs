@@ -1914,28 +1914,33 @@ MMAG(mmag_q8, Q8W, MK_Q8) MMAG(mmag_q4, Q4W, MK_Q4)
 MMAD(mma_F8_E4M3, F8W, MK_F8) MMAG(mmag_F8_E4M3, F8W, MK_F8)
 MMAD(mma_NVFP4, NvfW, MK_NV) MMAG(mmag_NVFP4, NvfW, MK_NV)
 #if !MMA_UNITS
-// M3 Ultra, short GGUF prompts: give a threadgroup 16 outputs so a
+// M3 Ultra, short prompts: give a threadgroup 16 outputs so a
 // 4096-wide projection can use 256 groups instead of 64. As in the
 // NVFP4 kernels below, SIMDs with no live rows join the weight loads
 // and skip their stores. GGUF loadh always uses threadgroup barriers.
-#define GG_NARROW(T) \
-MMA_SIG(mma_##T##_s16) { \
+#define DENSE_NARROW(NAME, WT, MAKE) \
+MMA_SIG(NAME##_s16) { \
     threadgroup half Ws[16 * SG_LDW]; \
-    T##W w = MK_GG(T##W); \
+    WT w = MAKE; \
     uint t0 = p._p1 + tg.y * 32; \
     if (p.rows - t0 <= 16) \
-        sg_tile<T##W, 16, 16>(w, xh, rs, y, p.n_out, p.n_in, p.rows, tg.x * 16, t0, tid, Ws, p._p0, p._p2); \
+        sg_tile<WT, 16, 16>(w, xh, rs, y, p.n_out, p.n_in, p.rows, tg.x * 16, t0, tid, Ws, p._p0, p._p2); \
     else \
-        sg_tile<T##W, 32, 16>(w, xh, rs, y, p.n_out, p.n_in, p.rows, tg.x * 16, t0, tid, Ws, p._p0, p._p2); \
+        sg_tile<WT, 32, 16>(w, xh, rs, y, p.n_out, p.n_in, p.rows, tg.x * 16, t0, tid, Ws, p._p0, p._p2); \
 } \
-MMA_SIG(mma_##T##_m32) { \
+MMA_SIG(NAME##_m32) { \
     threadgroup half Ws[32 * SG_LDW]; \
-    T##W w = MK_GG(T##W); \
-    sg_tile<T##W, 64, 32, 2>(w, xh, rs, y, p.n_out, p.n_in, p.rows, tg.x * 32, p._p1 + tg.y * 64, tid, Ws, p._p0, p._p2); \
+    WT w = MAKE; \
+    sg_tile<WT, 64, 32, 2>(w, xh, rs, y, p.n_out, p.n_in, p.rows, tg.x * 32, p._p1 + tg.y * 64, tid, Ws, p._p0, p._p2); \
 }
+DENSE_NARROW(mma_bf, BfW, MK_BF)
+DENSE_NARROW(mma_q8, Q8W, MK_Q8)
+DENSE_NARROW(mma_q4, Q4W, MK_Q4)
+#define GG_NARROW(T) DENSE_NARROW(mma_##T, T##W, MK_GG(T##W))
 GG_NARROW(Q4_K) GG_NARROW(Q5_K) GG_NARROW(Q6_K) GG_NARROW(Q8_0)
 GG_NARROW(Q4_0) GG_NARROW(IQ4_XS)
 #undef GG_NARROW
+#undef DENSE_NARROW
 // Smaller output tiles for NVFP4 prefill (NarrowTiles). For short
 // prompts, one SIMD-group stages 16 rows for all four groups to read.
 // For 64 tokens, two SIMD-groups stage and use 32 rows.
@@ -2910,7 +2915,7 @@ struct NarrowTiles {
 #[derive(Clone, Copy)]
 enum NarrowShape {
     Nvfp4 { down: bool },
-    Gguf { n_out: usize },
+    Dense { n_out: usize, bf16: bool },
 }
 
 impl NarrowTiles {
@@ -2920,12 +2925,12 @@ impl NarrowTiles {
             // For wide NVFP4 projections (Glimmer) the short kernel
             // pays only on full token tiles.
             NarrowShape::Nvfp4 { down: false } if short && !rows.is_multiple_of(MMA_TM_S) => return None,
-            // The 8-token GGUF tail still stages weights with four
+            // The 8-token tail still stages weights with four
             // SIMD-groups. Keep the regular grid when it has enough work.
-            NarrowShape::Gguf { n_out } if short && rows <= 8 && n_out > 4096 => return None,
+            NarrowShape::Dense { n_out, .. } if short && rows <= 8 && n_out > 4096 => return None,
             // At more than 512 threadgroups of the regular grid,
             // more outputs per group save repeated activation loads.
-            NarrowShape::Gguf { n_out } if !short && n_out * rows.div_ceil(64) > 32768 => return None,
+            NarrowShape::Dense { n_out, bf16: false } if !short && n_out * rows.div_ceil(64) > 32768 => return None,
             _ => {}
         }
         if short {
@@ -3320,6 +3325,7 @@ pub struct MetalBackend {
     /// they failed to compile.
     mma: Option<Mma>,
     narrow_gguf: bool,
+    narrow_native: bool,
     #[cfg_attr(not(test), allow(dead_code))]
     mma_error: Option<String>,
     /// Keeps MoE expert weights resident (see `new`).
@@ -3718,6 +3724,11 @@ impl MetalBackend {
                 t_compile.elapsed().as_secs_f64() * 1e3
             );
         }
+        let narrow = |key| match std::env::var(key).as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => gpu_name.ends_with(" Ultra"),
+        };
         Ok(Self {
             residency,
             stats: Stats::default(),
@@ -3739,11 +3750,8 @@ impl MetalBackend {
             flash64,
             flash128,
             mma,
-            narrow_gguf: match std::env::var("OXINFER_METAL_GGUF_TILES").as_deref() {
-                Ok("0") => false,
-                Ok("1") => true,
-                _ => gpu_name.ends_with(" Ultra"),
-            },
+            narrow_gguf: narrow("OXINFER_METAL_GGUF_TILES"),
+            narrow_native: narrow("OXINFER_METAL_NATIVE_TILES") && gpu_class() == GpuClass::M3,
             mma_error,
             staging: Mutex::new(Staging {
                 x: std::ptr::null_mut(),
@@ -4699,12 +4707,15 @@ impl MetalBackend {
         if !n_in.is_multiple_of(MMA_KB) || !n_out.is_multiple_of(64) {
             return None;
         }
+        // The 128-output SIMD kernel does two 64-output tiles in
+        // sequence. Let both run in parallel on an Ultra.
+        let bf128 = n_out.is_multiple_of(128) && (m.units || !self.narrow_native);
         if tile == Tile::Mid {
             // Built on first use: the 128-token kernel's name with `_m`.
             let (base, tn) = match w {
                 // On the matrix units 128-wide output tiles run at 70-75% of the 64-wide ones'
                 // speed (prefill and FLUX shapes, `metal::unet` `un_gemm_bench`).
-                WeightRef::Bf16(_) if n_out.is_multiple_of(128) && !m.units => ("mma_bf128".to_string(), 128),
+                WeightRef::Bf16(_) if bf128 && !m.units => ("mma_bf128".to_string(), 128),
                 WeightRef::Bf16(_) => ("mma_bf64".to_string(), 64),
                 WeightRef::Q8(_) => ("mma_q8".to_string(), 64),
                 WeightRef::Q4(_) if affine => ("mma_q4a".to_string(), 64),
@@ -4724,7 +4735,7 @@ impl MetalBackend {
             (WeightRef::Bf16(_), Tile::Grouped) => (m.g_bf, 64),
             // Matrix units: 64-wide output tiles for the 128-token GEMMs (128-wide ones are 25-30%
             // slower there); the 32-token ones keep 128 where they divide.
-            (WeightRef::Bf16(_), _) if n_out.is_multiple_of(128) && (small || !m.units) => (pick(m.bf[1], m.bf_s[1]), 128),
+            (WeightRef::Bf16(_), _) if bf128 && (small || !m.units) => (pick(m.bf[1], m.bf_s[1]), 128),
             (WeightRef::Bf16(_), _) => (pick(m.bf[0], m.bf_s[0]), 64),
             (WeightRef::Q8(_), Tile::Grouped) => (m.g_q8, 64),
             (WeightRef::Q8(_), _) => (pick(m.q8, m.q8_s), 64),
@@ -4861,22 +4872,35 @@ impl MetalBackend {
         e.dispatch((rows, 1), 256);
     }
 
-    /// Optional smaller SIMD-group grids for dense GGUF projections.
+    /// Optional smaller SIMD-group grids for dense projections.
     fn narrow_tiles(&self, w: &WeightRef, n_out: usize, n_in: usize) -> Option<NarrowTiles> {
-        let WeightRef::Gguf(m) = w else { return None };
         if gpu_class() != GpuClass::M3 || self.mma()?.units {
             return None;
         }
-        let shape = match m.kind {
-            GgmlType::NVFP4 if n_in >= 2048 && n_out >= 2048 => NarrowShape::Nvfp4 { down: n_in > n_out },
-            k if self.narrow_gguf && n_in >= 256 && (1024..=12288).contains(&n_out) && GGUF_NARROW_TYPES.contains(&k) => {
-                NarrowShape::Gguf { n_out }
+        let regular = n_in >= 256 && (1024..=12288).contains(&n_out);
+        let quant = NarrowShape::Dense { n_out, bf16: false };
+        let (name, shape) = match w {
+            WeightRef::Gguf(g) if g.kind == GgmlType::NVFP4 && n_in >= 2048 && n_out >= 2048 => {
+                (g.kind.name(), NarrowShape::Nvfp4 { down: n_in > n_out })
             }
+            WeightRef::Gguf(g) if self.narrow_gguf && regular && GGUF_NARROW_TYPES.contains(&g.kind) => (g.kind.name(), quant),
+            WeightRef::Bf16(_) if self.narrow_native && n_in >= 256 && (256..=12288).contains(&n_out) => {
+                ("bf", NarrowShape::Dense { n_out, bf16: true })
+            }
+            WeightRef::Q8(_) if self.narrow_native && regular => ("q8", quant),
+            WeightRef::Q4(m) if self.narrow_native && regular && m.offsets.is_none() => ("q4", quant),
             _ => return None,
         };
-        let short = self.named_pipeline(&format!("mma_{}_s16", m.kind.name()))?;
-        let mid = self.named_pipeline(&format!("mma_{}_m32", m.kind.name()))?;
+        let short = self.named_pipeline(&format!("mma_{name}_s16"))?;
+        let mid = self.named_pipeline(&format!("mma_{name}_m32"))?;
         (self.guard.limit(short) >= 128 && self.guard.limit(mid) >= 64).then_some(NarrowTiles { short, mid, shape })
+    }
+
+    /// Pipeline, outputs and threads per threadgroup for a single dense grid.
+    fn dense_grid(&self, w: &WeightRef, affine: bool, n_out: usize, n_in: usize, tile: Tile, t: usize) -> Option<(Id, usize, usize)> {
+        let (pipe, tn) = self.mma_pipe(w, affine, n_out, n_in, tile)?;
+        let narrow = self.narrow_tiles(w, n_out, n_in);
+        Some(narrow.and_then(|p| p.pick(tile == Tile::Small, t)).unwrap_or((pipe, tn, 128)))
     }
 
     /// SAM or CLIP FFN, BF16 projections around a scaled half activation.
@@ -4909,8 +4933,8 @@ impl MetalBackend {
         {
             return None;
         }
-        let (p1, n1) = self.mma_pipe(up.0, false, f, d, tile)?;
-        let (p2, n2) = self.mma_pipe(down.0, false, d, f, tile)?;
+        let up_grid = self.dense_grid(up.0, false, f, d, tile, t)?;
+        let down_grid = self.dense_grid(down.0, false, d, f, tile, t)?;
         let act = self.named_pipeline("vision_mlp_half")?;
         if self.guard.limit(act) < 256 {
             return None;
@@ -4935,7 +4959,7 @@ impl MetalBackend {
             std::ptr::copy_nonoverlapping(bias.as_ptr(), self.contents(st.gb.id) as *mut f32, f);
         }
         let encode = |e: &Enc, _: &()| {
-            let proj = |w: &MetalWeight, pipe: Id, tn: usize, n_out: usize, n_in: usize, dst: Id| {
+            let proj = |w: &MetalWeight, (pipe, tn, threads): (Id, usize, usize), n_out: usize, n_in: usize, dst: Id| {
                 e.pipe(pipe);
                 e.buf(w.data.id, 0, 0);
                 e.buf(w.data.id, 0, 1);
@@ -4953,10 +4977,10 @@ impl MetalBackend {
                     4,
                 );
                 e.buf(st.rs.id, 0, 5);
-                e.dispatch((n_out / tn, rows / tm), 128);
+                e.dispatch((n_out / tn, rows / tm), threads);
             };
             self.encode_x_half(e, st.x, st.xh.id, st.rs.id, d, rows, None);
-            proj(w1, p1, n1, f, d, st.y);
+            proj(w1, up_grid, f, d, st.y);
             e.pipe(act);
             e.buf(st.y, 0, 0);
             e.buf(st.xh.id, 0, 1);
@@ -4964,7 +4988,7 @@ impl MetalBackend {
             e.buf(st.gb.id, 0, 3);
             e.bytes(&[(f / 4) as u32, quick as u32], 4);
             e.dispatch((rows, 1), 256);
-            proj(w2, p2, n2, d, f, st.x);
+            proj(w2, down_grid, d, f, st.x);
         };
         let read = |_: &mut ()| {
             // SAFETY: the second projection wrote rows*d values to st.x.
@@ -5000,9 +5024,7 @@ impl MetalBackend {
             if j.y.len() < t * j.n_out {
                 return None;
             }
-            let (pipe, tn) = self.mma_pipe(&j.w, mw.offsets.is_some(), j.n_out, n_in, tile)?;
-            let narrow = self.narrow_tiles(&j.w, j.n_out, n_in);
-            plan.push(narrow.and_then(|p| p.pick(tile == Tile::Small, t)).unwrap_or((pipe, tn, 128)));
+            plan.push(self.dense_grid(&j.w, mw.offsets.is_some(), j.n_out, n_in, tile, t)?);
             y_total += rows * j.n_out;
         }
         let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
@@ -6833,7 +6855,7 @@ mod tests {
         let Some(be) = backend() else { return };
         let mut seed = 1;
         // Each real intermediate width, and padding in the final token tile.
-        for (d, f, t, quick) in [(128, 3072, 257, false), (192, 4096, 291, true)] {
+        for (d, f, t, quick) in [(128, 3072, 257, false), (192, 4096, 291, true), (768, 3072, 257, false)] {
             let up = bf16(f * d, &mut seed);
             let down = bf16(d * f, &mut seed);
             let bias = (0..f).map(|_| rnd(&mut seed)).collect::<Vec<_>>();
@@ -6883,6 +6905,15 @@ mod tests {
         }
     }
 
+    fn copy_weight<'a>(w: &WeightRef<'a>) -> WeightRef<'a> {
+        match w {
+            WeightRef::Bf16(v) => WeightRef::Bf16(v),
+            WeightRef::Q8(m) => WeightRef::Q8(m),
+            WeightRef::Q4(m) => WeightRef::Q4(m),
+            WeightRef::Gguf(m) => WeightRef::Gguf(m),
+        }
+    }
+
     #[test]
     fn mma_matmul_matches_cpu() {
         let Some(be) = backend() else { return };
@@ -6923,14 +6954,6 @@ mod tests {
             WeightRef::Gguf(&nv),
         ];
         ws.extend(gg.iter().map(WeightRef::Gguf));
-        fn copy_weight<'a>(w: &WeightRef<'a>) -> WeightRef<'a> {
-            match w {
-                WeightRef::Bf16(v) => WeightRef::Bf16(v),
-                WeightRef::Q8(m) => WeightRef::Q8(m),
-                WeightRef::Q4(m) => WeightRef::Q4(m),
-                WeightRef::Gguf(m) => WeightRef::Gguf(m),
-            }
-        }
         // Dense tiles (with a partial one) and 32-token tiles.
         for (w, t) in ws.iter().flat_map(|w| [(w, 150), (w, 37)]) {
             let x = input(t, n_in, &mut seed);
@@ -6984,7 +7007,7 @@ mod tests {
     }
 
     #[test]
-    fn gguf_prompt_tiles_match_regular_grid() {
+    fn dense_prompt_tiles_match_regular_grid() {
         let Some(mut be) = backend() else { return };
         if be.mma.as_ref().unwrap().units || gpu_class() != GpuClass::M3 {
             return;
@@ -6993,15 +7016,12 @@ mod tests {
         let (n_out, n_in) = (1024, 768);
         let x = input(128, n_in, &mut seed);
         let zero = vec![0.; x.len()];
-        for k in GGUF_NARROW_TYPES {
-            let raw = crate::ggml::random_blocks(k, n_out * n_in / k.block_size(), &mut seed);
-            let matrix = crate::ggml::GgufMatrix::from_bytes(k, &raw, n_out, n_in).unwrap();
-            let w = WeightRef::Gguf(&matrix);
+        let mut same = |w: WeightRef, name: &str| {
             let dev = be.upload(&w, n_out, n_in).unwrap();
             let project = |be: &MetalBackend, x: &[f32], t: usize| {
                 let mut y = vec![0.; t * n_out];
                 let mut jobs = [Job {
-                    w: WeightRef::Gguf(&matrix),
+                    w: copy_weight(&w),
                     dev: &dev,
                     n_out,
                     y: &mut y,
@@ -7010,17 +7030,30 @@ mod tests {
                 y
             };
             be.narrow_gguf = false;
+            be.narrow_native = false;
             let full = project(&be, &x, 128);
             be.narrow_gguf = true;
-            assert!(be.narrow_tiles(&w, n_out, n_in).is_some(), "{k:?}");
+            be.narrow_native = true;
+            assert!(be.narrow_tiles(&w, n_out, n_in).is_some(), "{name}");
             // Clear the arena between calls. Exercise each 8-row tail
             // in the first and second tiles, then the two-SIMD grid.
             for t in [5, 15, 18, 32, 37, 47, 53, 61, 81, 128] {
                 project(&be, &zero, t);
                 let actual = project(&be, &x, t);
-                assert!(actual.iter().zip(&full).all(|(a, b)| a.to_bits() == b.to_bits()), "{k:?} {t}");
+                assert!(actual.iter().zip(&full).all(|(a, b)| a.to_bits() == b.to_bits()), "{name} {t}");
             }
+        };
+        for k in GGUF_NARROW_TYPES {
+            let raw = crate::ggml::random_blocks(k, n_out * n_in / k.block_size(), &mut seed);
+            let matrix = crate::ggml::GgufMatrix::from_bytes(k, &raw, n_out, n_in).unwrap();
+            same(WeightRef::Gguf(&matrix), k.name());
         }
+        let w = bf16(n_out * n_in, &mut seed);
+        let q8 = quantize_bf16(&w, n_out, n_in);
+        let q4 = quantize_q4(&w, n_out, n_in);
+        same(WeightRef::Bf16(&w), "bf16");
+        same(WeightRef::Q8(&q8), "q8");
+        same(WeightRef::Q4(&q4), "q4");
     }
 
     /// Project the identity to isolate the shader's affine expansion and
