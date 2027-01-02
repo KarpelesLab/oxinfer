@@ -549,6 +549,7 @@ fn management(api: &Arc<Api>, w: &WebState, req: &ApiRequest, rest: &str) -> Api
             v["admin"] = json!(api.admin_for(req));
             v["role"] = json!(api.admin_for(req).then_some("admin"));
             v["auth_required"] = json!(api.key_needed_by(req));
+            v["response_storage"] = json!(super::openai::responses::store::available(api, req));
             json_ok(v)
         }
         (["catalog"], true, _, _) => json_ok(catalog(api, w)),
@@ -1214,6 +1215,7 @@ fn status_user(api: &Api, w: &WebState, req: &ApiRequest) -> Value {
         "role": "user",
         "loopback": w.loopback,
         "auth_required": api.key_needed(),
+        "response_storage": super::openai::responses::store::available(api, req),
         "models": models_user(api, req)["data"],
         "downloads": [],
         "cluster": api.cluster.others(),

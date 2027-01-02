@@ -1567,3 +1567,18 @@ fn skycua_user_can_propose_with_a_signed_upload_over_a_peer() {
     service_thread.join().unwrap();
     service.stop().unwrap();
 }
+
+#[test]
+fn web_status_reports_the_callers_background_response_access() {
+    for mb in [0, 1] {
+        let a = api(&format!("web=1;api_key=boot;response_store_mb={mb}"));
+        let user = make(&a, "background", "user", Some("boot"));
+        for key in ["boot", &user] {
+            let (status, body) = call(&a, "GET", "/api/web/status", "", Some(key));
+            assert_eq!(status, 200);
+            assert_eq!(body["response_storage"], mb > 0);
+        }
+        let (_, info) = call(&a, "GET", "/api/web/info", "", None);
+        assert!(info.get("response_storage").is_none());
+    }
+}
