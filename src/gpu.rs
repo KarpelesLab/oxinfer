@@ -598,6 +598,11 @@ pub trait Backend: Send + Sync {
     fn gdn_rule(&self, _j: &mut GdnJob) -> bool {
         false
     }
+    /// Use the grouped expert submission even for short passes and decode,
+    /// before considering the CPU's batched expert kernels.
+    fn moe_decode(&self) -> bool {
+        false
+    }
     /// Device state for the routed experts of an MoE layer: expert `e` has the fused gate/up
     /// projection `gate_up[e]` (`[2 * inter, h]`, gate rows then up rows), or with `up` the gate
     /// projection `gate_up[e]` (`[inter, h]`) and the up projection `up[e]` (GGUF files store

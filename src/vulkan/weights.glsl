@@ -6,6 +6,12 @@ layout(push_constant) uniform P {
     uint o_base; // affine Q4: word offset of the chunk's bf16 offsets in w
     uint gpr;    // affine Q4: offsets per row
     uint gk;     // affine Q4: blocks of 32 per offset group
+#ifdef ROUTED
+    uint x0;     // word after the route table
+    uint stride; // output row width, includes both gate and up
+    uint down;   // read per-slot activations instead of per-token inputs
+    uint list;   // per-expert groups of slot indices
+#endif
 } p;
 
 // One chunk of whole weight rows: the values, then the scales, then the offsets, each starting

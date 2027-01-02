@@ -672,16 +672,35 @@ impl<'a> Experts<'a> {
         (transient && rows > 0 && self.top_k > 0).then(|| (rows * self.n_experts()).div_ceil(self.top_k))
     }
 
+    /// A resident bank can submit a single decode token. Once the upload
+    /// is known to be unsupported, keep CPU batching intact on every step.
+    fn device_decode(&self) -> bool {
+        crate::gpu::active().is_some_and(|be| be.moe_decode())
+            && self.dev.get().is_none_or(Option::is_some)
+            && !self.interleaved
+            && self.act.on_device()
+            && !self.lora_active()
+            && !self.wrap_per_pass.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The routed experts on the active accelerator (`Backend::moe`), if it takes them: fused
-    /// or split gate/up weights that are not streamed, and a prefill-sized pass.
-    fn forward_device(&self, x: &[f32], t: usize, h: usize, routes: &[Vec<(usize, f32)>], y: &mut [f32]) -> bool {
+    /// or split gate/up weights. Most backends take only prefill-sized passes.
+    fn forward_device(
+        &self,
+        x: &[f32],
+        t: usize,
+        h: usize,
+        routes: &[Vec<(usize, f32)>],
+        y: &mut [f32],
+        shared: &mut Option<&Shared>,
+    ) -> bool {
         let mi = self.inter;
         let Some(be) = crate::gpu::active() else {
             return false;
         };
         // The accelerator runs gate/up, the activation and down in one submission, which leaves
         // no place for a side path: experts with an active LoRA run on the CPU.
-        if !be.wants(2 * mi, h, t * self.top_k) || !self.act.on_device() || self.lora_active() || self.interleaved {
+        if !(be.moe_decode() || be.wants(2 * mi, h, t * self.top_k)) || !self.act.on_device() || self.lora_active() || self.interleaved {
             return false;
         }
         let act = self.act;
@@ -729,6 +748,9 @@ impl<'a> Experts<'a> {
                 .iter()
                 .map(|r| r.iter().map(|&(e, w)| (used.binary_search(&e).unwrap(), w)).collect())
                 .collect();
+            if let Some(s) = shared.take() {
+                s.forward(x, t, h, y);
+            }
             let _timer = prof::start(Cat::Matmul);
             return be.moe(x, t, h, mi, &local, &dev, y);
         }
@@ -739,6 +761,9 @@ impl<'a> Experts<'a> {
         let Some(dev) = dev else {
             return false;
         };
+        if let Some(s) = shared.take() {
+            s.forward(x, t, h, y);
+        }
         let _timer = prof::start(Cat::Matmul);
         be.moe(x, t, h, mi, routes, dev, y)
     }
@@ -1045,6 +1070,7 @@ impl<'a> Experts<'a> {
     ) {
         if need.is_none()
             && decode_rows(t)
+            && (hook.is_some() || !self.device_decode())
             && crate::kernels::moe_batched()
             && let Some(batch) = self.batch(t, h, routes, None)
         {
@@ -1084,6 +1110,17 @@ impl<'a> Experts<'a> {
         }
         let mi = self.inter;
         let act = self.act;
+        // Delay the shared projection until we have resident weights.
+        // On upload failure it can still run with the routed CPU batch.
+        let mut shared = shared;
+        if (t < TN || decode_rows(t))
+            && hook.is_none()
+            && need.is_none()
+            && self.device_decode()
+            && self.forward_device(x, t, h, routes, y, &mut shared)
+        {
+            return;
+        }
         if decode_rows(t)
             && crate::kernels::moe_batched()
             && let Some(batch) = self.batch(t, h, routes, shared)
@@ -1175,7 +1212,7 @@ impl<'a> Experts<'a> {
         }
         // Prefill on an accelerator: all routed experts in one submission (gather, grouped
         // gate/up GEMM, activation, grouped down GEMM, weighted combination).
-        if hook.is_none() && self.forward_device(x, t, h, routes, y) {
+        if hook.is_none() && self.forward_device(x, t, h, routes, y, &mut None) {
             return;
         }
         // Prefill: gather each expert's tokens into one compact segment and

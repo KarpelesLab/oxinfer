@@ -27,6 +27,13 @@ void load_w(uint row, uint k0, uint lc, out float v8[8]) {
     uint block256 = k0 / 256u;
     uint g = block32 % 8u; // group of 32 in a K block
     uint sub = 2u * g + lc / 2u; // group of 16
+#ifdef ROUTED
+    if (fmt == 30u) { // BF16 in the same resident bank layout as other GGUF types
+        uint e = row * p.n_in + k0 + j;
+        for (uint i = 0u; i < 8u; i++) v8[i] = bf16f(u16b(2u * (e + i)));
+        return;
+    }
+#endif
     if (fmt <= 1u) { // F32, F16
         uint e = row * p.n_in + k0 + j;
         for (uint i = 0u; i < 8u; i++) {

@@ -1,0 +1,57 @@
+#version 450
+// Prompt projection: 64 output rows by 32 slots routed to one expert.
+// Like gemm.comp, accumulate in increasing k order. Gather input rows
+// by slot, and scatter back so the router can sum in its original order.
+layout(local_size_x = 256) in;
+#define ROUTED
+#include "weights.glsl"
+
+shared float Ws[32 * 64];
+shared float Xs[32 * 32];
+
+void main() {
+    uint li = gl_LocalInvocationIndex;
+    uint n0 = gl_WorkGroupID.x * 64u;
+    uint tn = li % 16u;
+    uint tt = li / 16u;
+    uint lr = li / 4u;
+    uint lc = li % 4u;
+    uint group = p.list + gl_WorkGroupID.y * 32u;
+    uint first = floatBitsToUint(x[group]);
+    uint expert = floatBitsToUint(x[first * 3u]);
+
+    // Padded slots in an expert's tail tile read a valid input but
+    // never publish a result. The first slot always belongs to the tile.
+    uint slot = floatBitsToUint(x[group + lr % 32u]);
+    uint index = slot == 0xffffffffu ? first : slot;
+    uint inputRow = p.down != 0u ? index : floatBitsToUint(x[3u * index + 1u]);
+    uint base = p.x0 + inputRow * p.n_in;
+    precise vec4 a = vec4(0.0);
+    precise vec4 b = vec4(0.0);
+    for (uint k0 = 0u; k0 < p.n_in; k0 += 32u) {
+        float v[8];
+        load_w(expert * p.n_out + n0 + lr, k0, lc, v);
+        uint xb = base + k0 + lc * 8u;
+        for (uint i = 0u; i < 8u; i++) {
+            Ws[(lc * 8u + i) * 64u + lr] = v[i];
+            if (lr < 32u) Xs[(lc * 8u + i) * 32u + lr] = x[xb + i];
+        }
+        barrier();
+        for (uint k = 0u; k < 32u; k++) {
+            uint wi = k * 64u + tn * 4u;
+            uint xi = k * 32u + tt * 2u;
+            vec4 wv = vec4(Ws[wi], Ws[wi+1u], Ws[wi+2u], Ws[wi+3u]);
+            a = fma(wv, vec4(Xs[xi]), a);
+            b = fma(wv, vec4(Xs[xi+1u]), b);
+        }
+        barrier();
+    }
+    uint nb = p.row0 + n0 + tn * 4u;
+    for (uint j = 0u; j < 2u; j++) {
+        uint dest = floatBitsToUint(x[group + tt * 2u + j]);
+        if (dest == 0xffffffffu) continue;
+        uint yo = dest * p.stride + nb;
+        vec4 v = j == 0u ? a : b;
+        for (uint i = 0u; i < 4u; i++) y[yo + i] = v[i];
+    }
+}

@@ -32,6 +32,7 @@
 //! definition, in both memory modes; the tests skip on machines without a Vulkan device.
 
 pub(crate) mod decode;
+mod moe;
 
 use crate::gpu::{Backend, DeviceWeight, Job, WeightRef};
 use anyhow::{Result, anyhow, bail};
@@ -736,6 +737,7 @@ struct Stats {
     calls: AtomicU64,
     gemv: AtomicU64,
     steps: AtomicU64,
+    routed: AtomicU64,
     bindings: AtomicU64,
     copy_in_ns: AtomicU64,
     gpu_ns: AtomicU64,
@@ -776,6 +778,8 @@ pub struct VulkanBackend {
     /// can decline a specialization and keep using the general shader for it.
     specialized: [[OnceLock<Option<H>>; 2]; crate::ggml::GgmlType::MXFP4 as usize + 1],
     specialize: bool,
+    routed: moe::Pipelines,
+    experts: bool,
     cmd_pool: H,
     /// Weights in device-local memory behind a staging buffer, activations copied up and down
     /// per batch; otherwise everything in host-visible memory the shaders use directly.
@@ -808,6 +812,9 @@ impl Drop for VulkanBackend {
                 c.vk.vkDestroyDescriptorPool(c.dev, p, std::ptr::null());
             }
             for &p in self.specialized.iter().flatten().filter_map(|p| p.get().and_then(Option::as_ref)) {
+                c.vk.vkDestroyPipeline(c.dev, p, std::ptr::null());
+            }
+            for p in self.routed.handles() {
                 c.vk.vkDestroyPipeline(c.dev, p, std::ptr::null());
             }
             for &p in &self.pipelines {
@@ -1092,6 +1099,8 @@ impl VulkanBackend {
                 std::env::var("OXINFER_VULKAN_SPECIALIZE").ok().as_deref(),
                 limit,
             ),
+            routed: Default::default(),
+            experts: choose_steps(dev_type, &dev_name, std::env::var("OXINFER_VULKAN_MOE").ok().as_deref(), limit),
             cmd_pool: 0,
             staged: staged.unwrap_or(dev_type != DEVICE_TYPE_INTEGRATED && dev_type != DEVICE_TYPE_CPU),
             whole_steps: (limit.is_none() || crate::gpu::decode_enabled())
@@ -1102,7 +1111,7 @@ impl VulkanBackend {
                 .unwrap_or(if dev_type == DEVICE_TYPE_INTEGRATED || dev_type == DEVICE_TYPE_CPU {
                     32 << 20
                 } else {
-                    2 << 20
+                    512 << 10
                 }),
             range_limit: max_range,
             alloc_limit,
@@ -1161,9 +1170,8 @@ impl VulkanBackend {
         Ok(be)
     }
 
-    fn create_pipeline(&mut self, i: usize) -> Result<()> {
+    fn shader_module(&self, bytes: &[u8]) -> Result<H> {
         let (vk, dev) = (&self.core.vk, self.core.dev);
-        let bytes = SPIRV[i];
         // Only retain valid handles for Drop if a driver fails during creation.
         let mut module = 0;
         // SPIR-V is a stream of little-endian words.
@@ -1179,6 +1187,11 @@ impl VulkanBackend {
             unsafe { vk.vkCreateShaderModule(dev, &minfo, std::ptr::null(), &mut module) },
             "vkCreateShaderModule",
         )?;
+        Ok(module)
+    }
+
+    fn create_pipeline(&mut self, i: usize) -> Result<()> {
+        let module = self.shader_module(SPIRV[i])?;
         self.modules[i] = module;
         self.pipelines[i] = self.compile(module, None)?;
         Ok(())
@@ -1314,8 +1327,14 @@ impl VulkanBackend {
         if cap == 0 {
             return false;
         }
-        let len = buf.size as usize;
-        for start in (0..len).step_by(cap) {
+        // A restored expert bank can arrive in several disjoint contiguous
+        // ranges. Never overwrite the previous range at a staging boundary.
+        let Some(&(first, _)) = parts.first() else {
+            return true;
+        };
+        let len = parts.iter().map(|(off, data)| *off as usize + data.len()).max().unwrap();
+        debug_assert!(len <= buf.size as usize && first.is_multiple_of(4));
+        for start in (first as usize..len).step_by(cap) {
             let end = len.min(start.saturating_add(cap));
             let mut written = 0;
             for &(off, bytes) in parts {
@@ -1573,6 +1592,10 @@ impl VulkanBackend {
     /// Staging buffers of at least `x_bytes` and `y_bytes` (grown with room to spare, within
     /// the allocation limit).
     fn ensure_staging(&self, st: &mut State, x_bytes: u64, y_bytes: u64, staged: bool) -> bool {
+        self.ensure_buffers(st, [x_bytes, y_bytes], if staged { [x_bytes, y_bytes] } else { [0, 0] })
+    }
+
+    fn ensure_buffers(&self, st: &mut State, [hx, hy]: [u64; 2], [dx, dy]: [u64; 2]) -> bool {
         let all = USAGE_STORAGE | USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST;
         let host = if self.staged { Place::Host } else { Place::Shared };
         let grow = |b: &mut Buf, need: u64, place: Place, map: bool| -> bool {
@@ -1593,9 +1616,10 @@ impl VulkanBackend {
                 None => false,
             }
         };
-        grow(&mut st.xh, x_bytes, host, true)
-            && grow(&mut st.yh, y_bytes, host, true)
-            && (!staged || (grow(&mut st.xd, x_bytes, Place::Device, false) && grow(&mut st.yd, y_bytes, Place::Device, false)))
+        grow(&mut st.xh, hx, host, true)
+            && grow(&mut st.yh, hy, host, true)
+            && grow(&mut st.xd, dx, Place::Device, false)
+            && grow(&mut st.yd, dy, Place::Device, false)
     }
 
     /// Keep the allocation live while letting another thread submit work.
@@ -1810,9 +1834,10 @@ impl Backend for VulkanBackend {
         }
         let ms = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e6;
         Some(format!(
-            "{n} submissions ({} GEMV, {} whole steps, {} descriptor updates): copy-in {:.1} ms, gpu {:.1} ms, copy-out {:.1} ms",
+            "{n} submissions ({} GEMV, {} whole steps, {} expert layers, {} descriptor updates): copy-in {:.1} ms, gpu {:.1} ms, copy-out {:.1} ms",
             self.stats.gemv.load(Ordering::Relaxed),
             self.stats.steps.load(Ordering::Relaxed),
+            self.stats.routed.load(Ordering::Relaxed),
             self.stats.bindings.load(Ordering::Relaxed),
             ms(&self.stats.copy_in_ns),
             ms(&self.stats.gpu_ns),
@@ -1863,6 +1888,29 @@ impl Backend for VulkanBackend {
 
     fn upload(&self, w: &WeightRef, n_out: usize, n_in: usize) -> Option<DeviceWeight> {
         Some(Box::new(Arc::new(self.upload_weight(w, n_out, n_in)?)))
+    }
+
+    fn moe_decode(&self) -> bool {
+        self.experts && crate::gpu::decode_enabled() && crate::gpu::moe_offload()
+    }
+
+    fn upload_moe(
+        &self,
+        gate: &[WeightRef],
+        up: Option<&[WeightRef]>,
+        down: &[WeightRef],
+        h: usize,
+        inter: usize,
+        act: crate::gpu::MoeAct,
+    ) -> Option<DeviceWeight> {
+        self.upload_experts(gate, up, down, h, inter, act)
+    }
+
+    fn moe(&self, x: &[f32], t: usize, h: usize, inter: usize, routes: &[Vec<(usize, f32)>], dev: &DeviceWeight, y: &mut [f32]) -> bool {
+        let Some(layer) = dev.downcast_ref::<moe::Layer>() else {
+            return false;
+        };
+        self.experts && crate::gpu::moe_offload() && routes.len() == t && layer.matches(self, h, inter) && layer.run(self, x, routes, y)
     }
 
     fn matmul(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [Job]) -> bool {
@@ -2406,6 +2454,109 @@ mod tests {
             let mut m = quantize_q4(&[0; 64 * 64], 64, 64);
             m.scales = qbuf(&[0; 64]);
             assert!(be.upload(&WeightRef::Q4(&m), 64, 64).is_none());
+        }
+    }
+
+    #[test]
+    fn routed_expert_banks_match_the_weighted_host_sum() {
+        use crate::ggml::{GgmlType, GgmlType::*, GgufMatrix, random_blocks};
+        use crate::gpu::MoeAct;
+        fn bank(kind: GgmlType, rows: usize, cols: usize, seed: &mut u64) -> Vec<GgufMatrix> {
+            (0..3)
+                .map(|_| {
+                    let raw = random_blocks(kind, rows * cols / kind.block_size(), seed);
+                    GgufMatrix::from_bytes(kind, &raw, rows, cols).unwrap()
+                })
+                .collect()
+        }
+        fn product(m: &GgufMatrix, x: &[f32]) -> Vec<f32> {
+            let mut dense = vec![0.; m.n_out * m.n_in];
+            m.dequantize_rows(0, m.n_out, &mut dense);
+            gemm_ref(&dense, m.n_out, m.n_in, x, 1)
+        }
+        let (h, mi) = (512, 256);
+        for mut be in backends() {
+            be.experts = true;
+            let mut seed = 41;
+            for (split, kind, dk, act) in [
+                (true, Q4_K, Q6_K, MoeAct::Silu),
+                (false, IQ2_S, IQ4_XS, MoeAct::GeluTanh),
+                (true, Q8_0, Q5_K, MoeAct::SiluClamp(0.2)),
+                (false, BF16, BF16, MoeAct::Silu),
+            ] {
+                let gates = bank(kind, if split { mi } else { 2 * mi }, h, &mut seed);
+                let ups = bank(kind, mi, h, &mut seed);
+                let downs = bank(dk, h, mi, &mut seed);
+                let gate: Vec<_> = gates.iter().map(WeightRef::Gguf).collect();
+                let up: Vec<_> = ups.iter().map(WeightRef::Gguf).collect();
+                let down: Vec<_> = downs.iter().map(WeightRef::Gguf).collect();
+                let up = split.then_some(up.as_slice());
+                let dev = be.upload_moe(&gate, up, &down, h, mi, act).unwrap();
+                let routes = [
+                    vec![(2, 0.25), (0, 0.75)],
+                    vec![],
+                    vec![(1, 1.0)],
+                    vec![(0, 0.6), (2, 0.4), (1, -0.1)],
+                ];
+                let x: Vec<_> = (0..h * routes.len()).map(|_| rnd(&mut seed) * 0.1).collect();
+                let mut reference = vec![0.125; routes.len() * h];
+                for (i, choices) in routes.iter().enumerate() {
+                    let row = &x[i * h..(i + 1) * h];
+                    for &(e, w) in choices {
+                        let mut g = product(&gates[e], row);
+                        let mut u = if split { product(&ups[e], row) } else { g.split_off(mi) };
+                        act.apply_serial(&mut g, &mut u);
+                        for (v, c) in reference[i * h..].iter_mut().zip(product(&downs[e], &g)) {
+                            *v += w * c;
+                        }
+                    }
+                }
+                for t in [1, routes.len(), 1] {
+                    let mut out = vec![0.125; t * h];
+                    assert!(be.moe(&x, t, h, mi, &routes[..t], &dev, &mut out));
+                    let err = row_err(&out, &reference[..t * h], h);
+                    assert!(err < 2e-5, "{kind} {dk} t={t} staged={}: {err}", be.staged);
+                }
+                // Cross the 32-slot tail for every expert. Empty routes
+                // still have an output row. Joined decode keeps its sums.
+                let many: Vec<_> = routes.iter().cycle().take(73).cloned().collect();
+                let t = many.len();
+                let rows: Vec<_> = x.iter().copied().cycle().take(t * h).collect();
+                let reference: Vec<_> = reference.iter().copied().cycle().take(t * h).collect();
+                let mut full = vec![0.125; t * h];
+                assert!(be.moe(&rows, t, h, mi, &many, &dev, &mut full));
+                let err = row_err(&full, &reference, h);
+                assert!(err < 2e-5, "grouped {kind} {dk} staged={}: {err}", be.staged);
+                let mut short = vec![0.125; routes.len() * h];
+                assert!(be.moe(&x, routes.len(), h, mi, &routes, &dev, &mut short));
+                let mut joined = vec![0.125; t * h];
+                assert!(crate::gpu::rows_as(t, 1, || be.moe(&rows, t, h, mi, &many, &dev, &mut joined)));
+                assert!(joined.iter().eq(short.iter().cycle().take(joined.len())));
+                if kind == Q4_K {
+                    // A CPU-interleaved expert between plain ones must not
+                    // change the weights on either side or overwrite a row.
+                    let repacked = gates[1].to_interleaved().unwrap();
+                    assert!(repacked.x4);
+                    let mut mixed: Vec<_> = gates.iter().map(WeightRef::Gguf).collect();
+                    mixed[1] = WeightRef::Gguf(&repacked);
+                    let other = be.upload_moe(&mixed, up, &down, h, mi, act).unwrap();
+                    let mut y = vec![0.125; t * h];
+                    assert!(be.moe(&rows, t, h, mi, &many, &other, &mut y));
+                    assert_eq!(y, full);
+                }
+                let mut out = vec![0.125; h];
+                assert!(!be.moe(&x, 1, h, mi, &[vec![(3, 1.)]], &dev, &mut out));
+                assert!(!be.moe(&x[..h - 1], 1, h, mi, &routes[..1], &dev, &mut out));
+                assert!(!be.moe(&x, 2, h, mi, &routes[..2], &dev, &mut out));
+                assert!(!be.moe(&x, 1, mi, h, &routes[..1], &dev, &mut out));
+                assert!(be.upload_moe(&gate, up, &down[..2], h, mi, act).is_none());
+                let range = be.range_limit;
+                be.range_limit = 1024;
+                assert!(!be.moe(&x, 1, h, mi, &routes[..1], &dev, &mut out));
+                assert!(be.upload_moe(&gate, up, &down, h, mi, act).is_none());
+                be.range_limit = range;
+                assert_eq!(out, vec![0.125; h]);
+            }
         }
     }
 

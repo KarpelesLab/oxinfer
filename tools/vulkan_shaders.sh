@@ -14,3 +14,9 @@ glslc -O --target-env=vulkan1.0 -fshader-stage=compute src/vulkan/decode.comp -o
 glslc -O --target-env=vulkan1.0 -fshader-stage=compute -DKV_HALF src/vulkan/decode.comp -o src/vulkan/decode_half.spv
 glslc -O --target-env=vulkan1.0 -fshader-stage=compute src/vulkan/gdn.comp -o src/vulkan/gdn.spv
 glslc -O --target-env=vulkan1.0 -fshader-stage=compute src/vulkan/lora.comp -o src/vulkan/lora.spv
+for f in gguf iq; do
+    def=$(echo "$f" | tr a-z A-Z)
+    glslc -O --target-env=vulkan1.0 -fshader-stage=compute "-DFMT_$def" src/vulkan/routed.comp -o "src/vulkan/routed_${f}.spv"
+    glslc -O --target-env=vulkan1.0 -fshader-stage=compute "-DFMT_$def" src/vulkan/grouped.comp -o "src/vulkan/grouped_${f}.spv"
+done
+glslc -O --target-env=vulkan1.0 -fshader-stage=compute src/vulkan/moe.comp -o src/vulkan/moe.spv

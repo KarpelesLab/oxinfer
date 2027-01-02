@@ -1,0 +1,40 @@
+#version 450
+// Reuse the projection bindings. The route table at the start of X is
+// immutable. The rest holds, in order, input, activations and final output.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint width;
+    uint offsets;
+    uint x0;
+    uint op; // SiLU, GELU-tanh, clamped SiLU, weighted sum
+    float limit;
+} p;
+layout(set = 0, binding = 1) buffer X { float x[]; };
+layout(set = 0, binding = 2) readonly buffer Y { float y[]; };
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    if (col >= p.width) return;
+    uint row = gl_WorkGroupID.y;
+    uint i = row * p.width + col;
+    if (p.op == 3u) {
+        uint first = floatBitsToUint(x[p.offsets + row]);
+        uint end = floatBitsToUint(x[p.offsets + row + 1u]);
+        precise float sum = 0.0;
+        for (uint slot = first; slot < end; slot++) {
+            sum += x[3u * slot + 2u] * y[slot * p.width + col];
+        }
+        x[p.x0 + i] = sum;
+    } else {
+        uint j = 2u * row * p.width + col;
+        float g = y[j], u = y[j + p.width];
+        if (p.op == 2u) {
+            g = min(g, p.limit);
+            u = clamp(u, -p.limit, p.limit);
+        }
+        float a = p.op == 1u
+            ? 0.5 * g * (1.0 + tanh(0.7978845608 * (g + 0.044715 * g * g * g)))
+            : g / (1.0 + exp(-g));
+        x[p.x0 + i] = a * u;
+    }
+}
