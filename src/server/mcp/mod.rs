@@ -9,6 +9,7 @@ mod discovery;
 mod files;
 pub(super) mod images;
 mod manage;
+mod profiles;
 #[cfg(test)]
 mod tests;
 
@@ -39,6 +40,11 @@ impl Context<'_> {
     // forwarding flags or headers supplied in tool arguments. Re-enter the same
     // authorization, user model filter, routing and activity path as direct HTTP.
     fn request_bytes(&self, method: &str, path: &str, content_type: &str, body: Vec<u8>) -> ApiResponse {
+        let sub = self.internal_request(method, path, content_type, body);
+        self.api.handle(&sub).collect()
+    }
+
+    fn internal_request(&self, method: &str, path: &str, content_type: &str, body: Vec<u8>) -> ApiRequest {
         let mut sub = ApiRequest::new(method, path, Some(content_type), body);
         let r = self.req;
         sub.authorization = r.authorization.clone();
@@ -52,7 +58,7 @@ impl Context<'_> {
         sub.hops = r.hops;
         sub.conversation_time = r.conversation_time;
         sub.proxied = r.proxied;
-        self.api.handle(&sub).collect()
+        sub
     }
 
     fn result(&self, r: ApiResponse) -> Value {
@@ -70,6 +76,10 @@ impl Context<'_> {
         super::files::available(self.api, self.req)
     }
 
+    fn profiles_enabled(&self) -> bool {
+        self.admin && self.api.opts.learn_dir.is_some() && self.api.admin()
+    }
+
     fn instructions(&self) -> String {
         let media = if self.has_files() {
             "For large media use oxinfer_create_file for uploads and file_mode=reference for results."
@@ -80,12 +90,12 @@ impl Context<'_> {
     }
 
     // A role can arrive over different transports. A forwarded request cannot
-    // use a direct client's file store. Cache only the schema for each case.
+    // use a direct client's file store. Profile logging also varies by server.
     fn tools(&self) -> &'static [Value] {
-        type Schemas = [OnceLock<Vec<Value>>; 2];
-        static ADMIN: Schemas = [const { OnceLock::new() }; 2];
-        static USER: Schemas = [const { OnceLock::new() }; 2];
-        static ANONYMOUS: Schemas = [const { OnceLock::new() }; 2];
+        type Schemas = [OnceLock<Vec<Value>>; 4];
+        static ADMIN: Schemas = [const { OnceLock::new() }; 4];
+        static USER: Schemas = [const { OnceLock::new() }; 4];
+        static ANONYMOUS: Schemas = [const { OnceLock::new() }; 4];
         let cache = if self.admin {
             &ADMIN
         } else if self.user {
@@ -94,14 +104,17 @@ impl Context<'_> {
             &ANONYMOUS
         };
         let has_files = self.has_files();
-        cache[usize::from(has_files)].get_or_init(|| {
+        cache[usize::from(has_files) + 2 * usize::from(self.profiles_enabled())].get_or_init(|| {
             let mut list = discovery::tools(self);
-            list.extend(actions::tools(has_files));
+            list.extend(actions::tools(has_files, self.profiles_enabled()));
             if has_files {
                 list.extend(files::tools());
             }
             if self.admin {
                 list.extend(manage::tools(self));
+            }
+            if self.profiles_enabled() {
+                list.extend(profiles::tools());
             }
             list
         })
@@ -126,7 +139,7 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str], rea
     json!({"name":name,"description":description,
         "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},
         "annotations":{"readOnlyHint":read_only,"destructiveHint": matches!(name,
-            "oxinfer_model_load"|"oxinfer_model_unload"|"oxinfer_download_cancel"|
+            "oxinfer_delete_profile_adapter"|"oxinfer_model_load"|"oxinfer_model_unload"|"oxinfer_download_cancel"|
             "oxinfer_delete_file"|"oxinfer_cancel_media_job"|"oxinfer_delete_media_job"|"oxinfer_cancel_video"|"oxinfer_delete_video"|"oxinfer_cancel_response"|"oxinfer_delete_response")}})
 }
 
@@ -363,6 +376,7 @@ pub(super) fn route(api: &Arc<Api>, req: &ApiRequest, access: Access) -> ApiResu
                 discovery::call(&ctx, name, args)
                     .or_else(|| actions::call(&ctx, name, args))
                     .or_else(|| files::call(&ctx, name, args))
+                    .or_else(|| profiles::call(&ctx, name, args))
                     .or_else(|| if ctx.admin { manage::call(&ctx, name, args) } else { None })
                     .unwrap_or_else(|| failure("Tool unavailable"))
             }

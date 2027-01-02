@@ -1571,3 +1571,93 @@ fn zonos_small_shares_one_local_speech_model_across_mcp_and_http() {
         assert!(inspect());
     });
 }
+
+#[test]
+fn profile_logging_uses_the_operators_permissions_and_session() {
+    let dir = TestDir::new("mcp-profiles");
+    let path = dir.path().join("model");
+    crate::inkling::tiny::write_tiny(&path, 5).unwrap();
+    let log = dir.path().join("learn");
+    let api = server(
+        &dir,
+        &format!(
+            "api_key=root;learn_dir={};model=org/m={},device=cpu,max_context=1024",
+            log.display(),
+            path.display()
+        ),
+    );
+    let key_req = ApiRequest::post_json("/v1/keys", r#"{"name":"reader","role":"user"}"#).with_authorization("Bearer root");
+    let key = send(&api, &key_req, 200);
+    let user = key["key"].as_str().unwrap();
+    let call = |name: &str, args: Value, key: &str| rpc(&api, "tools/call", json!({"name":name,"arguments":args}), key);
+    let run = |name: &str, args: Value| {
+        let v = call(name, args, "root");
+        assert!(v["error"].is_null() && v["result"]["isError"] != true, "{v}");
+        v["result"]["structuredContent"].clone()
+    };
+    assert_eq!(run("oxinfer_system", json!({}))["profiles_enabled"], true);
+    assert_eq!(
+        call("oxinfer_system", json!({}), user)["result"]["structuredContent"]["profiles_enabled"],
+        false
+    );
+    let model = json!({"model":"org/m"});
+    assert_eq!(run("oxinfer_profiles", model.clone())["data"], json!([]));
+    for name in [
+        "oxinfer_profiles",
+        "oxinfer_episodes",
+        "oxinfer_record_outcome",
+        "oxinfer_delete_profile_adapter",
+    ] {
+        assert_eq!(call(name, model.clone(), user)["error"]["code"], -32602);
+    }
+    let chat = json!({"model":"org/m","profile":"example","profile_session":"trial+1&2","prompt":"hi","max_tokens":3});
+    assert_eq!(call("oxinfer_chat", chat.clone(), user)["result"]["isError"], true);
+    let mut bad = chat.clone();
+    bad["profile_session"] = "line break".into();
+    assert_eq!(call("oxinfer_chat", bad, "root")["result"]["isError"], true);
+    let first = run("oxinfer_chat", chat.clone());
+    let next = run("oxinfer_chat", chat);
+    let listing = run("oxinfer_profiles", model);
+    assert_eq!(listing["data"][0]["episodes"], 2, "{listing}");
+    assert!(listing["data"][0].get("path").is_none());
+    let mut query = json!({"model":"org/m","profile":"example","session":"trial+1&2","limit":1,"order":"asc"});
+    let page = run("oxinfer_episodes", query.clone());
+    assert_eq!(page["has_more"], true, "{page}");
+    assert_eq!(page["last_id"], first["id"]);
+    query["after"] = page["last_id"].clone();
+    assert_eq!(run("oxinfer_episodes", query)["last_id"], next["id"]);
+    assert_eq!(
+        run("oxinfer_record_outcome", json!({"id":first["id"],"result":"good"}))["recorded"],
+        1
+    );
+    assert_eq!(
+        run("oxinfer_record_outcome", json!({"session":"trial+1&2","reward":-0.25}))["recorded"],
+        1
+    );
+    let item = run("oxinfer_episodes", json!({"id":next["id"]}));
+    assert_eq!(item["outcome"]["reward"], -0.25);
+    assert!(item["prompt_tokens"].is_number());
+    assert_eq!(
+        call(
+            "oxinfer_record_outcome",
+            json!({"id":first["id"],"result":"good","outcomes":[]}),
+            "root"
+        )["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        call("oxinfer_delete_profile_adapter", json!({"model":"org/m","profile":".."}), "root")["result"]["isError"],
+        true
+    );
+    let adapter = api.learn.profile_dir("org/m", "example").unwrap().join("adapter");
+    std::fs::create_dir_all(&adapter).unwrap();
+    let remove = json!({"model":"org/m","profile":"example"});
+    assert_eq!(run("oxinfer_delete_profile_adapter", remove)["deleted"], true);
+    assert!(!adapter.exists());
+    assert_eq!(run("oxinfer_episodes", json!({}))["data"].as_array().unwrap().len(), 2);
+    let disabled = server(&dir, "api_key=root");
+    assert_eq!(
+        rpc(&disabled, "tools/call", json!({"name":"oxinfer_episodes"}), "root")["error"]["code"],
+        -32602
+    );
+}

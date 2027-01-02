@@ -600,6 +600,31 @@ into the planner to include projectors, draft models and other sidecars.
    **Omitting the member targets the whole cluster.** The listing and
    downloaded weights remain available.
 
+### Learn from chat outcomes
+
+Check `profiles_enabled` in `oxinfer_system`. These tools require administrator
+access and a server with [profile logging](learning.md) enabled. Logging stores
+the prompt and reply tokens on disk. Only opt in when the user wants this.
+
+1. Use `oxinfer_profiles` with a locally listed base `model`. It returns
+   profile names, episode counts, outcome counts and adapter versions.
+2. Send `oxinfer_chat` with that base `model`, a `profile` name and your
+   messages. The first logged reply creates the profile. An optional
+   `profile_session` groups related choices under a conversation name.
+3. Find logged choices with `oxinfer_episodes`. Filter by `model`, `profile`
+   or `session`. Continue with `after` set to `last_id`. Use `id` alone
+   to read one entry. The tools omit token arrays and local directories.
+4. After observing the outcome, call `oxinfer_record_outcome` with the
+   choice's `id` and either `result` (`good` or `bad`) or `reward`
+   (−1 to 1). You can also pass `ids`, or use `outcomes` for a batch.
+   A `session` selects all its unjudged choices across models and profiles,
+   so pick a unique conversation name. Recording feedback does not train
+   an adapter.
+
+Use `oxinfer_delete_profile_adapter` only when asked to remove an adapter
+from a particular `model` and `profile`. The server keeps the episode
+and outcome logs. Omit `profile` and use the base ID for ordinary chat.
+
 ### Preview a cluster route
 
 As an administrator, pass the exact served ID from `oxinfer_models` to

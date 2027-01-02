@@ -669,6 +669,7 @@ fn system(ctx: &Context<'_>) -> Result {
         "temporary_files":crate::server::files::limits(ctx.api,ctx.req),
         "media_jobs":crate::server::files::jobs::limits(ctx.api,ctx.req),
         "job_callbacks":ctx.api.callbacks.policy(),
+        "profiles_enabled":ctx.profiles_enabled(),
         "response_storage":crate::server::openai::responses::store::available(ctx.api,ctx.req),
         "inference":"Use IDs from oxinfer_models. Filter by action and check the actions array for suggested tools. An empty array means no known route."
     });

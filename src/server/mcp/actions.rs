@@ -5,7 +5,7 @@ use super::{Context, failure, success, tool};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 
-pub(super) fn tools(has_files: bool) -> Vec<Value> {
+pub(super) fn tools(has_files: bool, profiles: bool) -> Vec<Value> {
     let text = json!({"type":"string"});
     let number = json!({"type":"number"});
     let int = json!({"type":"integer"});
@@ -24,6 +24,10 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
     let mut inference = |name: &str, desc: &str, mut props: Value, required: &[&str]| {
         props["model"] = json!({"type":"string","minLength":1,"description":"Served model ID."});
         props["params"] = json!({"type":"object","description":"Additional native API body fields. Omit streaming options. Do not repeat fields supplied above."});
+        if profiles && name == "chat" {
+            props["profile"] = json!({"type":"string","minLength":1,"maxLength":64,"description":"Opt in to local profile logging for this base model and use its adapter if present. Stores prompt and reply tokens on disk. Get user consent before enabling."});
+            props["profile_session"] = json!({"type":"string","minLength":1,"maxLength":128,"description":"Optional conversation name for a profile, for use with oxinfer_episodes and oxinfer_record_outcome. Use a unique name without spaces."});
+        }
         let media_job = has_files && inference_path(name).is_some_and(super::super::files::jobs::supported);
         if media_job {
             let hint = if inference_path(name).is_some_and(super::super::files::jobs::document) {
@@ -502,7 +506,10 @@ fn inference(ctx: &Context<'_>, name: &str, mut path: &str, args: &Value) -> Res
             _ => return Err("depth kind must be image or video".into()),
         }
     }
-    let res = if matches!(name, "edit_image" | "transcribe" | "translate") {
+    let reference = data["file_mode"] == "reference";
+    let res = if name == "chat" && (data.get("profile").is_some() || data.get("profile_session").is_some()) {
+        super::profiles::chat(ctx, path, data)?
+    } else if matches!(name, "edit_image" | "transcribe" | "translate") {
         let boundary = ctx.api.new_id("oxinfer_mcp_");
         let bytes = form(&data, &boundary, name == "edit_image")?;
         let ct = format!("multipart/form-data; boundary={boundary}");
@@ -510,7 +517,7 @@ fn inference(ctx: &Context<'_>, name: &str, mut path: &str, args: &Value) -> Res
     } else {
         ctx.request("POST", path, &data)
     };
-    Ok(result(ctx, name, path, res, keep_image, data["file_mode"] == "reference"))
+    Ok(result(ctx, name, path, res, keep_image, reference))
 }
 
 /// Generate multipart headers ourselves, including filenames and extensions.
@@ -611,7 +618,7 @@ fn id<'a>(args: &'a Value, prefix: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("expected a {prefix}… id"))
 }
 
-fn query(mut path: String, args: &Value, keys: &[&str]) -> Result<String, String> {
+pub(super) fn query(mut path: String, args: &Value, keys: &[&str]) -> Result<String, String> {
     let mut sep = '?';
     for key in keys {
         let Some(v) = args.get(*key) else { continue };
@@ -902,7 +909,7 @@ mod tests {
     #[test]
     fn image_loras_keep_order_and_scales_in_json_and_multipart() {
         for files in [false, true] {
-            let tools = tools(files);
+            let tools = tools(files, false);
             for name in ["oxinfer_generate_image", "oxinfer_edit_image"] {
                 let schema = &tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"]["properties"]["loras"];
                 assert_eq!(schema["maxItems"], 8);
