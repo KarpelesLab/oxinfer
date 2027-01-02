@@ -528,8 +528,7 @@ unsafe fn smmla(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
 /// Row pairs per [`MTile`] (8 rows).
 const MRP: usize = 4;
 
-/// Token pairs per kernel call at most (the partial sums of a tile and call are `MRP * MTP`
-/// vectors).
+/// Maximum token pairs per kernel call. Partial sums use the active pair count.
 const MTP: usize = 4;
 
 /// Eight rows for the SMMLA GEMM, by pairs: `q[(i * MRP + p) * 16 + 8 k + e]` is input
@@ -644,7 +643,7 @@ impl MTile {
 }
 
 /// `RP` row pairs of a tile (from pair `p0`) against `TP` token pairs over the blocks of 32
-/// `b0..b1`, added to the partial sums at `f` (`[(p * MTP + t) * 4]`: rows by tokens of pair
+/// `b0..b1`, added to the partial sums at `f` (`[(p * TP + t) * 4]`: rows by tokens of pair
 /// `p` and token pair `t`). Every sum takes the operations of [`block`] in the same order
 /// (the integer sum of a block of 32, or of its halves times their scales, converted and
 /// multiplied by the row's and the token's scales with one fused multiply-add, then the
@@ -663,7 +662,7 @@ unsafe fn mkern<const RP: usize, const TP: usize, const SC16: bool, const MIN: b
     let nb = n_in / QBLOCK;
     let zero = vdupq_n_s32(0);
     let (tq, tds, tmn, tsc) = (tile.q.as_ptr(), tile.ds.as_ptr(), tile.mn.as_ptr(), tile.sc.as_ptr());
-    let mut fv: [[float32x4_t; TP]; RP] = std::array::from_fn(|p| std::array::from_fn(|t| vld1q_f32(f.add(((p0 + p) * MTP + t) * 4))));
+    let mut fv: [[float32x4_t; TP]; RP] = std::array::from_fn(|p| std::array::from_fn(|t| vld1q_f32(f.add(((p0 + p) * TP + t) * 4))));
     for b in b0..b1 {
         // [half (SC16) or 0][row pair][token pair]
         let mut a = [[[zero; TP]; RP]; 2];
@@ -702,7 +701,7 @@ unsafe fn mkern<const RP: usize, const TP: usize, const SC16: bool, const MIN: b
     }
     for p in 0..RP {
         for t in 0..TP {
-            vst1q_f32(f.add(((p0 + p) * MTP + t) * 4), fv[p][t]);
+            vst1q_f32(f.add(((p0 + p) * TP + t) * 4), fv[p][t]);
         }
     }
 }
@@ -1127,8 +1126,9 @@ unsafe fn gemm_rows_mmla<M: QMat + ?Sized>(
     let tp = if xa.np > 1 { 1 } else { tp };
     let (p0, p1) = (c0 / 2, c1.div_ceil(2));
     let ntg = (p1 - p0).div_ceil(tp);
-    let stride = if xa.np > 1 { 1 } else { MTP };
-    let av = MRP * stride * 4;
+    // Each call packs only its live token pairs. Reserve tp pairs per group
+    // and read the last group's tightly packed rows with its own stride.
+    let av = MRP * tp * 4;
     scratch::SCRATCH.with(|sc| {
         let mut sc = sc.borrow_mut();
         let Scratch { rows, mgroup, acc, .. } = &mut *sc;
@@ -1209,7 +1209,8 @@ unsafe fn gemm_rows_mmla<M: QMat + ?Sized>(
             }
             for tg in 0..ntg {
                 let pa = p0 + tg * tp;
-                for t in 0..(p1 - pa).min(tp) {
+                let stride = (p1 - pa).min(tp);
+                for t in 0..stride {
                     for i in 0..nt {
                         let row = r + 2 * MRP * i;
                         let c = 2 * (pa + t);
