@@ -167,6 +167,9 @@ pub fn resolve_for(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral
     if spec.eq_ignore_ascii_case("qwen-image-3.5") {
         bail!("{QWEN_IMAGE_35}");
     }
+    if crate::demucs::is_model_name(spec) {
+        return fetch_demucs(spec, cache_dir);
+    }
     // A GigaAM checkpoint of Sber's CDN by the reference's name (`gigaam:v2_rnnt`).
     if let Some(name) = spec.strip_prefix("gigaam:") {
         return crate::gigaam::config::fetch_cdn(name, cache_dir);
@@ -1098,6 +1101,50 @@ pub(crate) fn setup_plan(spec: &str, cache_dir: Option<&Path>) -> Result<SetupPl
     })
 }
 
+// The six Demucs checkpoints share one cache directory. A plan names
+// just the files in the selected bag, even if the directory already exists.
+fn demucs_plan<T>(spec: &str, cache_dir: Option<&Path>, f: &Planned<'_, T>) -> Result<T> {
+    use crate::demucs;
+    let dir = cache_dir.map_or_else(cache_root, Path::to_path_buf).join(demucs::CACHE_FOLDER);
+    let members = demucs::named_bag(spec).map_or_else(|| vec![spec.to_owned()], |b| b.models);
+    let mut list = Listing::new();
+    let mut names = Vec::new();
+    for sig in members {
+        let name = demucs::file_name(&sig).context("unknown Demucs checkpoint")?;
+        let (size, hash) = demucs::checkpoint(&sig).context("missing Demucs file information")?;
+        let check = Check::Sum(Sum::Sha256(sha256_of_hex(hash).context("invalid Demucs SHA-256")?));
+        let url = format!("{}{name}", demucs::ROOT_URL);
+        list.insert(name.clone(), (Some(size), Source::Url(url, Some(check))));
+        names.push(name);
+    }
+    f(spec, &dir, &list, names)
+}
+
+pub(crate) fn fetch_demucs(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
+    demucs_plan(spec, cache_dir, &|repo, dir, list, names| {
+        for (i, name) in names.iter().enumerate() {
+            let (size, src) = &list[name];
+            let path = dir.join(name);
+            if offline() && !path.metadata().is_ok_and(|m| m.is_file() && Some(m.len()) == *size) {
+                bail!(
+                    "{repo}/{name}: missing or incomplete in {} and the client is offline",
+                    dir.display()
+                );
+            }
+            fetch_file(repo, dir, name, *size, src, i + 1, names.len())?;
+            // Older oxinfer downloads and manually supplied files have no
+            // verification record. Do not silently replace a bad local copy.
+            if let (Some(n), Source::Url(_, Some(Check::Sum(sum)))) = (size, src)
+                && integrity::recorded(dir, name) != Some(*sum)
+                && integrity::Checks::new(dir).check(name, *n, sum, &mut |_, _| {})? != *sum
+            {
+                bail!("{repo}/{name}: SHA-256 mismatch, run oxinfer --model {repo} --refetch to replace it");
+            }
+        }
+        Ok(dir.to_owned())
+    })
+}
+
 /// What [`with_planned`] runs: `f(repository, its cache folder, its listing, names)`.
 type Planned<'a, T> = dyn Fn(&str, &Path, &Listing, Vec<String>) -> Result<T> + 'a;
 
@@ -1118,6 +1165,9 @@ fn with_planned<T>(spec: &str, cache_dir: Option<&Path>, choose: Option<fn(Vec<G
     }
     if Path::new(spec).exists() {
         bail!("{spec}: a local path, nothing to fetch");
+    }
+    if crate::demucs::is_model_name(spec) {
+        return demucs_plan(spec, cache_dir, f);
     }
     if let Some(pipeline) = bundle(spec) {
         return pipeline.with_files(&repo_dir(spec, cache_dir), f);

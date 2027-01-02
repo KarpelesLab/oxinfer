@@ -2321,49 +2321,60 @@ pub fn file_name(sig: &str) -> Option<String> {
     FILES.iter().find(|f| f.0 == sig).map(|(s, h)| format!("{s}-{h}.th"))
 }
 
+// The original releases, pinned by complete file digest. Cache listings
+// need only stat each member. Loads also check the digest through the hub.
+pub(crate) fn checkpoint(sig: &str) -> Option<(u64, &'static str)> {
+    Some(match sig {
+        "04573f0d" => (84_141_271, "f3cf25b222c4eed7cd49dd8b2c9597d50c18bd154090f7b919cfa5f93cf22c49"),
+        "5c90dfd2" => (54_996_327, "34c22ccb381c6f9fdbf324f04e1e2fe21aaaf293f5ded163a162697ff9a02ddd"),
+        "92cfc3b6" => (84_141_271, "ef3bcb9c8b40d14ae5d51b6db2587339cc12c6b77c0be151ce6d69002e087bf2"),
+        "955717e8" => (84_141_911, "8726e21a993978c7ba086d3872e7608d7d5bfca646ca4aca459ffda844faa8b4"),
+        "d12395a8" => (84_141_271, "e57c48e6b0e38af4f7118d7bd08c49f0a0c0edf7d09143bdd902ea0d237303e6"),
+        "f7e0c4bc" => (84_141_271, "ba3fe64ae8ef66ac9a4857222ce48efbdc5eb3ad375cb79dd13debee5aaa4066"),
+        _ => return None,
+    })
+}
+
+pub(crate) fn cached_bytes(dir: &Path, spec: &str) -> Option<u64> {
+    let check = |sig: &str| {
+        let (size, _) = checkpoint(sig)?;
+        let md = dir.join(file_name(sig)?).metadata().ok()?;
+        (md.is_file() && md.len() == size).then_some(size)
+    };
+    if let Some((_, sigs, _)) = MODELS.iter().find(|m| m.0 == spec) {
+        sigs.iter().map(|s| check(s)).sum()
+    } else {
+        check(spec)
+    }
+}
+
 /// The released models whose checkpoints are all in `dir` (the cache's [`CACHE_FOLDER`]).
 pub fn cached_models(dir: &Path) -> Vec<String> {
     MODELS
         .iter()
-        .filter(|(_, sigs, _)| sigs.iter().all(|s| file_name(s).is_some_and(|f| dir.join(f).is_file())))
-        .map(|m| m.0.to_string())
+        .filter(|m| cached_bytes(dir, m.0).is_some())
+        .map(|m| m.0.to_owned())
         .collect()
 }
 
-/// The lowercase hex sha256 of a file (the checkpoints' names carry its first 8 digits).
-#[cfg(feature = "hf")]
-fn sha256_hex(path: &Path) -> Result<String> {
-    use purecrypto::hash::{Digest, Sha256};
-    let bytes = crate::fsx::read(path)?;
-    Ok(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// The released checkpoint `sig` in the cache, downloaded when it is not there (with the `hf`
-/// feature) and checked against the hash in its name.
+/// The released checkpoint `sig` in the cache. With the `hf` feature, fetch it
+/// if needed and check its SHA-256.
 pub fn fetch(sig: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     let name = file_name(sig).with_context(|| format!("{sig}: not a released Hybrid Transformer Demucs checkpoint"))?;
     #[cfg(feature = "hf")]
-    {
-        let dir = cache_dir.map_or_else(crate::hf::cache_root, Path::to_path_buf).join(CACHE_FOLDER);
-        let path = dir.join(&name);
-        if path.is_file() {
-            return Ok(path);
-        }
-        let url = format!("{ROOT_URL}{name}");
-        let got = crate::hf::fetch_url("demucs", &dir, &name, &url)?;
-        let want = FILES.iter().find(|f| f.0 == sig).unwrap().1;
-        let hash = sha256_hex(&got)?;
-        if !hash.starts_with(want) {
-            let _ = std::fs::remove_file(&got);
-            bail!("{url}: the downloaded file's sha256 is {hash}, expected one starting with {want} (removed)");
-        }
-        Ok(got)
-    }
+    let dir = crate::hf::fetch_demucs(sig, cache_dir)?;
     #[cfg(not(feature = "hf"))]
-    {
-        let _ = cache_dir;
-        bail!("{name}: not a local checkpoint (built without the `hf` feature, so it cannot be downloaded from {ROOT_URL})")
-    }
+    let dir = {
+        let dir = crate::model_cache::root(cache_dir).join(CACHE_FOLDER);
+        if cached_bytes(&dir, sig).is_none() {
+            bail!(
+                "{name}: missing or incomplete in {} (built without the `hf` feature)",
+                dir.display()
+            );
+        }
+        dir
+    };
+    Ok(dir.join(name))
 }
 
 /// The checkpoint files of `spec` and how they combine: a released model's name (`htdemucs`,
@@ -2410,6 +2421,12 @@ pub fn resolve(spec: &str, cache_dir: Option<&Path>) -> Result<(String, Vec<Path
             MODELS.iter().map(|m| m.0).collect::<Vec<_>>().join(", ")
         ),
     };
+    #[cfg(feature = "hf")]
+    let files = {
+        let dir = crate::hf::fetch_demucs(spec, cache_dir)?;
+        bag.models.iter().map(|m| dir.join(file_name(m).unwrap())).collect()
+    };
+    #[cfg(not(feature = "hf"))]
     let files = bag.models.iter().map(|m| fetch(m, cache_dir)).collect::<Result<Vec<_>>>()?;
     Ok((spec.to_string(), files, bag))
 }

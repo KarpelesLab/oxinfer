@@ -75,7 +75,7 @@ impl Kind {
             "speech" | "speech-to-text" | "stt" | "whisper" => Kind::Speech,
             "tts" | "text-to-speech" => Kind::Tts,
             "video" | "videos" => Kind::Video,
-            "audio" | "isolation" | "voice-isolation" => Kind::Audio,
+            "audio" | "isolation" | "voice-isolation" | "separation" | "source-separation" => Kind::Audio,
             "depth" | "depth-estimation" => Kind::Depth,
             "segmentation" | "segment" => Kind::Segmentation,
             "ocr" => Kind::Ocr,
@@ -114,6 +114,8 @@ pub enum Format {
     GroovaMusic,
     /// SkyCUA's vision-language backbone and fast policy, served by the local SkyCUA runtime.
     SkyCua,
+    /// Half-precision Demucs checkpoint expanded to float32 at load.
+    Demucs,
 }
 
 impl Format {
@@ -147,6 +149,7 @@ impl Format {
             Format::Fermion => "fermion",
             Format::GroovaMusic => "groovamusic",
             Format::SkyCua => "skycua",
+            Format::Demucs => "demucs-fp16",
         }
     }
     /// The GGUF block type timed for this format.
@@ -165,7 +168,7 @@ impl Format {
             Format::Bf16 => 4,
             Format::Q8 | Format::GgufQ8 => 3,
             Format::Q4 | Format::GgufQ4K | Format::GgufQ4 => 2,
-            Format::GgufLow | Format::W3A8 | Format::W4A8 | Format::Fermion | Format::GroovaMusic | Format::SkyCua => 1,
+            Format::GgufLow | Format::W3A8 | Format::W4A8 | Format::Fermion | Format::GroovaMusic | Format::SkyCua | Format::Demucs => 1,
         }
     }
 }
@@ -247,10 +250,12 @@ pub enum Cap {
     Choice,
     /// Generate a sound from a caption.
     TextToAudio,
+    /// Split a recording into instrument and vocal stems.
+    SourceSeparation,
 }
 
 impl Cap {
-    pub const ALL: [Cap; 33] = [
+    pub const ALL: [Cap; 34] = [
         Cap::Text,
         Cap::ImageInput,
         Cap::VideoInput,
@@ -284,6 +289,7 @@ impl Cap {
         Cap::SizeConditioning,
         Cap::Choice,
         Cap::TextToAudio,
+        Cap::SourceSeparation,
     ];
     pub fn as_str(self) -> &'static str {
         match self {
@@ -320,6 +326,7 @@ impl Cap {
             Cap::SizeConditioning => "size-conditioning",
             Cap::Choice => "choice",
             Cap::TextToAudio => "text-to-audio",
+            Cap::SourceSeparation => "source-separation",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -1736,6 +1743,21 @@ pub const CATALOG: &[Model] = &[
         .family("GroovaMusic")
         .fixed(Format::GroovaMusic, "Producer + MSVAE")
         .note("Style prompt and structured lyrics to 48 kHz stereo WAV. Local CUDA research CLI only (`oxinfer music --help`). Requires the upstream runtime. Noncommercial academic research only. Production and hosted generation for others are prohibited."),
+    Model::new("htdemucs", Kind::Audio, 0.042, 0.084_141_911, &[AudioInput, SourceSeparation])
+        .family("Demucs")
+        .fixed(Format::Demucs, "FP16 · 4 stems")
+        .memory(0.169)
+        .note("Separate drums, bass, other and vocals from a recording into stereo WAV files at 44.1 kHz."),
+    Model::new("htdemucs_ft", Kind::Audio, 0.168, 0.336_565_084, &[AudioInput, SourceSeparation])
+        .family("Demucs fine-tuned")
+        .fixed(Format::Demucs, "FP16 · 4 fine-tuned models")
+        .memory(0.674)
+        .note("One fine-tuned model per stem for drums, bass, other and vocals. Running all four takes about four times the work of htdemucs."),
+    Model::new("htdemucs_6s", Kind::Audio, 0.027, 0.054_996_327, &[AudioInput, SourceSeparation])
+        .family("Demucs 6 stems")
+        .fixed(Format::Demucs, "FP16 · 6 stems")
+        .memory(0.110)
+        .note("Also separates guitar and piano alongside drums, bass, other and vocals. The piano stem is experimental."),
     Model::new("inworld/voice-isolator", Kind::Audio, 0.064, 0.49, &[AudioInput, VoiceIsolation]).note(
         "48 kHz voice isolation (oxinfer isolate, /v1/audio/isolations): voice-isolator-v1 offline (64M, 256 MB; 2.4x real \
          time on an M5 Max with Metal), --mode streaming the realtime one (58M, 233 MB; 63 ms latency, about real time \
@@ -2505,6 +2527,9 @@ fn speed(token_gb: f64, rate: f64, layers: u16, layer_ms: f64) -> Option<f64> {
 
 /// The repo folder of the cache (`org--name`), for a `repo` or `repo:FILE` spec.
 fn cache_folder(repo: &str) -> String {
+    if crate::demucs::is_model_name(repo) {
+        return crate::demucs::CACHE_FOLDER.into();
+    }
     // `org/name`, `org/name:QUANT` or a file of a repository, `org/name/path/file.safetensors`.
     let r = crate::ltx::fetch_repo(repo.split(':').next().unwrap_or(repo));
     r.splitn(3, '/').take(2).collect::<Vec<_>>().join("--")
@@ -2519,7 +2544,10 @@ impl Row {
     fn with_files(m: &'static Model, hw: &Hardware, files: &mut crate::model_cache::QuantFiles) -> Row {
         let dir = hw.cache_dir.join(cache_folder(m.repo));
         let mut checkpoint_bytes = None;
-        let on_disk = if m.repo == crate::groova::REPO {
+        let on_disk = if m.can(Cap::SourceSeparation) {
+            checkpoint_bytes = crate::demucs::cached_bytes(&dir, m.repo);
+            checkpoint_bytes.is_some()
+        } else if m.repo == crate::groova::REPO {
             crate::groova::complete(&dir)
         } else if matches!(m.repo, crate::neutrino::REPO | crate::joi::REPO | crate::skycua::REPO) || !dir.is_dir() {
             false
@@ -2552,7 +2580,21 @@ impl Row {
                     .and_then(|g| crate::ajax::packed_cost(m.repo, Some(&g.name)))
                     .unwrap_or((memory_gb, token_gb));
                 let in_ram = hw.memory_budget_gb().is_none_or(|b| memory_gb <= b);
-                let needs_ram = m.repo == crate::glimmer::ora::REPO && !in_ram;
+                let needs_ram = (m.repo == crate::glimmer::ora::REPO || format == Format::Demucs) && !in_ram;
+                if format == Format::Demucs && in_ram {
+                    return Variant {
+                        accel: accel_of(m, &label, format, memory_gb, false, hw),
+                        label,
+                        format,
+                        args,
+                        memory_gb,
+                        token_gb,
+                        runs: Runs::InMemory,
+                        tok_s: None,
+                        basis: None,
+                        recommended: false,
+                    };
+                }
                 let Some(profile) = format.profile().filter(|_| !needs_ram) else {
                     return Variant {
                         label,
@@ -4403,6 +4445,47 @@ mod tests {
     }
 
     #[test]
+    fn demucs_cache_is_per_bag() {
+        use crate::{demucs, model_cache};
+        let mut h = hw(16.0, None, 10.0);
+        h.cache_dir = crate::testdir::path("advisor-demucs");
+        let dir = h.cache_dir.join(demucs::CACHE_FOLDER);
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = |id| Row::new(lookup(id).unwrap(), &h);
+        for &(sig, prefix) in demucs::FILES {
+            let (n, hash) = demucs::checkpoint(sig).unwrap();
+            assert!(hash.starts_with(prefix) && hash.len() == 64);
+            let file = std::fs::File::create(dir.join(demucs::file_name(sig).unwrap())).unwrap();
+            file.set_len(if sig == "04573f0d" { n - 1 } else { n }).unwrap();
+        }
+        let ready = || model_cache::entry_at(&dir).unwrap().checkpoints();
+        assert_eq!(ready(), [("htdemucs".into(), 84_141_911), ("htdemucs_6s".into(), 54_996_327)]);
+        for &(name, _, _) in demucs::MODELS {
+            let r = row(name);
+            assert!(r.model.can(Cap::SourceSeparation));
+            assert_eq!(r.on_disk, name != "htdemucs_ft");
+            assert_eq!(r.variants.len(), 1);
+            assert_eq!(r.variants[0].runs, Runs::InMemory);
+            assert_eq!(model_cache::folder_of(name, Some(&h.cache_dir)).unwrap(), dir);
+            #[cfg(feature = "hf")]
+            {
+                let plan = crate::hf::plan(name, Some(&h.cache_dir)).unwrap();
+                assert_eq!(plan.total(), (r.model.download_gb * 1e9).round() as u64);
+                assert_eq!(plan.missing(), if r.on_disk { 0 } else { 84_141_271 });
+            }
+        }
+        assert!(model_cache::remove("htdemucs", Some(&h.cache_dir)).is_err());
+        assert_eq!(ready().len(), 2);
+        #[cfg(feature = "hf")]
+        {
+            let err = crate::hf::cache_only(|| demucs::fetch("5c90dfd2", Some(&h.cache_dir))).unwrap_err();
+            assert!(err.to_string().contains("SHA-256"), "{err}");
+            assert!(row("htdemucs_6s").on_disk);
+        }
+        std::fs::remove_dir_all(&h.cache_dir).unwrap();
+    }
+
+    #[test]
     fn cache_distinguishes_ggufs_from_the_base_in_a_mixed_repository() {
         let mut h = hw(64.0, None, 10.0);
         h.cache_dir = crate::testdir::path("advisor-mixed-variants");
@@ -4548,7 +4631,7 @@ mod tests {
                     Kind::Speech => has(Cap::SpeechToText),
                     Kind::Tts => has(Cap::TextToSpeech) || has(Cap::SpeechToSpeech),
                     Kind::Video => has(Cap::TextToVideo) || has(Cap::ImageToVideo),
-                    Kind::Audio => has(Cap::VoiceIsolation),
+                    Kind::Audio => has(Cap::VoiceIsolation) || has(Cap::SourceSeparation),
                     Kind::Music => has(Cap::TextToMusic),
                     Kind::ComputerUse => has(Cap::ComputerUse) && has(Cap::ImageInput),
                     Kind::Depth => has(Cap::DepthEstimation),

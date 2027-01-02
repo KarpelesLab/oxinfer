@@ -123,7 +123,10 @@ impl Entry {
             return vec![folder(pipeline.repo.to_owned())];
         }
         if self.name == crate::demucs::CACHE_FOLDER {
-            return crate::demucs::cached_models(&self.path).into_iter().map(folder).collect();
+            return crate::demucs::MODELS
+                .iter()
+                .filter_map(|m| crate::demucs::cached_bytes(&self.path, m.0).map(|n| (m.0.to_owned(), n)))
+                .collect();
         }
         if let Some(repo) = self.repo.as_deref().filter(|r| crate::zonos::small::bundle::is_repo(r)) {
             return crate::zonos::small::bundle::BACKBONES
@@ -514,6 +517,9 @@ pub fn file_spec(spec: &str) -> Option<(String, String)> {
 /// (`org/name`, `org/name:QUANT`): refused unless it is one plain path component.
 pub fn folder_name(name: &str) -> Result<String> {
     let name = name.trim();
+    if crate::demucs::is_model_name(name) {
+        return Ok(crate::demucs::CACHE_FOLDER.into());
+    }
     if let Some(n) = crate::gigaam::config::cdn_name(name) {
         return Ok(format!("gigaam--{n}"));
     }
@@ -595,6 +601,12 @@ pub fn touch(source: &str, cache_dir: Option<&Path>) {
 /// [`locate`] for what is refused) with everything in it; returns the bytes freed. A symbolic link
 /// is removed as a link. The caller checks that the model is not in use.
 pub fn remove(name: &str, cache_dir: Option<&Path>) -> Result<u64> {
+    if crate::demucs::is_model_name(name.trim()) {
+        bail!(
+            "{name} shares its cache with other Demucs models. To remove all of them specify {}",
+            crate::demucs::CACHE_FOLDER
+        );
+    }
     let path = locate(name, cache_dir)?;
     let md = path.symlink_metadata()?;
     if md.file_type().is_symlink() {

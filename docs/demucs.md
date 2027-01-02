@@ -26,9 +26,12 @@ that pickle without executing anything of it (a class is its name, `Fraction('39
 its arguments), and the architecture comes from those arguments and the tensors' shapes. They
 are downloaded from where the reference downloads them,
 `https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/<signature>-<hash>.th`, into
-`facebookresearch--demucs/` of the [cache](weights.md), and a downloaded file whose sha256 does
-not start with the 8 hex digits in its name is deleted with an error (the six files were fetched
-and their hashes checked on 2026-12-01). No conversion step, no copy on a hub.
+`facebookresearch--demucs/` of the [cache](weights.md), and checked against their full SHA-256
+digests. The default build also checks existing files on first use and reuses the verification
+record while a file stays unchanged. Run `oxinfer --model htdemucs_ft --verify` to inspect a
+bag, or use `--refetch` to replace corrupt members. The three models share a cache directory.
+The catalog counts only the files in each bag and marks it downloaded once all members have
+their expected sizes.
 
 ## Use
 
