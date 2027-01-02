@@ -444,9 +444,43 @@ model may also be ComfyUI's single-file transformer with the `vae` option (its i
 `device` (`cpu`: the transformer and VAE decoder stay on the CPU with a GPU there) and
 `attention` (`f32`, `split`, `half`) and `inputs` (`half`, `split`) are as for the video model ([video.md](video.md#minimax-h3-image-on-metal)).
 
+### Background image generation and editing
+
+Add `"async": true` to `POST /v1/images/generations` or
+`POST /v1/images/edits` (or `async=true` in a multipart form). The
+server returns HTTP 202 with a job ID and a relative `status_url`. You
+can disconnect immediately. Use the same server and API key to poll
+the URL or ask for a [callback](#https-job-callbacks).
+
+```sh
+curl -sS "$OXINFER/v1/images/generations" -H "Authorization: Bearer $OXINFER_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"paint","prompt":"A snowy forest","n":2,"async":true}'
+```
+
+* `GET /v1/jobs/{id}` reports `queued`, `in_progress`, `completed`,
+  `failed` or `cancelled`, with `stage`, `step` and `steps` when available.
+  A completed job has the usual image response under `result`.
+  Each entry in `result.data` has a [temporary file ID](files.md)
+  and a signed `download_url`. Poll again for fresh URLs while the
+  files exist. Keep signed URLs private. A failure has an `error`.
+* `POST /v1/jobs/{id}/cancel` requests cancellation. Check the terminal
+  status since a job can finish while cancellation is in flight.
+* `DELETE /v1/jobs/{id}` forgets the finished job. Delete individual
+  files through `/v1/files/{file_id}` to free their space early.
+
+Jobs require access to temporary files and use `file_mode: reference`
+automatically. Omit `stream` and leave `background` for the image's
+transparency setting. The gateway accepts up to eight active image
+jobs, four per owner. It keeps up to 64 records in memory, expiring
+finished jobs after 30 minutes or on restart. The Responses store
+is independent. Even if another node runs the model, poll the gateway
+where you submitted the job.
+
 ### HTTPS job callbacks
 
-Add `callback_url` to a video job (`POST /v1/videos` or
+Add `callback_url` to a [background image job](#background-image-generation-and-editing)
+(this also implies `async: true`), a video job (`POST /v1/videos` or
 `/v1/videos/generations`, JSON or multipart) or to a [background
 Response](#background-responses) (`POST /v1/responses` with
 `"background": true`). The normal job ID comes back immediately. The
@@ -475,13 +509,15 @@ includes a path for downloading the clip.
 }
 ```
 
-`object` is `video` or `response`. Terminal states are `completed`,
+`object` is `job` for images, `video` for video jobs or `response` for
+Responses. Terminal states are `completed`,
 `failed` and `cancelled`. A Response can also be `incomplete`, for
 example at its token limit. `created_at` is the event time in Unix seconds.
 The event contains no prompt, generated content, error details or API
 credentials. Resolve paths against your original oxinfer server and use
 the submitting key to GET the job or its content. A deleted job may
-already be gone. In a cluster the video worker sends the event. Enable
+already be gone. In a cluster the video worker sends the video event. The
+accepting gateway sends image events even for a remote worker. Enable
 the receiver on each eligible worker and use the gateway for retrieval.
 
 For authenticated events, supply a separate random `callback_secret` of

@@ -1721,6 +1721,9 @@ impl Api {
             }
             return Ok(Output::Full(metrics::response(self)));
         }
+        if let Some(rest) = path.strip_prefix("/v1/jobs/") {
+            return files::jobs::route(self, req, rest);
+        }
         if let Some(id) = path.strip_prefix("/v1/responses/").filter(|id| id.starts_with("resp_")) {
             return openai::responses::store::route(self, req, id);
         }
@@ -1938,10 +1941,16 @@ impl Api {
     /// A request for a model, or for anything else the endpoints below serve, once its rights
     /// are settled (`user`: a user key's, which lists and loads only what is downloaded).
     fn route_model(self: &Arc<Self>, req: &ApiRequest, path: &str, user: bool) -> ApiResult<Output> {
-        files::infer(self, req, path, |r| self.plan_and_run(r, path, user))
+        files::infer(self, req, path, user, |r| self.plan_and_run(r, path, user, None))
     }
 
-    fn plan_and_run(self: &Arc<Self>, inference: &mut files::Inference<'_>, path: &str, user: bool) -> ApiResult<Output> {
+    fn plan_and_run(
+        self: &Arc<Self>,
+        inference: &mut files::Inference<'_>,
+        path: &str,
+        user: bool,
+        job: Option<&files::jobs::Job>,
+    ) -> ApiResult<Output> {
         let req = inference.req;
         let path = path.to_string();
         // Explicitly bound local runtimes own their placement and caches.
@@ -1989,6 +1998,9 @@ impl Api {
             req.user_agent.clone(),
             req.forwarded.clone(),
         );
+        if let Some(job) = job {
+            job.attach(&reg.task)?;
+        }
         // (The date of its conversation, for the engine that renders it here.)
         let started = plan.as_ref().and_then(|p| p.started);
         reg.task

@@ -502,10 +502,19 @@ Use `keep_image:false` to skip storage. Only direct authenticated calls
 or trusted local clients can receive IDs. Native image content blocks
 are returned even if the server cannot retain the image.
 
-### Video jobs
+### Background jobs
+
+With temporary files enabled, set `async` to true on
+`oxinfer_generate_image` or `oxinfer_edit_image` to get a job ID immediately.
+Call `oxinfer_image_job` with that `id` on the same server to see progress.
+On completion, use `result.data[].file_id` in the next call. Keep signed
+download URLs private. Use `oxinfer_cancel_image_job` to stop generation
+and `oxinfer_delete_image_job` to remove a finished record. Both take `id`.
+Output files expire separately.
 
 When the user supplies a receiver, pass its HTTPS address as `callback_url`
-to `oxinfer_generate_video` or to `oxinfer_responses` with `background: true`.
+to either image tool, to `oxinfer_generate_video` or to `oxinfer_responses`
+with `background: true`.
 The [callback](server.md#https-job-callbacks) sends the terminal status,
 job ID and relative result paths. Keep credentials out of tool arguments.
 Keep the ID in case a notification is missed.

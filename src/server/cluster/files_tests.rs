@@ -241,6 +241,28 @@ fn image_loras_across_members_and_signed_file_edits() {
     // when the generation ran remotely. Either listener can serve the PNG.
     assert!(image["file_id"].as_str().unwrap().starts_with(&format!("file-{}_", ink.id())));
     let png = call(&glow, "GET", image["download_url"].as_str().unwrap(), None, &[], 200);
+    // The owner is the gateway even when only the worker has the
+    // requested adapter. It should be the only node to notify the client.
+    let gateway_events = ink.api.callbacks.capture();
+    let worker_events = glow.api.callbacks.capture();
+    let spec = json!({"model":"paint","prompt":"lake","steps":2,"size":"64x64","seed":11,"loras":pair,
+        "async":true,"callback_url":"https://hooks.example/ready"});
+    let (status, queued) = request_as(ink.addr(), "POST", "/v1/images/generations", &spec.to_string(), Some(&user));
+    assert_eq!(status, 202, "{queued}");
+    let event = gateway_events.next();
+    assert_eq!(event["event"], "job.completed", "{event}");
+    assert_eq!(event["id"], queued["id"]);
+    let path = event["status_url"].as_str().unwrap();
+    let (status, job) = request_as(ink.addr(), "GET", path, "", Some(&user));
+    assert_eq!(status, 200);
+    assert_eq!(job["status"], "completed");
+    let output = &job["result"]["data"][0];
+    assert_eq!(output["node_id"], glow.id());
+    assert_eq!(output["loras"], pair);
+    assert!(output["file_id"].as_str().unwrap().starts_with(&format!("file-{}_", ink.id())));
+    let bytes = call(&glow, "GET", output["download_url"].as_str().unwrap(), None, &[], 200);
+    assert!(bytes == png);
+    assert!(gateway_events.empty() && worker_events.empty());
     for (loras, expected) in [(pair.clone(), glow.id()), (json!([{"id":"ink"}]), ink.id())] {
         let body = json!({"model":"paint","prompt":"lake","steps":2,"size":"64x64","seed":11,"loras":loras,
             "stream":true,"file_mode":"reference"});

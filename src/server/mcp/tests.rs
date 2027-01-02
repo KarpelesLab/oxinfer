@@ -1193,6 +1193,30 @@ fn edit_a_generated_file_and_read_the_result_without_inline_media() {
     assert_eq!(edited["structuredContent"]["data"][0]["loras"], args["loras"]);
     assert_ne!(first, second);
     args.as_object_mut().unwrap().remove("file_mode");
+    let notifications = api.callbacks.capture();
+    let mut queued = args.clone();
+    queued["async"] = true.into();
+    queued["callback_url"] = "https://events.example/images".into();
+    let submitted = call("oxinfer_edit_image", queued, &user);
+    let job = &submitted["structuredContent"];
+    assert_eq!(job["status"], "queued", "{submitted}");
+    let status = json!({"id":job["id"]});
+    let done = notifications.next();
+    assert_eq!(done["event"], "job.completed", "{done}");
+    assert_eq!(done["id"], job["id"]);
+    for tool in ["oxinfer_image_job", "oxinfer_cancel_image_job", "oxinfer_delete_image_job"] {
+        assert_eq!(call(tool, status.clone(), "boot")["structuredContent"]["http_status"], 404);
+    }
+    let poll = call("oxinfer_image_job", status.clone(), &user);
+    let result = &poll["structuredContent"]["result"];
+    assert_eq!(result["data"][0]["loras"], args["loras"], "{poll}");
+    let (_, async_png) = check(&json!({"content":[{}],"structuredContent":result}));
+    assert_eq!(png, async_png);
+    assert_eq!(
+        call("oxinfer_delete_image_job", status, &user)["structuredContent"]["deleted"],
+        true
+    );
+    assert!(notifications.empty());
     let inline = call("oxinfer_edit_image", args, &user);
     assert_eq!(inline["content"][1]["type"], "image");
     assert_eq!(inline["content"][1]["data"], crate::b64::encode(&png));

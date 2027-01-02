@@ -1,0 +1,349 @@
+//! Asynchronous image generation and edits. The accepting gateway owns the
+//! job. It routes one ordinary request and stores the result as references
+//! to temporary files. No bearer token is retained by the worker.
+use super::*;
+use crate::server::{activity, callback, keys, panic_error, requested_model};
+use std::collections::VecDeque;
+
+const MAX_ACTIVE: usize = 8;
+const KEEP: usize = 64;
+const MAX_RESULT: usize = 512 << 10;
+
+pub(super) struct Options {
+    callback: Option<callback::Ticket>,
+}
+
+impl Options {
+    pub(super) fn take(api: &Api, fields: &mut Value) -> ApiResult<Option<Self>> {
+        let setting = fields.as_object_mut().and_then(|m| m.remove("async"));
+        let callback = api.callbacks.take(fields)?;
+        let requested = match setting {
+            None | Some(Value::Null) => callback.is_some(),
+            Some(Value::Bool(v)) => v,
+            _ => return Err(ApiError::bad("async must be true or false").param("async")),
+        };
+        if !requested {
+            if callback.is_some() {
+                return Err(ApiError::bad("callback_url requires an asynchronous image job").param("callback_url"));
+            }
+            return Ok(None);
+        }
+        if !matches!(fields.get("stream"), None | Some(Value::Null | Value::Bool(false))) {
+            return Err(ApiError::bad("poll asynchronous jobs instead of streaming").param("stream"));
+        }
+        Ok(Some(Self { callback }))
+    }
+    pub(super) fn form(api: &Api, parts: &mut Vec<media::Part<'_>>) -> ApiResult<Option<Self>> {
+        let control = |name: &str| matches!(name, "async" | "callback_url" | "callback_secret");
+        if !parts.iter().any(|p| control(&p.name)) {
+            return Ok(None);
+        }
+        let mut fields = json!({});
+        for p in parts.iter().filter(|p| control(&p.name) || p.name == "stream") {
+            if fields.get(&p.name).is_some() || p.filename.is_some() {
+                return Err(ApiError::bad("expected a single text field for each job option"));
+            }
+            let s = std::str::from_utf8(&p.data).map_err(|_| ApiError::bad("job options must be UTF-8 text"))?;
+            fields[&p.name] = match (p.name.as_str(), s) {
+                ("async" | "stream", "true" | "1") => Value::Bool(true),
+                ("async" | "stream", "false" | "0") => Value::Bool(false),
+                _ => Value::String(s.to_string()),
+            };
+        }
+        let options = Self::take(api, &mut fields)?;
+        if options.is_some() {
+            parts.retain(|p| !control(&p.name));
+        }
+        Ok(options)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Jobs(Mutex<VecDeque<Arc<Job>>>);
+
+#[derive(Default)]
+struct State {
+    task: Option<Arc<activity::Task>>,
+    cancelled: bool,
+    finished: Option<Instant>,
+    result: Option<Value>,
+    error: Option<Value>,
+}
+
+impl State {
+    fn status(&self) -> &'static str {
+        if self.finished.is_none() {
+            if self.task.is_some() { "in_progress" } else { "queued" }
+        } else if self.cancelled {
+            "cancelled"
+        } else if self.error.is_some() {
+            "failed"
+        } else {
+            "completed"
+        }
+    }
+}
+
+pub(in crate::server) struct Job {
+    id: String,
+    owner: Owner,
+    model: String,
+    created: u64,
+    state: Mutex<State>,
+}
+
+impl Jobs {
+    fn current(&self) -> MutexGuard<'_, VecDeque<Arc<Job>>> {
+        let mut queue = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        queue.retain(|j| j.state().finished.is_none_or(|t| t.elapsed() < Duration::from_secs(TTL)));
+        queue
+    }
+
+    pub(super) fn sweep(&self) {
+        drop(self.current());
+    }
+
+    fn add(&self, job: &Arc<Job>) -> ApiResult<()> {
+        let mut queue = self.current();
+        let mut active = 0;
+        let mut mine = 0;
+        for j in queue.iter() {
+            if j.state().finished.is_none() {
+                active += 1;
+                mine += usize::from(job.owner == j.owner);
+            }
+        }
+        if active >= MAX_ACTIVE || mine >= MAX_ACTIVE / 2 {
+            return Err(ApiError::new(429, "too many active image jobs").code("jobs_busy"));
+        }
+        if queue.len() >= KEEP {
+            let i = queue
+                .iter()
+                .position(|j| j.state().finished.is_some())
+                .ok_or_else(|| ApiError::new(429, "image jobs full"))?;
+            queue.remove(i);
+        }
+        queue.push_back(job.clone());
+        Ok(())
+    }
+}
+
+impl Job {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(in crate::server) fn attach(&self, task: &Arc<activity::Task>) -> ApiResult<()> {
+        let mut state = self.state();
+        if state.cancelled {
+            return Err(activity::cancelled_error());
+        }
+        state.task = Some(task.clone());
+        Ok(())
+    }
+
+    fn cancel(&self) {
+        let task = {
+            let mut state = self.state();
+            if state.finished.is_some() {
+                return;
+            }
+            state.cancelled = true;
+            state.task.clone()
+        };
+        if let Some(task) = task {
+            task.cancel();
+        }
+    }
+
+    fn finish(&self, result: ApiResult<Value>) -> &'static str {
+        let mut state = self.state();
+        if let Some(task) = state.task.take() {
+            state.cancelled |= task.cancelled();
+        }
+        state.finished = Some(Instant::now());
+        match result {
+            // Once the files are committed, a late cancel must not orphan them.
+            Ok(value) => {
+                state.cancelled = false;
+                state.result = Some(value);
+            }
+            Err(err) if err.status == 499 || state.cancelled => state.cancelled = true,
+            Err(err) => {
+                state.error = Some(if err.message.len() <= 4096 {
+                    err.to_json()["error"].take()
+                } else {
+                    json!({"message":"Image generation failed"})
+                });
+            }
+        }
+        state.status()
+    }
+
+    fn describe(&self, api: &Api) -> Value {
+        let state = self.state();
+        let mut v = json!({"id":self.id,"object":"job","model":self.model,"created_at":self.created,
+            "status":state.status(),"status_url":format!("/v1/jobs/{}",self.id)});
+        if let Some(task) = &state.task {
+            let p = task.snapshot();
+            v["stage"] = p.stage.as_str().into();
+            if let Some((step, total)) = p.step {
+                v["step"] = step.into();
+                v["steps"] = total.into();
+            }
+        }
+        if let Some(error) = &state.error {
+            v["error"] = error.clone();
+        }
+        if let Some(result) = &state.result {
+            v["result"] = result.clone();
+        }
+        drop(state);
+        // A job can outlive a short download signature. Refresh only
+        // descriptors still held for this owner. Deletion stays final.
+        if let Some(items) = v.pointer_mut("/result/data").and_then(Value::as_array_mut) {
+            let mut files = api.files.entries();
+            for item in items {
+                if let Some(id) = item["file_id"].as_str() {
+                    if let Ok(entry) = files.lookup(id, Some(self.owner)) {
+                        let mut desc = api.files.describe(id, entry);
+                        item["download_url"] = desc["download_url"].take();
+                        item["url_expires_at"] = desc["url_expires_at"].take();
+                    } else {
+                        item["status"] = "unavailable".into();
+                        item.as_object_mut().unwrap().remove("download_url");
+                    }
+                }
+            }
+        }
+        v
+    }
+}
+
+fn run(api: &Arc<Api>, job: &Job, req: &ApiRequest, path: &str, images: ImageInputs, user: bool) -> ApiResult<Value> {
+    if job.state().cancelled {
+        return Err(activity::cancelled_error());
+    }
+    let mut inference = Inference {
+        req,
+        images,
+        files: Some(Batch::new(api, job.owner)),
+    };
+    let output = api.plan_and_run(&mut inference, path, user, Some(job))?;
+    let complete = || ApiError::new(502, "a background job needs a complete image response");
+    let batch = inference.files.take().ok_or_else(complete)?;
+    let mut result = None;
+    let out = batch.respond_checked(path, &req.body, output, |response, ids| {
+        if response.body.len() > MAX_RESULT {
+            return Err(ApiError::new(413, "image result metadata exceeds the job limit"));
+        }
+        let value: Value = serde_json::from_slice(&response.body).map_err(|_| complete())?;
+        let items = value["data"].as_array().ok_or_else(complete)?;
+        if items.len() != ids.len() || items.is_empty() || items.iter().zip(ids).any(|(item, id)| item["file_id"] != *id) {
+            return Err(complete());
+        }
+        if job.state().cancelled {
+            return Err(activity::cancelled_error());
+        }
+        result = Some(value);
+        Ok(())
+    })?;
+    if let Output::Full(r) = out
+        && !(200..300).contains(&r.status)
+    {
+        let value: Value = serde_json::from_slice(&r.body).unwrap_or_default();
+        return Err(ApiError::new(
+            r.status,
+            value["error"]["message"].as_str().unwrap_or("image generation failed"),
+        ));
+    }
+    result.ok_or_else(complete)
+}
+
+pub(super) fn start(
+    api: &Arc<Api>,
+    mut req: ApiRequest,
+    path: &str,
+    images: ImageInputs,
+    owner: Owner,
+    options: Options,
+    user: bool,
+) -> ApiResult<Output> {
+    // Authentication and upload resolution ran on the submitting request.
+    // Keep user keys on the same no-download path in the new thread.
+    req.authorization = None;
+    let model = requested_model(&req).ok_or_else(|| ApiError::bad("model is required").param("model"))?;
+    if model.len() > 4096 {
+        return Err(ApiError::bad("model name is too long").param("model"));
+    }
+    let job = Arc::new(Job {
+        id: format!("job_{}", random_id()),
+        owner,
+        model,
+        created: now(),
+        state: Default::default(),
+    });
+    let created = job.describe(api);
+    api.files.jobs.add(&job)?;
+    let path = path.to_string();
+    let (server, active) = (api.clone(), job.clone());
+    std::thread::Builder::new()
+        .name("oxinfer-image-job".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                keys::no_fetch_if(user, || run(&server, &active, &req, &path, images, user))
+            }))
+            .unwrap_or_else(|e| Err(panic_error(e)));
+            let status = active.finish(result.map_err(|e| {
+                if user && keys::stopped_fetch(&e) {
+                    keys::not_available(&active.model, &e.message)
+                } else {
+                    e
+                }
+            }));
+            if let Some(ticket) = options.callback {
+                ticket.finish("job", &active.id, status);
+            }
+        })
+        .map_err(|e| {
+            api.files.jobs.current().retain(|j| !Arc::ptr_eq(j, &job));
+            ApiError::internal(e.into())
+        })?;
+    Ok(Output::Full(ApiResponse::json(202, &created)))
+}
+
+pub(in crate::server) fn route(api: &Api, req: &ApiRequest, rest: &str) -> ApiResult<Output> {
+    let who = owner(api, req)?;
+    let cancel = rest.strip_suffix("/cancel");
+    let id = cancel.unwrap_or(rest);
+    let delete = req.method.eq_ignore_ascii_case("DELETE");
+    if !(cancel.is_some() && req.method.eq_ignore_ascii_case("POST")
+        || cancel.is_none() && (req.method.eq_ignore_ascii_case("GET") || delete))
+    {
+        return Err(ApiError::new(405, "use GET or DELETE on a job, POST on its /cancel endpoint"));
+    }
+    let mut queue = api.files.jobs.current();
+    let index = queue
+        .iter()
+        .position(|j| j.owner == who && j.id == id)
+        .ok_or_else(|| ApiError::new(404, "unknown or expired job").code("job_not_found"))?;
+    let job = queue[index].clone();
+    if delete {
+        if job.state().finished.is_none() {
+            return Err(ApiError::new(
+                409,
+                "cancel the job and wait for it to stop before deleting its record",
+            ));
+        }
+        queue.remove(index);
+        return Ok(Output::Full(ApiResponse::json(
+            200,
+            &json!({"object":"job.deleted","id":id,"deleted":true}),
+        )));
+    }
+    drop(queue);
+    if cancel.is_some() {
+        job.cancel();
+    }
+    Ok(Output::Full(ApiResponse::json(200, &job.describe(api))))
+}

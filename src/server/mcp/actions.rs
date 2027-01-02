@@ -24,7 +24,11 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
     let mut inference = |name: &str, desc: &str, mut props: Value, required: &[&str]| {
         props["model"] = json!({"type":"string","minLength":1,"description":"Served model ID."});
         props["params"] = json!({"type":"object","description":"Additional native API body fields. Omit streaming options. Do not repeat fields supplied above."});
-        if matches!(name, "responses" | "generate_video") {
+        let image_job = has_files && matches!(name, "generate_image" | "edit_image");
+        if image_job {
+            props["async"] = json!({"type":"boolean","description":"Return a job ID immediately. Use oxinfer_image_job to check progress and get file IDs when complete. Omit file_mode or use reference."});
+        }
+        if image_job || matches!(name, "responses" | "generate_video") {
             props["callback_url"] = json!({"type":"string","format":"uri","maxLength":2048,"pattern":"^https://","description":"Optional HTTPS endpoint for one POST with job id, terminal status and relative result paths. Only use a receiver the user requests. For Responses set background=true. No prompts, media or API keys are sent."});
         }
         if matches!(name, "chat" | "messages" | "responses" | "count_tokens") {
@@ -307,6 +311,33 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
     let mut page = json!({"order":{"enum":["asc","desc"]},"after":text,"limit":{"type":"integer","minimum":1,"maximum":100}});
     let video_id = json!({"type":"string","pattern":"^video_[a-zA-Z0-9_-]+$"});
     let response_id = json!({"type":"string","pattern":"^resp_[a-zA-Z0-9_-]+$"});
+    if has_files {
+        for (name, desc, read_only) in [
+            (
+                "oxinfer_image_job",
+                "Read the status and result of a background image generation or edit by job ID. Completed result.data contains temporary file IDs and download URLs.",
+                true,
+            ),
+            (
+                "oxinfer_cancel_image_job",
+                "Stop a background image job under the same credentials.",
+                false,
+            ),
+            (
+                "oxinfer_delete_image_job",
+                "Remove a finished image job record. Its temporary files have independent lifetimes.",
+                false,
+            ),
+        ] {
+            out.push(tool(
+                name,
+                desc,
+                json!({"id":{"type":"string","pattern":"^job_[a-f0-9]{32}$"}}),
+                &["id"],
+                read_only,
+            ));
+        }
+    }
     page["id"] = video_id.clone();
     page["action"] = json!({"enum":["list","get","content"]});
     page["variant"] = json!({"enum":["video","audio","thumbnail"]});
@@ -592,6 +623,7 @@ fn query(mut path: String, args: &Value, keys: &[&str]) -> Result<String, String
 fn lookup(name: &str, args: &Value) -> Result<(&'static str, String), String> {
     let page = |path| query(path, args, &["after", "order", "limit"]);
     let video = || id(args, "video_");
+    let job = || id(args, "job_");
     let response = || id(args, "resp_");
     let path = match name {
         "voices" => query("/v1/audio/voices".into(), args, &["model"])?,
@@ -604,6 +636,9 @@ fn lookup(name: &str, args: &Value) -> Result<(&'static str, String), String> {
             Some("content") => query(format!("/v1/videos/{}/content", video()?), args, &["variant", "file_mode"])?,
             _ => return Err("video action must be list, get or content".into()),
         },
+        "image_job" => format!("/v1/jobs/{}", job()?),
+        "cancel_image_job" => return Ok(("POST", format!("/v1/jobs/{}/cancel", job()?))),
+        "delete_image_job" => return Ok(("DELETE", format!("/v1/jobs/{}", job()?))),
         "stored_response" => {
             let path = format!("/v1/responses/{}", response()?);
             match args.get("action") {
@@ -628,7 +663,16 @@ pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value>
         inference(ctx, name, path, args)
     } else if matches!(
         name,
-        "voices" | "video_jobs" | "stored_response" | "cancel_response" | "delete_response" | "cancel_video" | "delete_video"
+        "voices"
+            | "video_jobs"
+            | "image_job"
+            | "cancel_image_job"
+            | "delete_image_job"
+            | "stored_response"
+            | "cancel_response"
+            | "delete_response"
+            | "cancel_video"
+            | "delete_video"
     ) {
         lookup(name, args).map(|(method, path)| {
             result(

@@ -253,11 +253,25 @@ fn binary(ct: &str) -> bool {
 }
 
 impl Batch {
-    pub(super) fn respond(mut self, path: &str, request: &[u8], out: Output) -> ApiResult<Output> {
+    pub(super) fn respond(self, path: &str, request: &[u8], out: Output) -> ApiResult<Output> {
+        self.respond_checked(path, request, out, |_, _| Ok(()))
+    }
+
+    /// Let a job accept the complete result before committing its files.
+    pub(super) fn respond_checked(
+        mut self,
+        path: &str,
+        request: &[u8],
+        out: Output,
+        check: impl FnOnce(&ApiResponse, &[String]) -> ApiResult<()>,
+    ) -> ApiResult<Output> {
         // A local image request already moved its PNGs into the store. Keep
         // them only once the router has accepted the response (no late cancel).
         if !self.unpublished.is_empty() {
-            if matches!(&out, Output::Full(r) if (200..300).contains(&r.status)) {
+            if let Output::Full(r) = &out
+                && (200..300).contains(&r.status)
+            {
+                check(r, &self.unpublished)?;
                 self.commit();
             }
             return Ok(out);
@@ -327,6 +341,7 @@ impl Batch {
             return Ok(Output::Full(r));
         };
         let response = ApiResponse::json(r.status, &value);
+        check(&response, &self.unpublished)?;
         self.commit();
         Ok(Output::Full(response))
     }

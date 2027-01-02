@@ -148,6 +148,7 @@ pub(super) struct Store {
     key: [u8; 32],
     standalone: String,
     entries: Mutex<Entries>,
+    jobs: jobs::Jobs,
 }
 
 impl Default for Store {
@@ -158,6 +159,7 @@ impl Default for Store {
             key,
             standalone: random_id(),
             entries: Default::default(),
+            jobs: Default::default(),
         }
     }
 }
@@ -169,6 +171,7 @@ impl Store {
 
     pub(super) fn sweep(&self) {
         self.entries().prune();
+        self.jobs.sweep();
     }
 
     fn mac(&self, method: &str, id: &str, until: u64) -> HmacSha256 {
@@ -391,6 +394,7 @@ pub(super) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult<O
 }
 
 mod input;
+pub(super) mod jobs;
 mod output;
 pub(super) use input::ImageInputs;
 pub(super) use output::Batch;
@@ -419,9 +423,26 @@ pub(super) fn infer(
     api: &Arc<Api>,
     req: &ApiRequest,
     path: &str,
+    user: bool,
     run: impl FnOnce(&mut Inference<'_>) -> ApiResult<Output>,
 ) -> ApiResult<Output> {
-    let (prepared, save, images) = input::prepare(api, req, path)?;
+    let input::Prepared {
+        request: prepared,
+        save,
+        images,
+        job,
+    } = input::prepare(api, req, path)?;
+    if let Some(options) = job {
+        return jobs::start(
+            api,
+            prepared.expect("job fields removed"),
+            path,
+            images,
+            save.expect("job owner checked"),
+            options,
+            user,
+        );
+    }
     let mut inference = Inference {
         req: prepared.as_ref().unwrap_or(req),
         images,

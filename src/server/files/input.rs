@@ -444,15 +444,21 @@ fn mode(current: &mut Option<String>, next: &str) -> ApiResult<()> {
     Ok(())
 }
 
-pub(in crate::server) fn prepare(
-    api: &Arc<Api>,
-    req: &ApiRequest,
-    path: &str,
-) -> ApiResult<(Option<ApiRequest>, Option<Owner>, ImageInputs)> {
+#[derive(Default)]
+pub(super) struct Prepared {
+    pub request: Option<ApiRequest>,
+    pub save: Option<Owner>,
+    pub images: ImageInputs,
+    pub job: Option<jobs::Options>,
+}
+
+pub(super) fn prepare(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult<Prepared> {
     let mut images = ImageInputs::default();
     let Some(fields) = fields(path) else {
-        return Ok((None, None, images));
+        return Ok(Prepared::default());
     };
+    let image = matches!(path, "/v1/images/generations" | "/v1/images/edits");
+    let mut job = None;
     let mut setting = None;
     let mut query = Vec::new();
     if !req.query.is_empty() {
@@ -468,16 +474,26 @@ pub(in crate::server) fn prepare(
     let mut replacement = None;
     // Don't parse or copy ordinary inference traffic just to look for IDs.
     let may_contain = |needle: &[u8]| memchr::memmem::find(&req.body, needle).is_some();
-    if !req.body.is_empty() && (may_contain(b"file-") || may_contain(b"file_mode") || may_contain(b"file_id") || may_contain(b"\\u")) {
+    let job_fields =
+        image && req.method.eq_ignore_ascii_case("POST") && (may_contain(b"async") || may_contain(b"callback_") || may_contain(b"\\u"));
+    if !req.body.is_empty()
+        && (job_fields || may_contain(b"file-") || may_contain(b"file_mode") || may_contain(b"file_id") || may_contain(b"\\u"))
+    {
         let mut resolver = Resolver {
             api,
             req,
             remaining: api.opts.max_body,
             count: 0,
-            images: matches!(path, "/v1/images/generations" | "/v1/images/edits").then_some(&mut images),
+            images: image.then_some(&mut images),
         };
         if req.content_type.as_deref().is_some_and(|ct| ct.starts_with("multipart/")) {
-            let parts = media::multipart(req.content_type.as_deref(), &req.body)?;
+            let mut parts = media::multipart(req.content_type.as_deref(), &req.body)?;
+            if job_fields {
+                job = jobs::Options::form(api, &mut parts)?;
+                if job.is_some() {
+                    mode(&mut setting, "reference")?;
+                }
+            }
             for p in parts.iter().filter(|p| p.name == "file_mode") {
                 mode(&mut setting, &p.text())?;
             }
@@ -487,6 +503,12 @@ pub(in crate::server) fn prepare(
             }
         } else {
             let mut body = json_body(req)?;
+            if job_fields {
+                job = jobs::Options::take(api, &mut body)?;
+                if job.is_some() {
+                    mode(&mut setting, "reference")?;
+                }
+            }
             let field = body.as_object_mut().unwrap().remove("file_mode");
             if let Some(v) = &field {
                 mode(&mut setting, v.as_str().unwrap_or_default())?;
@@ -497,7 +519,7 @@ pub(in crate::server) fn prepare(
                 replacement = Some(resolver.form(audio_form(body)?, fields)?);
             } else {
                 resolver.json(&mut body, path, fields)?;
-                if resolver.count != 0 || field.is_some() {
+                if job.is_some() || resolver.count != 0 || field.is_some() {
                     replacement = Some(("application/json".to_string(), body.to_string().into_bytes()));
                 }
             }
@@ -509,7 +531,12 @@ pub(in crate::server) fn prepare(
         None
     };
     if replacement.is_none() && setting.is_none() {
-        return Ok((None, out, images));
+        return Ok(Prepared {
+            request: None,
+            save: out,
+            images,
+            job,
+        });
     }
     let mut sub = req.clone();
     if let Some((ct, bytes)) = replacement {
@@ -525,5 +552,10 @@ pub(in crate::server) fn prepare(
         sub.content_type = Some(ct);
     }
     sub.query = query.join("&");
-    Ok((Some(sub), out, images))
+    Ok(Prepared {
+        request: Some(sub),
+        save: out,
+        images,
+        job,
+    })
 }

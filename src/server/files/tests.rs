@@ -150,7 +150,12 @@ fn image_inputs_borrow_authorized_bytes_and_only_expand_for_workers() {
     let mut body = json!({"images":[id,{"url":{"file_id":id}},"inline"], "mask":{"file_id":id},
         "control_image":[id], "prompt":"x", "file_mode":"reference"});
     let request = |body: &Value| ApiRequest::post_json(path, &body.to_string()).with_authorization("Bearer boot");
-    let (prepared, save, images) = input::prepare(&api, &request(&body), path).unwrap();
+    let input::Prepared {
+        request: prepared,
+        save,
+        images,
+        ..
+    } = input::prepare(&api, &request(&body), path).unwrap();
     assert!(save.is_some());
     let local = prepared.unwrap();
     assert_eq!(json_body(&local).unwrap()["mask"], id);
@@ -182,7 +187,7 @@ fn typed_inputs_only_and_multipart_reassembly() {
     let data = "data:image/png;base64,eHl6";
     let prepare = |path: &str, body: Value| {
         let req = ApiRequest::post_json(path, &body.to_string()).with_authorization("Bearer boot");
-        input::prepare(&api, &req, path).unwrap().0.unwrap()
+        input::prepare(&api, &req, path).unwrap().request.unwrap()
     };
     let parse = |path: &str, body: Value| json_body(&prepare(path, body)).unwrap();
     let part = json!({"type":"image_url","image_url":{"url":id}});
@@ -237,7 +242,7 @@ fn typed_inputs_only_and_multipart_reassembly() {
         format!("--x\r\nContent-Disposition: form-data; name=\"file_id\"\r\n\r\n{clip}\r\n--x--\r\n").into_bytes(),
     )
     .with_authorization("Bearer boot");
-    let prepared = input::prepare(&api, &req, path).unwrap().0.unwrap();
+    let prepared = input::prepare(&api, &req, path).unwrap().request.unwrap();
     let parts = media::multipart(prepared.content_type.as_deref(), &prepared.body).unwrap();
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0].data.as_ref(), bytes);
@@ -260,7 +265,7 @@ fn save_media_and_release_failed_batch() {
         ApiRequest::new("GET", "/v1/videos/job/content?file_mode=reference&variant=audio", None, vec![]).with_authorization("Bearer boot");
     let who = owner(&api, &req).unwrap();
     let audio = json(
-        infer(&api, &req, &req.path, |sub| {
+        infer(&api, &req, &req.path, false, |sub| {
             assert_eq!(sub.req.query, "variant=audio");
             Ok(Output::Full(ApiResponse::new(200, "audio/wav", b"hello".to_vec())))
         })
@@ -320,7 +325,7 @@ fn image_reference_mode_survives_worker_transfer_framing() {
     let api = server(&dir);
     let run = |path: &str, out: Output| {
         let req = ApiRequest::post_json(path, r#"{"model":"paint","file_mode":"reference"}"#).with_authorization("Bearer boot");
-        infer(&api, &req, path, |inference| {
+        infer(&api, &req, path, false, |inference| {
             assert!(json_body(inference.req).unwrap().get("file_mode").is_none());
             Ok(out)
         })
@@ -495,7 +500,7 @@ fn image_files_commit_one_stream_event_or_a_whole_json_batch() {
 
     // Even a cancellation between encoding and completion must roll back.
     let req = request("reference", false);
-    let cancelled = infer(&api, &req, path, |inference| {
+    let cancelled = infer(&api, &req, path, false, |inference| {
         inference.files.as_mut().unwrap().png(vec![1])?;
         Err(crate::server::activity::cancelled_error())
     });
@@ -621,4 +626,95 @@ fn depth_model_projects_twelve_views_for_panorama() {
     );
     drop(api);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+#[cfg(feature = "media")]
+fn background_image_jobs_keep_owner_cancel_and_commit_batches() {
+    let dir = TestDir::new("image-async");
+    let model = dir.join("tiny");
+    crate::sd::tiny::write_pipeline(&model).unwrap();
+    let opts = ServerOptions::from_pairs(&format!(
+        "keys_dir={}/keys;api_key=boot;threads=2;update_check=0;log=0;model=paint={},device=cpu",
+        dir.path().display(),
+        model.display()
+    ))
+    .unwrap();
+    let api = Api::new(opts).unwrap();
+    let user = api.add_key(None, KeyRole::User).unwrap();
+    let notifications = api.callbacks.capture();
+    let submit = |body: &Value, status| {
+        json(call(
+            &api,
+            "POST",
+            "/v1/images/generations",
+            &user,
+            body.to_string().as_bytes(),
+            status,
+        ))
+    };
+    let read = |url: &str| json(call(&api, "GET", url, &user, &[], 200));
+    let mut body = json!({"model":"paint","prompt":"lake","seed":37,"size":"64x64","steps":2,"n":2});
+    let inline = submit(&body, 200);
+    body["callback_url"] = "https://events.example/hook".into();
+    body["callback_secret"] = "0123456789abcdef".into();
+    for (k, v) in [
+        ("async", json!(false)),
+        ("stream", json!(true)),
+        ("file_mode", json!("inline")),
+        ("callback_url", json!("http://example.com")),
+    ] {
+        let mut bad = body.clone();
+        bad[k] = v;
+        submit(&bad, 400);
+    }
+    let lease = api.models.acquire("paint", crate::server::registry::Kind::Image).unwrap();
+    let queued = submit(&body, 202);
+    assert_eq!(queued["status"], "queued");
+    let path = queued["status_url"].as_str().unwrap();
+    let cancel = format!("{path}/cancel");
+    call(&api, "DELETE", path, &user, &[], 409);
+    call(&api, "GET", path, "boot", &[], 404);
+    call(&api, "POST", &cancel, "boot", &[], 404);
+    call(&api, "DELETE", path, "boot", &[], 404);
+    call(&api, "POST", &cancel, &user, &[], 200);
+    drop(lease);
+    let event = notifications.next();
+    assert_eq!(event["event"], "job.cancelled");
+    assert_eq!(event["id"], queued["id"]);
+    assert_eq!(read(path)["status"], "cancelled");
+    assert!(api.files.entries().items.is_empty());
+    let queued = submit(&body, 202);
+    let path = queued["status_url"].as_str().unwrap();
+    let event = notifications.next();
+    assert_eq!(event["event"], "job.completed", "{}", read(path));
+    assert_eq!(event["status_url"], path);
+    assert!(event.get("result").is_none() && event.get("content_url").is_none());
+    let finished = read(path);
+    assert_eq!(finished["status"], "completed");
+    for v in [&event, &finished, &queued] {
+        let s = v.to_string();
+        for text in ["0123456789abcdef", "events.example", "lake", "b64_json"] {
+            assert!(!s.contains(text));
+        }
+    }
+    let items = &finished["result"]["data"];
+    assert_eq!(items.as_array().unwrap().len(), 2);
+    for i in 0..2 {
+        let png = call(&api, "GET", items[i]["download_url"].as_str().unwrap(), "", &[], 200);
+        assert_eq!(crate::b64::encode(&png.body), inline["data"][i]["b64_json"]);
+    }
+    let file = format!("/v1/files/{}", items[0]["file_id"].as_str().unwrap());
+    call(&api, "DELETE", &file, &user, &[], 200);
+    assert_eq!(read(path)["result"]["data"][0]["status"], "unavailable");
+    assert!(read(path)["result"]["data"][0].get("download_url").is_none());
+    call(&api, "DELETE", path, &user, &[], 200);
+    call(&api, "GET", path, &user, &[], 404);
+    call(&api, "GET", items[1]["download_url"].as_str().unwrap(), "", &[], 200);
+    body["steps"] = (-1).into();
+    let failed = submit(&body, 202);
+    assert_eq!(notifications.next()["event"], "job.failed");
+    let result = read(failed["status_url"].as_str().unwrap());
+    assert!(result["error"]["message"].is_string());
+    assert!(notifications.empty());
 }
