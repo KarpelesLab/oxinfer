@@ -1358,7 +1358,9 @@ unsafe fn q8_dot_rows_tc_avx2<const R: usize, const TC: usize>(
 pub(super) trait RowPair {
     const Q4: bool;
     fn shape(&self) -> (usize, usize);
-    /// Byte streams for read-ahead, one scale byte per eight code bytes.
+    /// Native code and scale storage in block order. Each block has
+    /// 16 bytes and an f16 scale (Q4), or 32 bytes and an f32 scale
+    /// (Q8). Both formats have a scale byte per eight code bytes.
     fn streams(&self) -> (*const i8, *const i8);
     /// Requires AVX-512F, AVX-512 BW and F16C. Read blocks `k` and `k + bpr`.
     unsafe fn pair(&self, k: usize, bpr: usize) -> __m512i;
@@ -1429,8 +1431,8 @@ impl RowPair for crate::quant::Q4Matrix {
     }
 }
 
-/// The native Q8 and Q4 matrix kernels, processing rows in pairs on
-/// VNNI. Return the first row left for the narrower kernel.
+/// Native Q8 and Q4 matrix kernels. Return the first row
+/// left for the two-row or scalar kernels.
 ///
 /// # Safety
 /// `xq`, `xs`, and for Q4 also `sums`, cover TC activation rows. `y`
@@ -1445,7 +1447,16 @@ pub(super) unsafe fn native_rows<const TC: usize, W: RowPair>(
     r0: usize,
     r1: usize,
 ) -> usize {
-    if !crate::kernels::i8gemm::available() || r1 - r0 < 4 {
+    if r1 - r0 < 4 {
+        return r0;
+    }
+    if !crate::kernels::i8gemm::available() {
+        if crate::kernels::i8gemm::enabled() {
+            return native_vnni256::<TC, W>(m, xq, xs, sums, y, r0, r1);
+        }
+        if W::Q4 && avx2() {
+            return native_q4_avx2::<TC, W>(m, xq, xs, sums, y, r0, r1);
+        }
         return r0;
     }
     // Eight Q4 rows share a single scale conversion and correction.
@@ -1455,6 +1466,141 @@ pub(super) unsafe fn native_rows<const TC: usize, W: RowPair>(
     }
     if r1 - r >= 4 {
         r = native_vnni::<2, TC, W>(m, xq, xs, sums, y, r, r1);
+    }
+    r
+}
+
+/// As [`native_rows`], with AVX-VNNI, AVX2, FMA and F16C.
+#[target_feature(enable = "avx2,avxvnni,fma,f16c")]
+unsafe fn native_vnni256<const TC: usize, W: RowPair>(
+    m: &W,
+    xq: *const i8,
+    xs: *const f32,
+    sums: *const i32,
+    y: *mut f32,
+    r: usize,
+    r1: usize,
+) -> usize {
+    native_256::<TC, W, true>(m, xq, xs, sums, y, r, r1)
+}
+
+/// As [`native_rows`], with AVX2, FMA, F16C and Q4 weights.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn native_q4_avx2<const TC: usize, W: RowPair>(
+    m: &W,
+    xq: *const i8,
+    xs: *const f32,
+    sums: *const i32,
+    y: *mut f32,
+    r: usize,
+    r1: usize,
+) -> usize {
+    debug_assert!(W::Q4);
+    native_256::<TC, W, false>(m, xq, xs, sums, y, r, r1)
+}
+
+/// Four rows share one conversion of their f16 scales, activation
+/// loads, Q4 corrections and reduction. AVX-VNNI uses unsigned
+/// weights and signed activations. For Q8 undo the +128 weight
+/// bias with one correction per activation, shared by all rows.
+///
+/// # Safety
+/// As [`native_rows`] with AVX2, FMA and F16C. The VNNI case
+/// also requires AVX-VNNI. Only Q4 can use the plain AVX2 case.
+#[inline(always)]
+unsafe fn native_256<const TC: usize, W: RowPair, const VNNI: bool>(
+    m: &W,
+    xq: *const i8,
+    xs: *const f32,
+    sums: *const i32,
+    y: *mut f32,
+    mut r: usize,
+    r1: usize,
+) -> usize {
+    let (rows, n) = m.shape();
+    let bpr = n / 32;
+    let (codes, scales) = m.streams();
+    debug_assert!(W::Q4 || VNNI);
+    let zero = _mm256_setzero_si256();
+    let sign = _mm256_set1_epi8(-128);
+    let bytes = if W::Q4 { 16 } else { 32 };
+    let step = 4 * bytes;
+    let end = r1 * bpr * bytes;
+    const AHEAD: usize = 16 * 1024;
+    // Prefetch in file order as in the AVX-512 kernel below.
+    while r + 4 <= r1 {
+        let start = r * bpr * bytes;
+        let lead = if end - start >= AHEAD + step * bpr { start + AHEAD } else { start };
+        let mut acc = [[_mm256_setzero_ps(); TC]; 4];
+        let mut corr = [_mm_setzero_ps(); TC];
+        for b in 0..bpr {
+            let at = lead + b * step;
+            _mm_prefetch::<_MM_HINT_T0>(codes.add(at));
+            if step >= 128 {
+                _mm_prefetch::<_MM_HINT_T0>(codes.add(at + 64));
+            }
+            if (b * step).is_multiple_of(512) {
+                _mm_prefetch::<_MM_HINT_T0>(scales.add(at / 8));
+            }
+            let mut xv = [zero; TC];
+            let mut bias = [zero; TC];
+            for c in 0..TC {
+                xv[c] = _mm256_loadu_si256(xq.add(c * n + b * 32).cast());
+                if VNNI && !W::Q4 {
+                    bias[c] = _mm256_sub_epi32(zero, _mm256_dpbusd_avx_epi32(zero, sign, xv[c]));
+                }
+            }
+            let mut factors = [_mm_setzero_ps(); TC];
+            if W::Q4 {
+                // Convert four block scales in one F16C instruction.
+                let at = |j: usize| *scales.cast::<i16>().add((r + j) * bpr + b);
+                let d = _mm_cvtph_ps(_mm_setr_epi16(at(0), at(1), at(2), at(3), 0, 0, 0, 0));
+                for c in 0..TC {
+                    factors[c] = _mm_mul_ps(d, _mm_set1_ps(*xs.add(c * bpr + b)));
+                    let ss = _mm_set1_ps(*sums.add(c * bpr + b) as f32);
+                    corr[c] = _mm_add_ps(corr[c], _mm_mul_ps(factors[c], ss));
+                }
+            }
+            for j in 0..4 {
+                let k = (r + j) * bpr + b;
+                let w = if W::Q4 {
+                    let raw = _mm256_broadcastsi128_si256(_mm_loadu_si128(codes.add(16 * k).cast()));
+                    // The two 128-bit lanes hold the low and high nibbles.
+                    let v = _mm256_srlv_epi32(raw, _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4));
+                    _mm256_and_si256(v, _mm256_set1_epi8(15))
+                } else {
+                    _mm256_xor_si256(_mm256_loadu_si256(codes.add(32 * k).cast()), sign)
+                };
+                for c in 0..TC {
+                    let p = if VNNI {
+                        _mm256_dpbusd_avx_epi32(bias[c], w, xv[c])
+                    } else {
+                        // Nibbles times signed bytes fit the pairwise i16 sums.
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(w, xv[c]), _mm256_set1_epi16(1))
+                    };
+                    let ds = if W::Q4 {
+                        _mm256_permutevar8x32_ps(_mm256_castps128_ps256(factors[c]), _mm256_set1_epi32(j as i32))
+                    } else {
+                        _mm256_set1_ps(*scales.cast::<f32>().add(k) * *xs.add(c * bpr + b))
+                    };
+                    acc[j][c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), ds, acc[j][c]);
+                }
+            }
+        }
+        for c in 0..TC {
+            // Keep hsum's exact 4 + 2 + 1 addition order.
+            let halves = |x, y| _mm256_add_ps(_mm256_permute2f128_ps::<0x20>(x, y), _mm256_permute2f128_ps::<0x31>(x, y));
+            let a = halves(acc[0][c], acc[2][c]);
+            let b = halves(acc[1][c], acc[3][c]);
+            let v = _mm256_add_ps(_mm256_shuffle_ps::<0x44>(a, b), _mm256_shuffle_ps::<0xee>(a, b));
+            let v = _mm256_add_ps(v, _mm256_permute_ps::<0xb1>(v));
+            let mut sum = _mm_shuffle_ps::<0x88>(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+            if W::Q4 {
+                sum = _mm_sub_ps(sum, _mm_mul_ps(corr[c], _mm_set1_ps(8.)));
+            }
+            _mm_storeu_ps(y.add(c * rows + r), sum);
+        }
+        r += 4;
     }
     r
 }
@@ -2495,8 +2641,8 @@ mod tests {
     }
 
     #[test]
-    fn native_vnni_matches_avx2_bit_for_bit() {
-        if !crate::kernels::i8gemm::available() {
+    fn native_rows_match_avx2_bit_for_bit() {
+        if !avx2() {
             return;
         }
         use crate::quant::{quantize_f32, quantize_q4_f32};
@@ -2512,6 +2658,9 @@ mod tests {
                 macro_rules! check {
                     ($tc:literal) => {{
                         for four in [false, true] {
+                            if !four && !crate::kernels::i8gemm::enabled() {
+                                continue;
+                            }
                             let mut y = vec![-1.0f32; rows * $tc];
                             let mut want = y.clone();
                             // SAFETY: checked above, all inputs cover four tokens.
@@ -2543,6 +2692,25 @@ mod tests {
                             }
                             let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
                             assert_eq!(bits(&y), bits(&want), "Q4={four} width={n} tokens={}", $tc);
+                            // Also exercise the 256-bit kernels on AVX-512 CPUs.
+                            if four {
+                                y.fill(-1.);
+                                unsafe {
+                                    native_q4_avx2::<$tc, _>(&q4, x, s, h, y.as_mut_ptr(), 2, rows);
+                                }
+                                assert_eq!(bits(&y), bits(&want), "AVX2 Q4 width={n} tokens={}", $tc);
+                            }
+                            if is_x86_feature_detected!("avxvnni") {
+                                y.fill(-1.);
+                                unsafe {
+                                    if four {
+                                        native_vnni256::<$tc, _>(&q4, x, s, h, y.as_mut_ptr(), 2, rows);
+                                    } else {
+                                        native_vnni256::<$tc, _>(&q8, x, s, std::ptr::null(), y.as_mut_ptr(), 2, rows);
+                                    }
+                                }
+                                assert_eq!(bits(&y), bits(&want), "AVX-VNNI Q4={four} width={n} tokens={}", $tc);
+                            }
                         }
                     }};
                 }
