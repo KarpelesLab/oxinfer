@@ -1122,7 +1122,7 @@ When several blocks compute one prompt tile, the block producing the
 final result adds the other blocks' partial sums in order. For 64 and
 128 rows, each thread now stores four adjacent accumulators together.
 The next block reads them in the same order. This makes both transfers
-contiguous. The 256-row tile retains its previous layout because the
+contiguous. The 256-row tile retains its previous layout because
 bundling 128 accumulators per thread increased register spills.
 Comparing the work bounds before division also saves two integer
 divisions per contributing block in a typical launch. The scratch
@@ -1140,11 +1140,16 @@ in prompt tokens/s with seven timed repetitions per length.
 Qwen3.8-27B UD-Q4_K_M stayed close to its earlier throughput. With
 five repetitions in the same order, 128, 256, 512 and 2,048 tokens
 went from 471, 748, 811 and 869 to 476, 757, 813 and 869 tokens/s.
-Its hidden rows and logits matched byte for byte on the 7,102-token
-comparison above.
+
+A separate seven-repetition run at 512 and 2,048 tokens gave
+4,606 → 4,611 and 5,847 → 5,839 tokens/s on MiniCPM5, and
+17,397 → 17,634 and 19,313 → 19,118 on Llama. The clearest gains
+were on short prompts. All three checkpoints' hidden rows and logits
+matched byte for byte on the 7,102-token comparison above.
 
 ```sh
 target/ci/examples/parity_bench "$MODEL" device=cuda lookup=0 draft=none mtp=0 pp=64,96,128,160,256 tg=0 reps=7
+target/ci/examples/parity_bench "$MODEL" device=cuda lookup=0 draft=none mtp=0 pp=160,512,2048 tg=0 reps=7
 ```
 
 ## Longer prompts with GGUF experts on GB10
@@ -1206,6 +1211,11 @@ The token sequences and sums of chunk log probabilities matched.
 `stream_k_fixes_partial_tiles_in_block_order` checks the bits across
 all three tile shapes, including grids with empty blocks, output
 padding, and row and column tails.
+
+On native BF16 MiniCPM5-15B-A2.5B, the build preceding this change
+and the integrated build produced identical bytes for all 7,102
+hidden rows, the logits after each of seven prompt chunks and the
+logits of 12 forced steps.
 
 ## BF16 lookahead on GB10
 
