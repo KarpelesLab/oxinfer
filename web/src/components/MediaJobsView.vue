@@ -5,7 +5,8 @@ import { fmtBytes, store } from '../lib/native.js';
 import { callbackLabel, currentJob, running } from '../lib/jobs.js';
 import { expired, linkExpired } from '../lib/files.js';
 import { mediaJobId } from '../lib/backgroundJobs.js';
-import { labels, jobLabel, mediaOutputs } from '../lib/mediaJobs.js';
+import { labels, jobLabel, mediaOutputs, textJobs } from '../lib/mediaJobs.js';
+import TextJobResult from './TextJobResult.vue';
 import CopyText from './CopyText.vue';
 import OpenWith from './OpenWith.vue';
 import SegmentBoxes from './SegmentBoxes.vue';
@@ -63,7 +64,9 @@ watch(() => data.value?.result, () => {
 }, { immediate: true });
 watch(selected, () => {
   // A completed job may have been waiting in another view for some time.
-  if (outputs.value.some(o => o.file && (expired(o.file) || linkExpired(o.file))) && !job.value.operation) update(job.value);
+  const files = outputs.value.map(o => o.file).filter(Boolean);
+  if (data.value?.result?.file_id) files.push(data.value.result);
+  if (files.some(file => expired(file) || linkExpired(file)) && !job.value.operation) update(job.value);
 }, { immediate: true });
 
 async function open() {
@@ -96,7 +99,7 @@ function pauseOthers(event) {
   <main class="pane" aria-label="Media jobs">
     <div class="stack">
       <h2>Media jobs</h2>
-      <p class="hint">Use <strong>Run in background</strong> in Depth, Segment, Image, Speak or Isolate. Reopen a job here with its ID, the same server and the same API key. Save outputs before the temporary files expire.</p>
+      <p class="hint">Use <strong>Run in background</strong> in Depth, Segment, Image, OCR, Transcribe, Speak or Isolate. Reopen a job here with its ID, the same server and the same API key. Save outputs before the temporary files expire.</p>
       <details class="more" @toggle="$event.target.open && list()">
         <summary>Find recent jobs on this server</summary>
         <p class="hint">Clients sharing a key see the same list. Finished jobs expire after 30 minutes, when the list fills or on restart.</p>
@@ -160,6 +163,7 @@ function pauseOthers(event) {
             <button v-if="!running(data)" type="button" class="link" :disabled="!!job.operation" @click="remove(job)">Delete job record</button>
           </div>
         </section>
+        <TextJobResult v-if="textJobs[data.endpoint] && data.result" :key="selected" :data="data.result" :ocr="data.endpoint === '/v1/ocr'" />
         <DepthResult v-if="stats" :key="selected" format="json" :data="stats" />
         <p v-if="data.result?.instances?.length === 0" class="hint">No objects found.</p>
         <div v-else-if="data.result?.instances?.length" class="row-actions wrap">
@@ -191,7 +195,7 @@ function pauseOthers(event) {
 
 <style scoped>
 .pane { flex: 1; overflow-wrap: anywhere; }
-.stack { margin: 0 auto; width: 100%; }
+.stack { margin: 0 auto; width: 100%; grid-template-columns: minmax(0, 1fr); }
 .record { padding: .9rem; background: var(--surface); border: 1px solid var(--line); border-radius: .65rem; }
 .row-actions.wrap { gap: .4rem 1rem; align-items: center; }
 .filters { display: flex; gap: .45rem .8rem; flex-wrap: wrap; margin-bottom: .5rem; }

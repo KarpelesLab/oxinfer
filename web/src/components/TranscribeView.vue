@@ -1,9 +1,8 @@
 <script setup>
 import { readSse } from '../lib/api.js';
-import { writeClipboard } from '../lib/clipboard.js';
+import MediaJobOption from './MediaJobOption.vue';
+import TextJobResult from './TextJobResult.vue';
 import SettingsPanel from './SettingsPanel.vue';
-import TimedTranscript from './TimedTranscript.vue';
-import TextActions from './TextActions.vue';
 import FileSource from './FileSource.vue';
 import { appendMedia, mediaUrl, releaseUrl } from '../lib/files.js';
 // Transcription, translation and GigaAM emotion classification share the audio upload.
@@ -45,16 +44,31 @@ const words = ref(false);
 const prompt = ref('');
 const temperature = ref(0);
 const beam = ref('');
-const audio = ref(null); // { blob, url, name }
+const recordings = shallowRef([]);
+const multiple = computed(() => recordings.value.length > 1);
+const index = ref(0);
+const audio = computed(() => recordings.value[index.value]);
+const background = ref(null);
+const endpoint = computed(() => task.value === 'translate' ? 'v1/audio/translations' : 'v1/audio/transcriptions');
+const streaming = computed(() => !multiple.value && !classify.value && !small.value && format.value === 'stream');
+const output = computed(() => {
+  if (multiple.value) return nemotron.value ? 'json' : 'verbose_json';
+  if (classify.value || small.value) return 'verbose_json';
+  return streaming.value || nemotron.value ? 'text' : format.value;
+});
 const request = shallowRef(null);
 const player = ref(null);
 onDeactivated(() => player.value?.pause());
 watch(request, (value) => emit('busy', !!value));
 const error = ref('');
 const result = shallowRef(null);
-const scores = computed(() => Object.entries(result.value?.emotions || {}).sort((a, b) => b[1] - a[1]));
+const ready = computed(() => audio.value && model.value && !recording.value && !preparing.value && !request.value && background.value?.ready !== false);
+watch(() => background.value?.enabled, enabled => {
+  if (enabled && format.value === 'stream') format.value = nemotron.value ? 'text' : 'verbose_json';
+});
 
 function clear() {
+  background.value?.detach();
   request.value?.abort();
   request.value = null;
   result.value = null;
@@ -67,19 +81,23 @@ watch(model, () => {
   transcriptMode.value = context.value = bestOf.value = penalty.value = patience.value = '';
 });
 watch(nemotron, (yes) => { if (yes && format.value !== 'stream') format.value = 'text'; });
-watch([model, task, audio], clear);
+watch([model, task, recordings], clear);
 
 function pickFile(e) {
-  const f = e.target.files?.[0];
-  if (!f) return;
-  setAudio(f, f.name);
+  const files = [...e.target.files];
+  if (!files.length) return;
+  setRecordings(files.map(blob => ({ blob, name: blob.name })));
   e.target.value = '';
 }
 
-function setAudio(blob, name) {
+function setRecordings(items) {
   cancel();
-  if (audio.value) releaseUrl(audio.value.url);
-  audio.value = { blob, name, url: mediaUrl(blob) };
+  index.value = 0;
+  for (const item of recordings.value) releaseUrl(item.url);
+  recordings.value = items.map(item => ({ ...item, url: mediaUrl(item.blob) }));
+}
+function setAudio(blob, name) {
+  setRecordings([{ blob, name }]);
 }
 
 const { recording, preparing, recSecs, record, stopRecording, cancel } = useRecorder(error, (blob) =>
@@ -106,19 +124,20 @@ async function transcriptStream(response, signal) {
 }
 
 async function run() {
-  if (!audio.value || !model.value || recording.value || preparing.value || request.value) return;
+  if (!ready.value) return;
   clear();
   request.value = new AbortController();
   const { signal } = request.value;
-  const streaming = !classify.value && !small.value && format.value === 'stream';
-  const output = classify.value || small.value ? 'verbose_json' : streaming || nemotron.value ? 'text' : format.value;
+  const stream = streaming.value;
+  const responseFormat = output.value;
+  const path = endpoint.value;
+  const inputs = recordings.value;
   const t0 = performance.now();
   try {
     const f = new FormData();
     f.append('model', model.value);
-    const { blob, name } = audio.value;
-    f.append('response_format', output);
-    if (streaming) {
+    f.append('response_format', responseFormat);
+    if (stream) {
       f.append('stream', 'true');
       if (options.value?.future_context_ms?.includes(context.value)) f.append('future_context_ms', context.value);
     }
@@ -138,21 +157,32 @@ async function run() {
           if (penalty.value !== '') f.append('length_penalty', penalty.value);
         }
       }
-      if (!small.value && output === 'verbose_json') {
+      if (!small.value && responseFormat === 'verbose_json') {
         f.append('timestamp_granularities[]', 'segment');
         if (words.value && options.value?.word_timestamps !== false) f.append('timestamp_granularities[]', 'word');
       }
     }
-    const path = task.value === 'translate' ? 'translations' : 'transcriptions';
-    const id = await store.api.files.input(blob, signal, name);
-    if (signal.aborted) return;
-    if (id) f.append('file', id);
-    else appendMedia(f, 'file', blob, name);
-    const r = await store.api.raw(`v1/audio/${path}`, { method: 'POST', body: f, signal });
-    const v = streaming ? await transcriptStream(r, signal) : output === 'verbose_json' ? await r.json() : { text: await r.text() };
-    if (signal.aborted) return;
-    if (classify.value && !v.emotions) throw new Error('The model returned no emotion scores.');
-    result.value = { ...v, format: output, secs: (performance.now() - t0) / 1e3 };
+    for (const { blob, name } of inputs) {
+      const id = await store.api.files.input(blob, signal, name);
+      if (signal.aborted) return;
+      if (id) f.append('file', id);
+      else appendMedia(f, 'file', blob, name);
+    }
+    function accept(data, secs) {
+      if (!data.file_id) {
+        const list = Array.isArray(data) ? data : [data];
+        if (list.length !== inputs.length) throw new Error('The number of transcripts differs from the number of recordings.');
+        if (classify.value && list.some(item => !item.emotions)) throw new Error('The model returned no emotion scores.');
+      }
+      result.value = { data, format: responseFormat, secs };
+    }
+    if (background.value?.enabled) {
+      await background.value.submit(f, signal, accept);
+      return;
+    }
+    const r = await store.api.raw(path, { method: 'POST', body: f, signal });
+    const data = stream ? await transcriptStream(r, signal) : responseFormat.endsWith('json') ? await r.json() : { text: await r.text() };
+    if (!signal.aborted) accept(data, (performance.now() - t0) / 1e3);
   } catch (e) {
     if (!signal.aborted) error.value = e.message;
   } finally {
@@ -163,32 +193,9 @@ async function run() {
   }
 }
 
-const copyStatus = ref('');
-watch(result, () => { copyStatus.value = ''; });
-async function copy() {
-  const source = result.value;
-  try {
-    await writeClipboard(source.text);
-    if (source === result.value) copyStatus.value = 'Copied.';
-  } catch {
-    if (source === result.value) copyStatus.value = 'Select the text to copy it manually.';
-  }
-}
-
-function download() {
-  const { text, emotions, duration, format } = result.value;
-  const ext = emotions ? 'emotions.json' : { srt: 'srt', vtt: 'vtt' }[format] || 'txt';
-  const data = emotions ? JSON.stringify({ text, emotions, duration }, null, 2) : text;
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([data], { type: emotions ? 'application/json' : 'text/plain' }));
-  a.download = `${(audio.value?.name || 'transcript').replace(/\.[^.]+$/, '')}.${ext}`;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-}
-
 onUnmounted(() => {
   clear();
-  if (audio.value) releaseUrl(audio.value.url);
+  for (const item of recordings.value) releaseUrl(item.url);
 });
 </script>
 
@@ -214,11 +221,11 @@ onUnmounted(() => {
         </label>
         <label v-if="!small && !nemotron && task === 'transcribe'" class="inline">Language <input v-model="language" class="num" type="text" placeholder="auto" spellcheck="false" aria-describedby="lang-hint" /></label>
         <p v-if="!small && !nemotron && task === 'transcribe'" id="lang-hint" class="hint">{{ greedy ? 'For multilingual v2 use a tag such as ru, en or ru-en.' : 'Use a code such as en, fr or ja.' }} Leave blank for the model’s default.</p>
-        <label v-if="!small" class="inline">Output
+        <label v-if="!small && !multiple" class="inline">Output
           <select v-model="format">
             <option v-if="!nemotron" value="verbose_json">Text with timings</option>
             <option value="text">Plain text</option>
-            <option value="stream">Show text as it arrives</option>
+            <option value="stream" :disabled="background?.enabled">Show text as it arrives</option>
             <option v-if="!nemotron" value="srt">SRT subtitles</option>
             <option v-if="!nemotron" value="vtt">WebVTT subtitles</option>
           </select>
@@ -230,14 +237,14 @@ onUnmounted(() => {
             <option v-for="mode in modes" :key="mode" :value="mode">{{ mode }}</option>
           </select>
         </label>
-        <label v-if="format === 'stream' && options?.future_context_ms?.length" class="inline">Lookahead
+        <label v-if="streaming && options?.future_context_ms?.length" class="inline">Lookahead
           <select v-model="context">
             <option value="">Model default</option>
             <option v-for="ms in options.future_context_ms" :key="ms" :value="ms">{{ ms }} ms</option>
           </select>
         </label>
-        <p v-if="!small && format === 'stream'" class="hint">Text arrives while the server processes the uploaded file. <template v-if="!nemotron">Choose text with timings for timestamps.</template></p>
-        <label v-if="!small && format === 'verbose_json' && options?.word_timestamps !== false" class="inline"><input v-model="words" type="checkbox" /> Word timings</label>
+        <p v-if="streaming" class="hint">Text arrives while the server processes the uploaded file. <template v-if="!nemotron">Choose text with timings for timestamps.</template></p>
+        <label v-if="!small && output === 'verbose_json' && options?.word_timestamps !== false" class="inline"><input v-model="words" type="checkbox" /> Word timings</label>
         <template v-if="!greedy">
           <label class="inline">Temperature <input v-model.number="temperature" class="num" type="number" min="0" max="1" step="0.1" /></label>
           <label v-if="search && !temperature" class="inline">Beam size <input v-model.number="beam" class="num" type="number" min="1" max="10" placeholder="1" /></label>
@@ -259,7 +266,7 @@ onUnmounted(() => {
       <div class="stack">
         <h2>Audio</h2>
         <div class="row-actions wrap">
-          <label class="quiet as-button">Choose a file…<input class="sr-only" type="file" accept="audio/*,video/*" @change="pickFile" /></label>
+          <label class="quiet as-button">Choose a file…<input class="sr-only" type="file" multiple accept="audio/*,video/*" @change="pickFile" /></label>
           <FileSource target="transcription" accept="audio,video" @pick="setAudio($event, $event.name)" />
           <template v-if="preparing">
             <span role="status" class="hint">{{ preparing }}</span>
@@ -268,66 +275,41 @@ onUnmounted(() => {
           <button v-else-if="!recording" type="button" class="quiet" @click="record">Record</button>
           <button v-else type="button" class="primary rec" @click="stopRecording">Stop recording ({{ recSecs.toFixed(0) }} s)</button>
         </div>
-        <p v-if="!audio && !recording" class="empty">Choose an audio or video file, or record from the microphone.</p>
+        <p v-if="!audio && !recording" class="empty">Choose one or more audio or video files, or record from the microphone.</p>
         <template v-if="audio">
-          <p class="hint">{{ audio.name }}</p>
+          <template v-if="multiple">
+            <label class="block">Recording in batch
+              <select class="field" v-model="index" aria-label="Recording in batch">
+                <option v-for="(item, i) in recordings" :key="i" :value="i">{{ i + 1 }} of {{ recordings.length }} · {{ item.name }}</option>
+              </select>
+            </label>
+            <p class="hint">All recordings use the same settings. Select a recording to hear it and review its result.</p>
+          </template>
+          <p v-else class="hint">{{ audio.name }}</p>
           <audio ref="player" :src="audio.url" controls class="player"></audio>
         </template>
+        <MediaJobOption v-if="store.api.files.enabled" ref="background" :endpoint="endpoint" text-output
+          :model="model" :disabled="!!request || streaming" />
+        <p v-if="streaming && store.api.files.enabled" class="hint">Choose another output to run in the background.</p>
         <div>
           <button v-if="request" type="button" class="quiet" @click="clear">Cancel</button>
-          <button v-else type="button" class="primary" :disabled="!audio || !model || !!recording || !!preparing" @click="run">{{ classify ? 'Classify emotion' : task === 'translate' ? 'Translate' : 'Transcribe' }}</button>
+          <button v-else type="button" class="primary" :disabled="!ready" @click="run">{{ classify ? 'Classify emotion' : task === 'translate' ? 'Translate' : 'Transcribe' }}</button>
         </div>
         <p v-if="!model" class="hint">Choose a speech model such as openai/whisper-small or an emotion model such as gigaam:emo.</p>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
         <p v-if="request" class="working" role="status">Listening… long recordings take a while.</p>
 
         <pre v-if="live" class="out" dir="auto">{{ live }}</pre>
-        <section v-if="result" aria-labelledby="stt-out-h">
-          <h2 id="stt-out-h">{{ result.emotions ? 'Top prediction · ' + result.text : 'Text' }}</h2>
-          <p class="hint">
-            {{ result.secs.toFixed(1) }} s<template v-if="result.duration"> for {{ result.duration.toFixed(1) }} s of audio</template><template v-if="result.language">, language {{ result.language }}</template>.
-            <button type="button" class="link" @click="copy">{{ result.emotions ? 'Copy label' : 'Copy' }}</button> ·
-            <button type="button" class="link" @click="download">{{ result.emotions ? 'Download scores (JSON)' : 'Download' }}</button>
-          </p>
-          <div v-if="!result.emotions && result.text" class="row-actions wrap">
-            <TextActions :text="result.text" />
-          </div>
-          <p v-if="copyStatus" role="status" class="hint">{{ copyStatus }}</p>
-          <ol v-if="result.emotions" class="scores plain" aria-label="Emotion probabilities">
-            <li v-for="[label, probability] in scores" :key="label">
-              <span>{{ label }}</span>
-              <meter :aria-label="label" :value="probability" min="0" max="1"></meter>
-              <span>{{ (100 * probability).toFixed(1) }}%</span>
-            </li>
-          </ol>
-          <TimedTranscript v-else-if="result.segments?.length" :result="result" :player="player" :name="audio.name" />
-          <pre v-else class="out" dir="auto">{{ result.text }}</pre>
-        </section>
+        <TextJobResult v-if="result" :data="result.data" :format="result.format" :secs="result.secs"
+          :name="audio.name" :index="index" :player="player" />
       </div>
     </section>
   </main>
 </template>
 
 <style scoped>
-.scores {
-  max-width: 32rem;
-}
-.scores li {
-  display: grid;
-  grid-template-columns: 1fr 2fr 4rem;
-  align-items: center;
-  gap: 0.5rem;
-  overflow-wrap: anywhere;
-  margin-top: 0.4rem;
-}
-.scores meter {
-  width: 100%;
-  min-width: 0;
-}
-.scores li span:last-child {
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
+.stack, .block { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+select.field { min-width: 0; text-overflow: ellipsis; }
 .rec {
   background: var(--error);
 }

@@ -120,7 +120,7 @@ before that.
 | **Models** | this computer (memory, the memory budget, one line per accelerator: the CPU with its SIMD features, each GPU with its memory, unified or not, and whether it runs prefill and decode, or that there is none, and the Neural Engine on Apple systems), the cache's disk (free and total), the models in use with their load state, the downloads, the [catalog](cli.md#what-runs-on-this-machine) grouped by kind (chat, vision-language, images, speech to text, text to speech, embeddings, video) with the download size, the memory of the recommended precision, whether it fits this machine, the accelerator it uses here (`GPU (Metal) prefill + decode`, `GPU (CUDA) prefill, CPU decode`, `CPU`, ...) and its estimated speed, whether it is downloaded and the notes; any other model by its spec; the downloaded models with size, kind, last use, `catalog` / `in use` / `downloading` / `incomplete` marks, *Load…* and *Delete* (after a confirmation; refused while the model is loaded or downloading) |
 | **Chat** | Stream replies, attach images, audio and video, set a system prompt, and enable the browser’s date or sandboxed JavaScript tools. Open *Sampling and output* for top-k, min-p, repetition penalty, seed, stop sequences, reasoning history and structured JSON replies. Select *Inspect token probabilities* for [candidate scores](#token-probabilities). Janus and BAGEL accept text and pictures here and also appear in the Image picker. |
 | **Image** | Generate, edit, inpaint, upscale or make a panorama, depending on the selected model. Follow [progress](server.md#image-progress) through download, load and generation or [run in the background](#background-image-jobs). The result shows dimensions, worker, steps, timing and seed when available. For Stable Diffusion, [mix LoRAs](#stable-diffusion-loras) per request. Choose *Reuse seed* to keep the exact seed for the next run. With [Qwen-Image-Layered](qwen-image.md#serve-qwen-image-layered), separate an input into transparent layers, toggle their visibility, save individual PNGs or use a layer as input. Request up to ten images in a batch. Choose additional references on multi-image editors. Configured Qwen ControlNet and FLUX control pipelines accept control images. *Pipeline settings* includes Stable Diffusion prompt syntax, Qwen transparency, MOSS-Image sampling and Nemotron generation options. |
-| **Transcribe** | Choose a file (including video) or record a 16 kHz WAV in the page. Transcribe or, when supported, translate into English. View timed segments. Copy or download plain text, SRT or WebVTT. Options include language, word timings, temperature, beam size and an initial prompt. For [GigaAM Emo](gigaam.md), view the predicted label and probabilities for the whole recording, copy the label or download the scores as JSON. |
+| **Transcribe** | Choose [one or more audio or video files](#reviewing-a-recording) or record a 16 kHz WAV in the page. Work here or [run in the background](#media-jobs). Transcribe or, when supported, translate into English. View timed segments. Copy or download plain text, SRT or WebVTT. Options include language, word timings, temperature, beam size and an initial prompt. For [GigaAM Emo](gigaam.md), view the predicted label and probabilities for the whole recording, copy the label or download the scores as JSON. |
 | **Speak** | For [ZONOS3-Small](zonos.md#http-mcp-and-the-web-ui), describe a voice, add reference clips or generate a sound. The model also appears in **Chat** for questions and captions and in **Transcribe** with a translation target. Select a [named voice](server.md#spoken-replies-lfm3-omni-haru) or give a voice reference on supported models. Supply the reference transcript when prompted. Drama and compatible Orpheus checkpoints take up to 16 reference clips. Speech models can generate up to 64 clips at once with one line per clip and a shared reference or individual voice IDs. ZONOS3 also exposes speaker conditioning and speaking rate. LFM3-Omni produces one clip per request. |
 | **Voice chat** | Ask for a spoken reply from [LFM3-Omni or Haru](server.md#spoken-replies-lfm3-omni-haru). Start with a recording. LFM3-Omni also accepts typed questions, images and a visual token budget. For Haru, set a character card, optional voice reference, longest answer and silence cutoff. Both offer sampling controls and [live playback](#listening-while-a-model-generates-speech). Copy the transcript, download a WAV or open the recording in another tool. |
 | **Isolate** | [Separate voice and background](voice-isolation.md) from a recording, listen to each track, and download the two float32 WAVs. Choose an output sample rate or keep the original. Load the model with `mode=streaming` for the realtime checkpoint. |
@@ -138,7 +138,7 @@ before that.
 | **Decisions** | Submit several typed questions with optional images and videos to [Clef-2](clef.md), or ask one choice, score or yes/no question with [JEV or GEV](decisions.md). Choose a strategy for more than 16 options. Image decisions require a compatible vision checkpoint. |
 | **Reports** | Inspect a saved JSON perturbation report in the browser. The file stays on this device. |
 | **Computer use** | Choose a [SkyCUA](skycua.md) model, upload a screenshot and describe a task. Review numbered markers and the proposed actions. Record steps manually to continue with a new screenshot. |
-| **OCR** | Extract [text from images](ocr-nano.md), inspect each detected line and its confidence, and save text or JSON with boxes. Load the model with `layoutnet=1` for Markdown, tables and text with columns. |
+| **OCR** | Extract [text from images](ocr-nano.md), inspect each detected line and its confidence, and save text or JSON with boxes. You can also [run in the background](#media-jobs). Load the model with `layoutnet=1` for Markdown, tables and text with columns. |
 | **Status** | what the server is doing, refreshed every second while shown (`GET /api/web/activity`): the requests running (id, kind, model, what it does: waiting for the model, loading, reading the prompt with its progress, generating, *Step N of M*; time, tokens, tokens per second, the client) and those waiting for their model, each with *Cancel*; the running video jobs; the loaded models (state, device, memory and GPU memory, how they stream from disk: resident weights, the experts cached and their hit rate, predicted experts used, storage reads and waits, the page-cache budget, decode batch sizes and shared prompt restores; when they were loaded) with *Unload* (*Stop and unload* when a request uses one: its requests are cancelled first, after a confirmation) and *Free cache* for a streamed model's cached experts; the server (version, uptime, address, requests served and cancelled), this process (CPU use, memory, peak, GPU memory allocated) and the machine (memory, free memory, memory pressure), the models' memory against the budget; the prompt cache per directory and model (snapshots, tokens, size, last use) with *Clear* per model and *Clear all*; the last 20 requests finished with how they ended |
 | **Cluster** | this server's part in a [cluster](cluster.md): see [The Cluster page](#the-cluster-page) |
 | **API keys** | the [API keys](server.md#api-keys): making one (shown once), the list, revoking; and the [Hugging Face token](server.md#the-hugging-face-token) the server and its cluster download gated repositories with; for an admin (see [The Keys page](#the-keys-page)) |
@@ -441,7 +441,13 @@ in memory and never put it in a link.
 
 ### Reviewing a recording
 
-For an early read, choose **Show text as it arrives**. The server streams
+Select several recordings together in the file picker to process them
+in one request with the same settings. **Recording in batch** switches
+both the player and the result. You can save a transcript or emotion
+scores for one recording, or download the whole batch as JSON in the
+order you sent the files.
+
+For an early read of a single recording, choose **Show text as it arrives**. The server streams
 text as it processes your uploaded recording. GigaAM models with adjustable
 lookahead offer 160, 320 and 640 ms. For a searchable transcript, choose
 **Text with timings** and optionally **Word timings**. Select a timestamp or a
@@ -548,11 +554,11 @@ copies a single block without its fences.
 
 ### Media jobs
 
-In **Depth** (including video and 3D panoramas), **Segment**, **Speak**
-or **Isolate**, choose **Run in background** to keep processing after
-leaving the tool. In Speak this works for individual clips and batches.
-Turn off live playback first. Finished clips wait for you to press Play. You can
-also request a one-time [HTTPS callback](server.md#https-job-callbacks).
+In **Depth** (including video and 3D panoramas), **Segment**, **OCR**,
+**Transcribe**, **Speak** or **Isolate**, choose **Run in background** to
+keep processing after leaving the tool. Speak and Transcribe support
+individual clips and batches. Turn off live playback or streaming text
+first. Finished clips wait for you to press Play. You can also request a one-time [HTTPS callback](server.md#https-job-callbacks).
 Stay on the page to work with the result there or go to **Tools → Media
 jobs**. This tab tracks up to 32 jobs until reload. It checks progress
 while visible.
@@ -565,6 +571,15 @@ jobs](#background-image-jobs) and jobs submitted through the
 links private. You can cancel an active job, save results or open a
 file in another tool. **Refresh job** renews download links while the
 files still exist.
+
+Reopened jobs show OCR text, line confidence and coordinates, speech
+transcripts, translations or emotion scores. You can still search
+timings and save subtitles when available. The original recording or
+image stays in the tool that submitted the job, so playback and line
+overlays are available there. For text and JSON results over 512 KiB,
+the server returns a temporary file. Download it or choose **Open
+result here** to preview up to 8 MiB. Markdown and subtitles stay
+plain text.
 
 The server keeps up to 64 job records. Finished jobs expire after 30
 minutes or on restart. **Forget from tab** clears a local entry.

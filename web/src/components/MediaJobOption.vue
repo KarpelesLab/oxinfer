@@ -6,7 +6,7 @@ import { store } from '../lib/native.js';
 import CopyText from './CopyText.vue';
 import JobCallback from './JobCallback.vue';
 
-const props = defineProps({ endpoint: { type: String, required: true }, model: String, disabled: Boolean });
+const props = defineProps({ endpoint: { type: String, required: true }, model: String, disabled: Boolean, textOutput: Boolean });
 const select = inject('selectPage');
 const { jobs, selected, full, remember, update } = inject('mediaJobs');
 const enabled = ref(false);
@@ -16,7 +16,12 @@ const row = computed(() => jobs.value.find(j => j.id === last.value));
 const ready = computed(() => !enabled.value || (!full.value && !callbackIssue(callback.value)));
 const issue = ref('');
 let deliver;
-watch([enabled, () => props.endpoint, () => props.model], () => { callback.value = null; });
+watch(enabled, () => { callback.value = null; });
+watch([() => props.endpoint, () => props.model], () => {
+  callback.value = null;
+  last.value = '';
+  detach();
+});
 
 // A tool can display the latest result alongside its draft. Detach the
 // receiver when the user changes inputs, keeping the job in Media jobs.
@@ -66,7 +71,7 @@ defineExpose({ enabled, ready, submit, detach });
   <section class="option" aria-label="Background processing">
     <label class="inline"><input type="checkbox" v-model="enabled" :disabled="disabled" /> Run in background</label>
     <template v-if="enabled">
-      <p class="hint">Outputs use temporary files. The job continues after you leave. Copy its ID to reopen it with the same server and key.</p>
+      <p class="hint">{{ textOutput ? 'Large outputs use temporary files.' : 'Outputs use temporary files.' }} The job continues after you leave. Copy its ID to reopen it with the same server and key.</p>
       <JobCallback v-model="callback" :disabled="disabled" />
       <p v-if="full" class="hint">Forget a job in Media jobs before starting another.</p>
     </template>

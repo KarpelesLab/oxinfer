@@ -72,16 +72,20 @@ function download(format) {
     <p v-if="notice" class="error" role="alert">{{ notice }}</p>
     <p v-if="!page.length" class="hint" role="status">No matches.</p>
     <template v-else>
-      <p class="hint">{{ byWord ? 'Select a word' : 'Select a timestamp' }} to play from that point.</p>
+      <p v-if="player" class="hint">{{ byWord ? 'Select a word' : 'Select a timestamp' }} to play from that point.</p>
       <div v-if="byWord" class="words">
-        <button v-for="(w, i) in page" :key="i" type="button" class="link"
-          :aria-current="active === i ? 'time' : null" :title="timeLabel(w.start) + '–' + timeLabel(w.end)"
-          @click="play(w)">{{ w.word }}</button>
+        <template v-for="(w, i) in page" :key="i">
+          <button v-if="player" type="button" class="link"
+            :aria-current="active === i ? 'time' : null" :title="timeLabel(w.start) + '–' + timeLabel(w.end)"
+            @click="play(w)">{{ w.word }}</button>
+          <span v-else :title="timeLabel(w.start) + '–' + timeLabel(w.end)">{{ w.word }}</span>
+        </template>
       </div>
       <ol v-else class="plain">
         <li v-for="(s, i) in page" :key="i" :aria-current="active === i ? 'time' : null">
-          <button type="button" class="link time" :title="'Play until the end from ' + timeLabel(s.start)"
+          <button v-if="player" type="button" class="link time" :title="'Play until the end from ' + timeLabel(s.start)"
             @click="play(s)">{{ timeLabel(s.start) }}</button>
+          <time v-else class="time">{{ timeLabel(s.start) }}</time>
           <span dir="auto">{{ s.text.trim() }}</span>
         </li>
       </ol>

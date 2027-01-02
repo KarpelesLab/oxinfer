@@ -1,4 +1,10 @@
+export const textJobs = {
+  '/v1/ocr': 'Text recognition',
+  '/v1/audio/transcriptions': 'Transcription or emotion',
+  '/v1/audio/translations': 'Speech translation',
+};
 export const labels = {
+  ...textJobs,
   '/v1/images/world': '3D panorama', '/v1/images/segment': 'Segmentation',
   '/v1/images/depth': 'Image depth', '/v1/videos/depth': 'Video depth',
   '/v1/images/edits': 'Image edit', '/v1/images/generations': 'Image generation',

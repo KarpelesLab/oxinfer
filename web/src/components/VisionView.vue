@@ -11,7 +11,7 @@ import { store } from '../lib/native.js';
 import { inspect, visionForm, visionResult } from '../lib/vision.js';
 import ModelPicker from './ModelPicker.vue';
 import DepthResult from './DepthResult.vue';
-import OcrResult from './OcrResult.vue';
+import TextJobResult from './TextJobResult.vue';
 
 const props = defineProps({ kind: { type: String, required: true } });
 const emit = defineEmits(['manage', 'busy']);
@@ -169,8 +169,8 @@ async function run() {
           </label>
           <FileSource :target="kind" :accept="video ? 'video' : 'image'" @pick="file = $event" />
           <p v-if="file?.file_id" class="hint">{{ file.name }}</p>
-          <MediaJobOption v-if="!ocr && store.api.files.enabled" ref="background" :model="model" :disabled="busy" :key="inputType"
-            :endpoint="video ? 'v1/videos/depth' : 'v1/images/depth'" />
+          <MediaJobOption v-if="store.api.files.enabled" ref="background" :text-output="ocr" :model="model" :disabled="busy" :key="inputType"
+            :endpoint="ocr ? 'v1/ocr' : video ? 'v1/videos/depth' : 'v1/images/depth'" />
           <div class="row">
             <button class="primary" type="submit" form="vision-form" :disabled="!model || !file || busy || background?.ready === false || (focal !== '' && focal <= 0)">
               {{ busy ? 'Processing…' : ocr ? 'Read text' : 'Estimate depth' }}
@@ -179,7 +179,7 @@ async function run() {
           </div>
           <p v-if="!model" class="hint">Choose a model such as {{ ocr ? 'llamaindex/OCRia-nano-1' : 'apple/DepthPro2-S' }}.</p>
           <p v-if="error" role="alert" class="error">{{ error }}</p>
-          <OcrResult v-if="result && ocr" :page="result" :image="preview" />
+          <TextJobResult v-if="result && ocr" :data="result" :image="preview" ocr />
           <DepthResult v-else-if="result" :data="result" :format="video ? clip.response_format : 'image'" />
           <video v-else-if="preview && video" :src="preview" controls playsinline />
           <img v-else-if="preview" :src="preview" alt="Selected input" />
