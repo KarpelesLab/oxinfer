@@ -2,7 +2,7 @@
 import ImageTokens, { imageTokenIssue } from './ImageTokens.vue';
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { HttpChat } from '../lib/chat.js';
-import { modelLine, modelsOf, saveBlob, store, whereLine } from '../lib/native.js';
+import { modelLine, modelsOf, saveBlob, serves, store, whereLine } from '../lib/native.js';
 import CopyText from './CopyText.vue';
 import DraftInsert from './DraftInsert.vue';
 import MediaInput from './MediaInput.vue';
@@ -44,7 +44,11 @@ watch(models, list => {
 
 const both = cap => pair.value.every(m => m?.capabilities?.includes(cap) && m.runtime !== 'fermion');
 const canThink = computed(() => both('thinking'));
-const media = computed(() => ['image', 'video', 'audio'].filter(k => both(k + '-input')));
+const media = computed(() => {
+  const kinds = ['image', 'video', 'audio'].filter(k => both(k + '-input'));
+  if (pair.value.every(m => m && serves(m, 'language'))) kinds.push('text');
+  return kinds;
+});
 const kind = computed(() => attachment.value?.type.split('/')[0]);
 const imageTokens = ref('');
 const canBudget = computed(() => kind.value === 'image' && pair.value.every(m => m?.kind === 'chat' && m.runtime !== 'fermion'));

@@ -104,6 +104,21 @@ async function smoke(page, url) {
   await first.selectOption('required');
   await select('Chat model').selectOption('text');
   assert.equal(await first.count(), 0);
+  await button('Attach text…').waitFor();
+  const bytes = Buffer.from('日本語\n<img src="local">');
+  await page.locator('input[type=file]').setInputFiles({ name: 'notes.md', mimeType: 'application/octet-stream', buffer: bytes });
+  await button('Summarize').click();
+  const attached = (await submit()).messages.at(-1);
+  assert.deepEqual(attached.content, [
+    { type: 'file', file: { file_data: 'data:text/plain;base64,' + bytes.toString('base64') } },
+    { type: 'text', text: 'Summarize the attached text.' },
+  ]);
+  await page.getByText('Text file · notes.md').waitFor();
+  assert.equal(await page.locator('.media img, .media video, .media audio').count(), 0);
+  assert.doesNotMatch(await page.locator('main').innerText(), /日本語|data:text\//);
+  await button('Retry').click();
+  await button('Stop').waitFor({ state: 'hidden' });
+  assert.deepEqual(calls.at(-1).messages.at(-1), attached);
   await select('Chat model').selectOption('chat');
   assert.equal(await first.inputValue(), '');
   await page.getByText('Sampling and output').click();

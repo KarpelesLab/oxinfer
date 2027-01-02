@@ -2,7 +2,7 @@
 import ImageTokens, { imageTokenIssue } from './ImageTokens.vue';
 import SettingsPanel from './SettingsPanel.vue';
 import FileSource from './FileSource.vue';
-import { mediaUrl, releaseUrl } from '../lib/files.js';
+import { acceptFiles, mediaUrl, releaseUrl, textFile } from '../lib/files.js';
 // The conversation: transcript, composer, reply settings and the last reply's speed. It drives a
 // chat session (lib/chat.js): the wasm engine of this tab or a model of the native backend. The
 // model section of the side column comes from the parent (slot "model"), and more sections can
@@ -105,11 +105,13 @@ const mediaKinds = computed(() => {
   if (props.fermion) return [];
   if (props.audioChat) return ['audio'];
   if (props.imageChat) return ['image'];
-  return ['image', 'audio', 'video'].filter(kind => !props.capabilities?.length || props.capabilities.includes(kind + '-input'));
+  const kinds = ['image', 'audio', 'video'].filter(kind => !props.capabilities?.length || props.capabilities.includes(kind + '-input'));
+  if (props.native) kinds.push('text');
+  return kinds;
 });
-const accepts = computed(() => mediaKinds.value.map(kind => kind + '/*').join(','));
+const accepts = computed(() => acceptFiles(mediaKinds.value));
 const mediaNames = computed(() => new Intl.ListFormat('en', { type: 'disjunction' }).format(
-  mediaKinds.value.map(kind => ({ image: 'an image', audio: 'a recording', video: 'a video' })[kind]),
+  mediaKinds.value.map(kind => ({ image: 'an image', audio: 'a recording', video: 'a video', text: 'a text file' })[kind]),
 ));
 const replyLimit = computed(() => context.value ? context.value - 1 : 32768);
 const editedSystem = ref(false);
@@ -142,6 +144,7 @@ const starters = computed(() => {
   ];
   const kind = attachments.value[0].kind;
   if (kind === 'audio') return [['Transcribe', 'Transcribe this recording.'], ['Summarize', 'Summarize the main points in this recording.']];
+  if (kind === 'text') return [['Summarize', 'Summarize the attached text.'], ['Review', 'Review the attached text and suggest improvements.']];
   if (kind === 'video') return [['Describe scenes', 'Describe the main events in this video in chronological order.']];
   return [['Describe', 'Describe what you see.'], ['Read text', 'Extract the visible text and preserve the line breaks.']];
 });
@@ -517,14 +520,15 @@ onBeforeUnmount(() => {
 // send, using the transport selected then, under that turn's abort signal.
 function attach(files) {
   attachmentError.value = '';
-  for (const file of files) {
+  for (const input of files) {
+    const file = !input.file_id && mediaKinds.value.includes('text') ? textFile(input) : input;
     const kind = file.type.split('/')[0];
     if (!canAttach.value || !mediaKinds.value.includes(kind)) {
       attachmentError.value = `${file.name} is not supported by ${props.modelName || 'this model'}.`;
     } else if (props.audioChat && attachments.value.length) {
       attachmentError.value = 'Remove the current recording before adding another.';
     } else {
-      attachments.value.push({ file, kind, name: file.name, url: mediaUrl(file) });
+      attachments.value.push({ file, kind, name: file.name, url: kind === 'text' ? '' : mediaUrl(file) });
     }
   }
   composer.value?.focus();
@@ -718,7 +722,8 @@ defineExpose({ newConversation, send, draft, messages, useTools });
                 <template v-for="(a, j) in m.media" :key="j">
                   <img v-if="a.kind === 'image'" :src="a.url" :alt="a.name" />
                   <audio v-else-if="a.kind === 'audio'" :src="a.url" controls></audio>
-                  <video v-else :src="a.url" controls muted></video>
+                  <video v-else-if="a.kind === 'video'" :src="a.url" controls muted></video>
+                  <span v-else class="chip">Text file · <bdi>{{ a.name }}</bdi></span>
                 </template>
               </div>
               <p v-if="m.task" class="hint">{{ tasks[m.task] }}</p>
@@ -812,7 +817,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
             title="Review just this draft without the chat history or settings" @click="openText('responses', draft)">Draft background reply</button>
           <template v-if="canAttach">
             <input ref="fileInput" class="sr-only" type="file" :accept="accepts" :multiple="!audioChat" tabindex="-1" aria-hidden="true" @change="attach($event.target.files); $event.target.value = ''" />
-            <button type="button" class="quiet" :disabled="!session" :title="'Attach ' + mediaKinds.join(', ')" @click="fileInput.click()">Attach…</button>
+            <button type="button" class="quiet" :disabled="!session" :title="'Attach ' + mediaKinds.join(', ')" @click="fileInput.click()">{{ mediaKinds.length === 1 && mediaKinds[0] === 'text' ? 'Attach text…' : 'Attach…' }}</button>
             <FileSource target="chat" :accept="mediaKinds.join(',')" label="Attach temporary file" @pick="attach([$event])" />
           </template>
         </div>

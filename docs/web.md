@@ -118,7 +118,7 @@ before that.
 | View | |
 |---|---|
 | **Models** | this computer (memory, the memory budget, one line per accelerator: the CPU with its SIMD features, each GPU with its memory, unified or not, and whether it runs prefill and decode, or that there is none, and the Neural Engine on Apple systems), the cache's disk (free and total), the models in use with their load state, the downloads, the [catalog](cli.md#what-runs-on-this-machine) grouped by kind (chat, vision-language, images, speech to text, text to speech, embeddings, video) with the download size, the memory of the recommended precision, whether it fits this machine, the accelerator it uses here (`GPU (Metal) prefill + decode`, `GPU (CUDA) prefill, CPU decode`, `CPU`, ...) and its estimated speed, whether it is downloaded and the notes; any other model by its spec; the downloaded models with size, kind, last use, `catalog` / `in use` / `downloading` / `incomplete` marks, *Load…* and *Delete* (after a confirmation; refused while the model is loaded or downloading) |
-| **Chat** | Stream replies, attach images, audio and video, set a system prompt, and enable the browser’s date or sandboxed JavaScript tools. Open *Sampling and output* for top-k, min-p, repetition penalty, seed, stop sequences, reasoning history and structured JSON replies. Select *Inspect token probabilities* for [candidate scores](#token-probabilities). Janus and BAGEL accept text and pictures here and also appear in the Image picker. |
+| **Chat** | Stream replies, attach [text files](#attaching-text-files), images, audio and video, set a system prompt, and enable the browser’s date or sandboxed JavaScript tools. Open *Sampling and output* for top-k, min-p, repetition penalty, seed, stop sequences, reasoning history and structured JSON replies. Select *Inspect token probabilities* for [candidate scores](#token-probabilities). Janus and BAGEL accept text and pictures here and also appear in the Image picker. |
 | **Image** | Generate, edit, inpaint, upscale or make a panorama, depending on the selected model. Follow [progress](server.md#image-progress) through download, load and generation or [run in the background](#background-image-jobs). The result shows dimensions, worker, steps, timing and seed when available. For Stable Diffusion, [mix LoRAs](#stable-diffusion-loras) per request. Choose *Reuse seed* to keep the exact seed for the next run. With [Qwen-Image-Layered](qwen-image.md#serve-qwen-image-layered), separate an input into transparent layers, toggle their visibility, save individual PNGs or use a layer as input. Request up to ten images in a batch. Choose additional references on multi-image editors. Configured Qwen ControlNet and FLUX control pipelines accept control images. *Pipeline settings* includes Stable Diffusion prompt syntax, Qwen transparency, MOSS-Image sampling and Nemotron generation options. |
 | **Transcribe** | Choose [one or more audio or video files](#reviewing-a-recording) or record a 16 kHz WAV in the page. Work here or [run in the background](#media-jobs). Transcribe or, when supported, translate into English. View timed segments. Copy or download plain text, SRT or WebVTT. Options include language, word timings, temperature, beam size and an initial prompt. For [GigaAM Emo](gigaam.md), view the predicted label and probabilities for the whole recording, copy the label or download the scores as JSON. |
 | **Speak** | For [ZONOS3-Small](zonos.md#http-mcp-and-the-web-ui), describe a voice, add reference clips or generate a sound. The model also appears in **Chat** for questions and captions and in **Transcribe** with a translation target. Select a [named voice](server.md#spoken-replies-lfm3-omni-haru) or give a voice reference on supported models. Supply the reference transcript when prompted. Drama and compatible Orpheus checkpoints take up to 16 reference clips. Speech models can generate up to 64 clips at once with one line per clip and a shared reference or individual voice IDs. ZONOS3 also exposes speaker conditioning and speaking rate. LFM3-Omni produces one clip per request. |
@@ -234,6 +234,22 @@ Choose **Suggest title** below the latest reply to send a copy of the
 conversation to the same model with the title task on that reply. This
 request uses up to 48 output tokens. The title stays outside your chat
 history.
+
+### Attaching text files
+
+Use **Attach text…** on a text model or **Attach…** on a multimodal
+model. You can also drop UTF-8 text files into Chat or choose a text
+file from **Tools → Files → Open with…**. Standard language models
+receive each file as text in the order you added it, followed by your
+message. You can summarize a document, review a draft or ask a question
+about a CSV. The page shows filenames in the conversation. The server
+receives the full contents. A temporary file must still be available
+when continuing a chat that references it.
+
+**Compare replies** can use the same text file for both models.
+**Background replies** can count a prompt with files and store it for
+later. Dedicated speech, image and Fermion chat modes have their own
+input requirements.
 
 ### Comparing replies
 
@@ -416,7 +432,8 @@ Speak or Transcribe pauses playback. Audio completed in the background waits
 for you to play it. Dismissing a result here keeps its server file available
 in Files until it expires. Changing the chat model starts a new conversation.
 Reloading the page or signing in again clears the tab's state.
-For a text-only chat, **Count tokens** sends your draft, history and settings
+
+For a chat without attachments, **Count tokens** sends your draft, history and settings
 to the selected model's tokenizer. It can load the model. It shows the prompt
 length and, when the context limit is known, the remaining reply budget.
 You can apply that limit before sending. Editing the draft clears the count.

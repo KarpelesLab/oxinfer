@@ -26,6 +26,21 @@ export function linkExpired(file, now = Date.now()) {
   return !!file.url_expires_at && Number(file.url_expires_at) * 1000 <= now;
 }
 
+// Some browsers omit a MIME type for Markdown and subtitles. Treat a
+// known text extension as plain text only for files chosen on this device.
+const textExtensions = ['.txt', '.md', '.markdown', '.csv', '.tsv', '.srt', '.vtt'];
+export function acceptFiles(types) {
+  return types.flatMap(type => {
+    if (type === 'text') return ['text/plain', 'text/markdown', 'text/csv', ...textExtensions];
+    return type.includes('/') || type.startsWith('.') ? type : type + '/*';
+  }).join(',');
+}
+export function textFile(file) {
+  if (file.type && !['application/octet-stream', 'application/x-subrip'].includes(file.type)) return file;
+  if (!textExtensions.some(ext => file.name.toLowerCase().endsWith(ext))) return file;
+  return new File([file], file.name, { type: 'text/plain', lastModified: file.lastModified });
+}
+
 export function appendMedia(form, key, file, filename) {
   if (file.file_id) form.append(key, validId(file.file_id));
   else if (filename && filename !== file.name) form.append(key, file, filename);

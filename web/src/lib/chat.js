@@ -5,7 +5,7 @@
 //   session.stop()     ends the reply being written
 //   session.reset()    starts a new conversation
 //
-// settings: { images: [{ url, kind: 'image' | 'audio' | 'video', name }], system, think,
+// settings: { images: [{ url, kind: 'image' | 'audio' | 'video' | 'text', name }], system, think,
 //             maxTokens, temperature, topP, noRepeatNgram, tools, toolChoice, task, reminder }
 // hooks:    { onText(text, thinking), onTool(call) -> Promise<result text>, onNextReply(),
 //             onStage(text) }
@@ -151,7 +151,9 @@ export class HttpChat {
     if (!media?.length) return { ...user, content: text };
     const parts = [];
     for (const m of media) {
-      if (m.fileId) {
+      if (m.kind === 'text') {
+        parts.push({ type: 'file', file: m.fileId ? { file_id: m.fileId } : { file_data: m.url } });
+      } else if (m.fileId) {
         const type = { image: 'image_url', video: 'video_url', audio: 'input_audio' }[m.kind];
         parts.push({ type, file_id: m.fileId });
       } else if (m.kind === 'image') parts.push({ type: 'image_url', image_url: { url: m.url } });

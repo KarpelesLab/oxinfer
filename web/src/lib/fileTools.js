@@ -1,6 +1,6 @@
 // Match each concrete input to its picker. One model can offer several
 // destinations for the same file (e.g. chat, editing and a control image).
-import { modelTools, voiceFamily } from './native.js';
+import { modelTools, serves, voiceFamily } from './native.js';
 import { imageFeatures } from './image.js';
 
 export function fileTools(models, type, features = {}) {
@@ -15,10 +15,13 @@ export function fileTools(models, type, features = {}) {
       const add = (target = kind, name = label) => {
         choices.push({ key: target + ':' + model.id, model, kind, target, label: name });
       };
-      if (media === 'text' && kind !== 'responses') continue;
+      if (media === 'text') {
+        if (kind === 'responses' || (kind === 'chat' && serves(model, 'language'))) add();
+        continue;
+      }
       switch (kind) {
         case 'responses':
-          if (media === 'text' || has(media + '-input')) add();
+          if (has(media + '-input')) add();
           break;
         case 'chat':
           if (model.kind === 'speech' ? audio : model.kind === 'image' ? image : has(media + '-input')) add();

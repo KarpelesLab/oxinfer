@@ -224,7 +224,7 @@ async function smoke(page, base) {
   await button('Open with…').click();
   const destinations = page.getByRole('combobox', { name: 'Tool and model' });
   assert.deepEqual(await destinations.locator('option').evaluateAll(rows => rows.map(row => row.value).sort()),
-    ['', 'responses:Gemma-3-demo', 'responses:local']);
+    ['', 'chat:Gemma-3-demo', 'chat:local', 'chat:remote', 'responses:Gemma-3-demo', 'responses:local']);
   await destinations.selectOption('responses:local');
   await button('Open').click();
   await button('Remove report.md').waitFor();

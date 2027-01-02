@@ -153,6 +153,13 @@ async function check(page, url) {
   await button('Replace draft').click();
   assert.equal(await label('Prompt').inputValue(), 'Answer from ' + a);
   assert.equal(requests.length, 8, 'changing views cannot submit the message');
+  await label('Model B').selectOption(b);
+  await label('Shared attachment').setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') });
+  await submit.click();
+  await button('Save comparison JSON').waitFor();
+  assert.equal(requests.length, 10);
+  assert.deepEqual(requests[8].messages.at(-1).content[0], { type: 'file', file: { file_data: 'data:text/plain;base64,aGVsbG8=' } });
+  assert.deepEqual(requests[9].messages.at(-1), requests[8].messages.at(-1));
   assert.deepEqual(errors, []);
 }
 

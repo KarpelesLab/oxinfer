@@ -76,7 +76,7 @@ async function open() {
       <a class="link" :href="file.download_url" :download="file.name" referrerpolicy="no-referrer">Download {{ file.name }}</a>
       <span class="hint" v-if="file.size">{{ fmtBytes(file.size) }}</span>
       <CopyText :text="file.file_id" label="Copy result file ID" caption="Copy file ID" />
-      <OpenWith v-if="store.status?.response_storage && file.type.startsWith('text/')" :file="file" />
+      <OpenWith v-if="file.type.startsWith('text/')" :file="file" />
       <button v-if="loading" type="button" class="link" @click="cancel">Cancel preview</button>
       <button v-else-if="content" type="button" class="link" @click="content = null">Close preview</button>
       <button v-else-if="file.size <= maxPreview" type="button" class="link" @click="open">Open result here</button>

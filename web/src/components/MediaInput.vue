@@ -1,10 +1,12 @@
 <script setup>
 import { computed, ref } from 'vue';
 import FileSource from './FileSource.vue';
+import { acceptFiles, textFile } from '../lib/files.js';
 
 const props = defineProps({ target: String, label: String, accept: String, multiple: Boolean, testid: String });
 const model = defineModel();
 const source = ref(null);
+const types = computed(() => props.accept.split(','));
 const list = computed(() => props.multiple ? model.value || [] : model.value ? [model.value] : []);
 
 function add(files) {
@@ -13,7 +15,8 @@ function add(files) {
 
 function choose(event) {
   if (event.target.files.length) source.value?.cancel();
-  add([...event.target.files]);
+  const files = [...event.target.files];
+  add(types.value.includes('text') ? files.map(textFile) : files);
   event.target.value = '';
 }
 
@@ -25,7 +28,7 @@ function remove(index) {
 <template>
   <div class="media-input">
     <label class="block">{{ label }}
-      <input type="file" :multiple="multiple" :accept="accept.split(',').map(t => t.includes('/') || t.startsWith('.') ? t : t + '/*').join(',')" :data-testid="testid" @change="choose" />
+      <input type="file" :multiple="multiple" :accept="acceptFiles(types)" :data-testid="testid" @change="choose" />
     </label>
     <FileSource ref="source" :target="target" :accept="accept" :label="'Reuse ' + label.toLowerCase()" @pick="add([$event])" />
     <p v-for="(file, index) in list" :key="index" class="hint">
