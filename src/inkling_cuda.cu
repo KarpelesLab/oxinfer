@@ -1902,6 +1902,29 @@ __device__ __forceinline__ void moe_dnt_body(const W& w, const int* ids, const f
     }
 }
 
+#if __CUDA_ARCH__ == 1210 && !defined(GGML_ONLY) && LANE_BLOCKS == 2
+// Keep two blocks resident. The compiler can otherwise spill
+// partial sums for the eight tokens of a group to local memory.
+#define GROUP_DOWN(K) \
+extern "C" __global__ void __launch_bounds__(256, 2) moe_dnt_pair_##K( \
+    W w, const int* ids, const float* mid, float* d, u32 h, u32 mi, u32 k, u32 nt) { \
+    moe_dnt_body<K>(w, ids, mid, d, h, mi, k, nt); \
+}
+#ifdef HAS_6
+GROUP_DOWN(6)
+#endif
+#ifdef HAS_8
+GROUP_DOWN(8)
+#endif
+#ifdef HAS_12
+// The Q4_K gate otherwise uses over half the register file per block.
+extern "C" __global__ void __launch_bounds__(256, 2) moe_gut_pair_12(
+    W w, const int* ids, const float* x, float* mid, u32 n_in, u32 mi, u32 k, u32 xs, u32 inter, float beta, float lbeta, u32 nt) {
+    moe_gut_body<12>(w, ids, x, mid, n_in, mi, k, xs, inter, beta, lbeta, nt);
+}
+#endif
+#endif
+
 // ---- GEMM on the tensor cores (prefill): Y[m][n] = sum_k X[m][k] W[n][k], f16 operands, f32
 // accumulation. A 128-thread block computes 64 rows (tokens) x 64 outputs; per 32-wide K step the
 // weights are dequantized into shared memory as half. Rows come from a tile table (MoE segments:

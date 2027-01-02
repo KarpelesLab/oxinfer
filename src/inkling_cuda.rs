@@ -1810,8 +1810,16 @@ impl Engine {
                     get(&format!("gate_down_t_{k}"))?,
                     get(&format!("mvt_{k}"))?,
                     get(&format!("mvmt_{k}"))?,
-                    get(&format!("moe_gut_{k}"))?,
-                    get(&format!("moe_dnt_{k}"))?,
+                    if be.is_gb10() && lanes == 2 && k == 12 {
+                        get("moe_gut_pair_12").or_else(|_| get("moe_gut_12"))?
+                    } else {
+                        get(&format!("moe_gut_{k}"))?
+                    },
+                    if be.is_gb10() && lanes == 2 && matches!(k, 6 | 8) {
+                        get(&format!("moe_dnt_pair_{k}")).or_else(|_| get(&format!("moe_dnt_{k}")))?
+                    } else {
+                        get(&format!("moe_dnt_{k}"))?
+                    },
                     if be.is_gb10() && matches!(k, 6 | 8 | 12) {
                         get(&format!("gemmi_group_{k}")).unwrap_or(std::ptr::null_mut())
                     } else {
@@ -5507,12 +5515,19 @@ mod tests {
         // (A lane per block: rows of 8 and 40 blocks, so four row groups a warp of the gate / up
         // kernel and four experts starting 8 blocks apart in the down kernel, and the reverse.)
         for (lanes, h, mi) in [(0usize, 256usize, 256usize), (2, 256, 1280), (4, 1280, 256)] {
-            moe_matches(be, lanes, h, mi);
+            moe_matches(be, lanes, h, mi, GgmlType::Q4_K);
+        }
+        if be.is_gb10() {
+            // Both down projections used by the two-block launch
+            // with the 36-block expert rows of Inkling-2-Mini.
+            for kind in [GgmlType::Q5_0, GgmlType::Q8_0] {
+                moe_matches(be, 2, 256, 1152, kind);
+            }
         }
     }
 
-    fn moe_matches(be: &CudaBackend, lanes: usize, h: usize, mi: usize) {
-        let mut e = split(Engine::bare_with(be, &[0, 8, 12], lanes).unwrap());
+    fn moe_matches(be: &CudaBackend, lanes: usize, h: usize, mi: usize, down_kind: GgmlType) {
+        let mut e = split(Engine::bare_with(be, &[0, 6, 8, 12], lanes).unwrap());
         let (ne, k) = (16usize, 4usize);
         (e.h, e.mi, e.ne, e.k_top, e.route_scale, e.beta, e.lbeta) = (h, mi, ne, k, 2.5, 0.8, 1.5);
         let mut seed = 11u64;
@@ -5536,8 +5551,13 @@ mod tests {
         let bias = rnds(ne, &mut seed, 0.05);
         let r_dw = e.up_f32(&router, ne, h, &kf).unwrap();
         let b_dev = e.upf(&bias).unwrap();
-        let gus: Vec<Lin> = (0..ne).map(|_| gguf(GgmlType::Q8_0, 2 * mi, h, &mut seed)).collect();
-        let mut dns: Vec<Lin> = (0..ne).map(|_| gguf(GgmlType::Q4_K, h, mi, &mut seed)).collect();
+        let gate_kind = if down_kind == GgmlType::Q5_0 {
+            GgmlType::Q4_K
+        } else {
+            GgmlType::Q8_0
+        };
+        let gus: Vec<Lin> = (0..ne).map(|_| gguf(gate_kind, 2 * mi, h, &mut seed)).collect();
+        let mut dns: Vec<Lin> = (0..ne).map(|_| gguf(down_kind, h, mi, &mut seed)).collect();
         for (i, l) in dns.iter_mut().enumerate() {
             if let Weight::Gguf(m) = &mut l.w {
                 m.set_factor(0.5 + 0.1 * i as f32).unwrap();
