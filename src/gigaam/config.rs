@@ -242,7 +242,7 @@ pub(crate) fn cdn_name(source: &str) -> Option<&str> {
     source.strip_prefix("gigaam:").filter(|n| CDN_MODELS.contains(n))
 }
 
-/// The VAD is a helper, not an inference checkpoint.
+/// The tasks handled by the ASR loader. The VAD has a separate loader.
 pub(crate) fn cdn_kind(name: &str) -> Option<super::Kind> {
     match name {
         "vad" => None,
@@ -270,6 +270,12 @@ fn cdn_tokenizers(name: &str) -> Vec<String> {
 pub(crate) fn cdn_ready(dir: &Path, name: &str) -> bool {
     let present = |file: &str| dir.join(file).metadata().is_ok_and(|m| m.is_file() && m.len() != 0);
     let ckpt = format!("{name}.ckpt");
+    if name == "vad" {
+        return dir
+            .join(&ckpt)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == super::vad::CDN_BYTES);
+    }
     cdn_kind(name).is_some()
         && present(&ckpt)
         && cdn_tokenizers(name).iter().all(|t| present(t))
@@ -297,6 +303,7 @@ pub fn fetch_cdn(name: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     // refused when it does not match twice; a cached one is checked once, then recorded).
     let (label, url) = (format!("gigaam:{name}"), format!("{CDN}/{ckpt}"));
     match cdn_md5(name) {
+        _ if name == "vad" => crate::hf::fetch_release(super::vad::CDN_ID, cache_dir)?.join(&ckpt),
         Some(md5) => crate::hf::fetch_url_md5(&label, &dir, &ckpt, &url, md5)?,
         None => crate::hf::fetch_url(&label, &dir, &ckpt, &url)?,
     };

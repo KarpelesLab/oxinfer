@@ -21,6 +21,9 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::path::Path;
 
+/// Standalone speech detector distributed by GigaAM.
+pub const CDN_ID: &str = "gigaam:vad";
+pub(crate) const CDN_BYTES: u64 = 5_417_979;
 /// The repository whose `vad.safetensors` the long-form transcription uses.
 pub const VAD_REPO: &str = "ai-sage/GigaAM-v4";
 /// Its files.

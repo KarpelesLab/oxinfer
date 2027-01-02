@@ -2362,7 +2362,7 @@ pub fn cached_models(dir: &Path) -> Vec<String> {
 pub fn fetch(sig: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     let name = file_name(sig).with_context(|| format!("{sig}: not a released Hybrid Transformer Demucs checkpoint"))?;
     #[cfg(feature = "hf")]
-    let dir = crate::hf::fetch_demucs(sig, cache_dir)?;
+    let dir = crate::hf::fetch_release(sig, cache_dir)?;
     #[cfg(not(feature = "hf"))]
     let dir = {
         let dir = crate::model_cache::root(cache_dir).join(CACHE_FOLDER);
@@ -2423,7 +2423,7 @@ pub fn resolve(spec: &str, cache_dir: Option<&Path>) -> Result<(String, Vec<Path
     };
     #[cfg(feature = "hf")]
     let files = {
-        let dir = crate::hf::fetch_demucs(spec, cache_dir)?;
+        let dir = crate::hf::fetch_release(spec, cache_dir)?;
         bag.models.iter().map(|m| dir.join(file_name(m).unwrap())).collect()
     };
     #[cfg(not(feature = "hf"))]

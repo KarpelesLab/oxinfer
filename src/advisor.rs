@@ -75,7 +75,9 @@ impl Kind {
             "speech" | "speech-to-text" | "stt" | "whisper" => Kind::Speech,
             "tts" | "text-to-speech" => Kind::Tts,
             "video" | "videos" => Kind::Video,
-            "audio" | "isolation" | "voice-isolation" | "separation" | "source-separation" => Kind::Audio,
+            "audio" | "isolation" | "voice-isolation" | "separation" | "source-separation" | "vad" | "voice-activity-detection" => {
+                Kind::Audio
+            }
             "depth" | "depth-estimation" => Kind::Depth,
             "segmentation" | "segment" => Kind::Segmentation,
             "ocr" => Kind::Ocr,
@@ -116,6 +118,8 @@ pub enum Format {
     SkyCua,
     /// Half-precision Demucs checkpoint expanded to float32 at load.
     Demucs,
+    /// GigaAM voice activity detector in the publisher's checkpoint format.
+    GigaAmVad,
 }
 
 impl Format {
@@ -150,6 +154,7 @@ impl Format {
             Format::GroovaMusic => "groovamusic",
             Format::SkyCua => "skycua",
             Format::Demucs => "demucs-fp16",
+            Format::GigaAmVad => "gigaam-vad",
         }
     }
     /// The GGUF block type timed for this format.
@@ -168,7 +173,14 @@ impl Format {
             Format::Bf16 => 4,
             Format::Q8 | Format::GgufQ8 => 3,
             Format::Q4 | Format::GgufQ4K | Format::GgufQ4 => 2,
-            Format::GgufLow | Format::W3A8 | Format::W4A8 | Format::Fermion | Format::GroovaMusic | Format::SkyCua | Format::Demucs => 1,
+            Format::GgufLow
+            | Format::W3A8
+            | Format::W4A8
+            | Format::Fermion
+            | Format::GroovaMusic
+            | Format::SkyCua
+            | Format::Demucs
+            | Format::GigaAmVad => 1,
         }
     }
 }
@@ -252,10 +264,12 @@ pub enum Cap {
     TextToAudio,
     /// Split a recording into instrument and vocal stems.
     SourceSeparation,
+    /// Timestamp speech regions and split recordings into transcribable clips.
+    VoiceActivityDetection,
 }
 
 impl Cap {
-    pub const ALL: [Cap; 34] = [
+    pub const ALL: [Cap; 35] = [
         Cap::Text,
         Cap::ImageInput,
         Cap::VideoInput,
@@ -290,6 +304,7 @@ impl Cap {
         Cap::Choice,
         Cap::TextToAudio,
         Cap::SourceSeparation,
+        Cap::VoiceActivityDetection,
     ];
     pub fn as_str(self) -> &'static str {
         match self {
@@ -327,6 +342,7 @@ impl Cap {
             Cap::Choice => "choice",
             Cap::TextToAudio => "text-to-audio",
             Cap::SourceSeparation => "source-separation",
+            Cap::VoiceActivityDetection => "voice-activity-detection",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -1743,6 +1759,10 @@ pub const CATALOG: &[Model] = &[
         .family("GroovaMusic")
         .fixed(Format::GroovaMusic, "Producer + MSVAE")
         .note("Style prompt and structured lyrics to 48 kHz stereo WAV. Local CUDA research CLI only (`oxinfer music --help`). Requires the upstream runtime. Noncommercial academic research only. Production and hosted generation for others are prohibited."),
+    Model::new(crate::gigaam::vad::CDN_ID,Kind::Audio,0.00135,0.005_417_979,&[AudioInput,VoiceActivityDetection])
+        .family("GigaAM VAD")
+        .fixed(Format::GigaAmVad,"VAD · 40 ms")
+        .note("Find speech in audio. Return timestamped regions, probabilities or short 16 kHz WAV clips for transcription."),
     Model::new("htdemucs", Kind::Audio, 0.042, 0.084_141_911, &[AudioInput, SourceSeparation])
         .family("Demucs")
         .fixed(Format::Demucs, "FP16 · 4 stems")
@@ -2527,6 +2547,9 @@ fn speed(token_gb: f64, rate: f64, layers: u16, layer_ms: f64) -> Option<f64> {
 
 /// The repo folder of the cache (`org--name`), for a `repo` or `repo:FILE` spec.
 fn cache_folder(repo: &str) -> String {
+    if repo == crate::gigaam::vad::CDN_ID {
+        return "gigaam--vad".into();
+    }
     if crate::demucs::is_model_name(repo) {
         return crate::demucs::CACHE_FOLDER.into();
     }
@@ -2544,7 +2567,10 @@ impl Row {
     fn with_files(m: &'static Model, hw: &Hardware, files: &mut crate::model_cache::QuantFiles) -> Row {
         let dir = hw.cache_dir.join(cache_folder(m.repo));
         let mut checkpoint_bytes = None;
-        let on_disk = if m.can(Cap::SourceSeparation) {
+        let on_disk = if m.repo == crate::gigaam::vad::CDN_ID {
+            checkpoint_bytes = crate::gigaam::config::cdn_ready(&dir, "vad").then_some(crate::gigaam::vad::CDN_BYTES);
+            checkpoint_bytes.is_some()
+        } else if m.can(Cap::SourceSeparation) {
             checkpoint_bytes = crate::demucs::cached_bytes(&dir, m.repo);
             checkpoint_bytes.is_some()
         } else if m.repo == crate::groova::REPO {
@@ -2580,8 +2606,9 @@ impl Row {
                     .and_then(|g| crate::ajax::packed_cost(m.repo, Some(&g.name)))
                     .unwrap_or((memory_gb, token_gb));
                 let in_ram = hw.memory_budget_gb().is_none_or(|b| memory_gb <= b);
-                let needs_ram = (m.repo == crate::glimmer::ora::REPO || format == Format::Demucs) && !in_ram;
-                if format == Format::Demucs && in_ram {
+                let audio_checkpoint = matches!(format, Format::Demucs | Format::GigaAmVad);
+                let needs_ram = (m.repo == crate::glimmer::ora::REPO || audio_checkpoint) && !in_ram;
+                if audio_checkpoint && in_ram {
                     return Variant {
                         accel: accel_of(m, &label, format, memory_gb, false, hw),
                         label,
@@ -4631,7 +4658,7 @@ mod tests {
                     Kind::Speech => has(Cap::SpeechToText),
                     Kind::Tts => has(Cap::TextToSpeech) || has(Cap::SpeechToSpeech),
                     Kind::Video => has(Cap::TextToVideo) || has(Cap::ImageToVideo),
-                    Kind::Audio => has(Cap::VoiceIsolation) || has(Cap::SourceSeparation),
+                    Kind::Audio => has(Cap::VoiceIsolation) || has(Cap::SourceSeparation) || has(Cap::VoiceActivityDetection),
                     Kind::Music => has(Cap::TextToMusic),
                     Kind::ComputerUse => has(Cap::ComputerUse) && has(Cap::ImageInput),
                     Kind::Depth => has(Cap::DepthEstimation),

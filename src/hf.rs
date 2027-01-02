@@ -168,7 +168,7 @@ pub fn resolve_for(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral
         bail!("{QWEN_IMAGE_35}");
     }
     if crate::demucs::is_model_name(spec) {
-        return fetch_demucs(spec, cache_dir);
+        return fetch_release(spec, cache_dir);
     }
     // A GigaAM checkpoint of Sber's CDN by the reference's name (`gigaam:v2_rnnt`).
     if let Some(name) = spec.strip_prefix("gigaam:") {
@@ -1101,9 +1101,19 @@ pub(crate) fn setup_plan(spec: &str, cache_dir: Option<&Path>) -> Result<SetupPl
     })
 }
 
-// The six Demucs checkpoints share one cache directory. A plan names
+// Fixed CDN releases. The six Demucs checkpoints share one directory. A plan names
 // just the files in the selected bag, even if the directory already exists.
-fn demucs_plan<T>(spec: &str, cache_dir: Option<&Path>, f: &Planned<'_, T>) -> Result<T> {
+fn release_plan<T>(spec: &str, cache_dir: Option<&Path>, f: &Planned<'_, T>) -> Result<T> {
+    if spec == crate::gigaam::vad::CDN_ID {
+        let dir = cache_dir.map_or_else(cache_root, Path::to_path_buf).join("gigaam--vad");
+        let name = String::from("vad.ckpt");
+        let url = format!("{}/{name}", crate::gigaam::config::CDN);
+        let hash = "b0673c0184bc30c4839e6e878d1a9d70c86fa538a29e55b24c382ddcb9afb2bf";
+        let sum = Sum::Sha256(sha256_of_hex(hash).context("invalid GigaAM VAD hash")?);
+        let src = Source::Url(url, Some(Check::Sum(sum)));
+        let list = Listing::from([(name.clone(), (Some(crate::gigaam::vad::CDN_BYTES), src))]);
+        return f(spec, &dir, &list, vec![name]);
+    }
     use crate::demucs;
     let dir = cache_dir.map_or_else(cache_root, Path::to_path_buf).join(demucs::CACHE_FOLDER);
     let members = demucs::named_bag(spec).map_or_else(|| vec![spec.to_owned()], |b| b.models);
@@ -1120,8 +1130,8 @@ fn demucs_plan<T>(spec: &str, cache_dir: Option<&Path>, f: &Planned<'_, T>) -> R
     f(spec, &dir, &list, names)
 }
 
-pub(crate) fn fetch_demucs(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
-    demucs_plan(spec, cache_dir, &|repo, dir, list, names| {
+pub(crate) fn fetch_release(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
+    release_plan(spec, cache_dir, &|repo, dir, list, names| {
         for (i, name) in names.iter().enumerate() {
             let (size, src) = &list[name];
             let path = dir.join(name);
@@ -1166,8 +1176,8 @@ fn with_planned<T>(spec: &str, cache_dir: Option<&Path>, choose: Option<fn(Vec<G
     if Path::new(spec).exists() {
         bail!("{spec}: a local path, nothing to fetch");
     }
-    if crate::demucs::is_model_name(spec) {
-        return demucs_plan(spec, cache_dir, f);
+    if spec == crate::gigaam::vad::CDN_ID || crate::demucs::is_model_name(spec) {
+        return release_plan(spec, cache_dir, f);
     }
     if let Some(pipeline) = bundle(spec) {
         return pipeline.with_files(&repo_dir(spec, cache_dir), f);
