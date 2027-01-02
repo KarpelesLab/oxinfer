@@ -214,6 +214,53 @@ function nativeOptions(media, captioning) {
   return options;
 }
 
+function replySettings(options) {
+  return {
+    options, system: options?.caption ? '' : systemText.value.trim(),
+    think: thinkingOn.value, maxTokens: maxTokens.value, temperature: temperature.value, topP: topP.value,
+    textHistory: props.audioChat, noRepeatNgram: fullSampling.value ? noRepeatNgram.value : 0,
+    tools: props.toolsAvailable && !restrictedChat.value && useTools.value,
+  };
+}
+
+// Counting is explicit. Do not read an attachment or send a draft while
+// the user types. The tokenizer accepts only text-only chat histories.
+const countAvailable = computed(() => props.native && props.ready && fullSampling.value && !generating.value &&
+  !edit.value && !attachments.value.length && !messages.value.some(m => m.media?.length));
+const counting = ref(false);
+const counted = ref(null);
+const countError = ref('');
+const remaining = computed(() => counted.value?.max_model_len ? counted.value.max_model_len - counted.value.count : null);
+let countRequest;
+function resetCount() {
+  countRequest?.abort();
+  countRequest = null;
+  counted.value = null;
+  countError.value = '';
+  counting.value = false;
+}
+watch([() => props.session, countAvailable, draft, systemText, thinkingOn, effort, budget, history, useTools,
+  () => props.toolsAvailable, maxTokens, format, schema, () => messages.value.length], resetCount);
+onDeactivated(resetCount);
+onBeforeUnmount(resetCount);
+
+async function checkContext() {
+  if (!countAvailable.value || !draft.value.trim() || counting.value) return;
+  resetCount();
+  counting.value = true;
+  countRequest = new AbortController();
+  const { signal } = countRequest;
+  try {
+    const settings = replySettings(nativeOptions([], false));
+    const { count, max_model_len } = await props.session.count(draft.value.trim(), settings, signal);
+    if (!signal.aborted) counted.value = { count, max_model_len };
+  } catch (e) {
+    if (!signal.aborted) countError.value = e.message;
+  } finally {
+    if (!signal.aborted) counting.value = false;
+  }
+}
+
 async function send() {
   if (!canSend.value || edit.value) return;
   await submit(draft.value.trim());
@@ -256,12 +303,7 @@ async function submit(text, index = null) {
   try {
     const st = await session.send(
       text,
-      {
-        options, from, images: media, detail: useDetail, system: options?.caption ? '' : systemText.value.trim(),
-        think: thinkingOn.value, maxTokens: maxTokens.value, temperature: temperature.value, topP: topP.value,
-        textHistory: props.audioChat, noRepeatNgram: fullSampling.value ? noRepeatNgram.value : 0,
-        tools: props.toolsAvailable && !restrictedChat.value && useTools.value,
-      },
+      { ...replySettings(options), from, images: media, detail: useDetail },
       {
         onText(t, thinking) {
           if (!current()) return;
@@ -601,12 +643,25 @@ defineExpose({ newConversation, send, draft, messages, useTools });
           <button v-if="generating" type="button" class="primary" @click="stop">Stop</button>
           <button v-else type="submit" class="primary" :disabled="!canSend || !!edit">Send</button>
           <button type="button" class="quiet" :disabled="generating || !messages.length" @click="newConversation">New conversation</button>
+          <button v-if="countAvailable && draft.trim()" type="button" class="link"
+            title="Send the draft and history to the tokenizer. This may load the model."
+            @click="counting ? resetCount() : checkContext()">{{ counting ? 'Cancel count' : 'Count tokens' }}</button>
           <template v-if="canAttach">
             <input ref="fileInput" class="sr-only" type="file" :accept="accepts" :multiple="!audioChat" tabindex="-1" aria-hidden="true" @change="attach($event.target.files); $event.target.value = ''" />
             <button type="button" class="quiet" :disabled="!session" :title="'Attach ' + mediaKinds.join(', ')" @click="fileInput.click()">Attach…</button>
             <FileSource target="chat" :accept="mediaKinds.join(',')" label="Attach temporary file" @pick="attach([$event])" />
           </template>
         </div>
+        <div v-if="counted" class="context-count" role="status">
+          <meter v-if="remaining != null" aria-label="Context used by prompt" :max="counted.max_model_len" :value="counted.count"></meter>
+          <span>{{ counted.count.toLocaleString() }} prompt tokens<template v-if="remaining != null"> of {{ counted.max_model_len.toLocaleString() }}</template></span>
+          <span v-if="remaining != null && remaining <= 0" class="error">Shorten the conversation to leave room for a reply.</span>
+          <span v-else-if="remaining != null">
+            {{ remaining.toLocaleString() }} available for the reply.
+            <button v-if="maxTokens > remaining" type="button" class="link" @click="maxTokens = remaining">Limit reply to {{ remaining }}</button>
+          </span>
+        </div>
+        <p v-if="countError" class="error" role="alert">{{ countError }}</p>
       </form>
     </section>
   </main>
@@ -625,6 +680,8 @@ defineExpose({ newConversation, send, draft, messages, useTools });
 .turn-header .who { margin-right: auto; overflow-wrap: anywhere; }
 .metrics { margin: .6rem 0 0; color: var(--muted); font-size: .82rem; font-variant-numeric: tabular-nums; }
 .composer { position: relative; }
+.context-count { display: flex; flex-wrap: wrap; align-items: center; gap: 0.2rem 0.8rem; font-size: 0.88rem; }
+.context-count meter { width: 6rem; max-width: 100%; }
 .jump { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(100% + .5rem); border-radius: 2rem; background: var(--surface); }
 
 .media {

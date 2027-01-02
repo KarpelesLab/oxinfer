@@ -119,6 +119,27 @@ export class HttpChat {
     return { role: 'user', content: parts, ...(detail ? { pan_and_scan: true } : {}) };
   }
 
+  // Use the same history, generation prompt, thinking options and tools
+  // when checking the context as when sending the next turn.
+  request(s, previous, turn) {
+    return {
+      model: this.model,
+      messages: [...(s.system ? [{ role: 'system', content: s.system }] : []), ...(s.options?.caption ? [] : previous), ...turn],
+      max_tokens: s.maxTokens,
+      temperature: s.temperature,
+      top_p: s.topP,
+      ...(s.noRepeatNgram > 0 ? { no_repeat_ngram_size: s.noRepeatNgram } : {}),
+      reasoning_effort: s.think ? 'medium' : 'none',
+      ...s.options,
+      tools: s.tools ? TOOL_SPECS.map(t => ({ type: 'function', function: t })) : undefined,
+    };
+  }
+
+  count(text, settings, signal) {
+    const body = this.request(settings, this.messages, [this.userMessage(text)]);
+    return this.api.post('v1/tokenize', { ...body, count_only: true }, { signal });
+  }
+
   // A turn can expand into several tool calls, or be a stand-alone caption
   // that doesn't contribute to history. Track the HTTP boundary separately
   // from the visible transcript. Editing only replaces history on success.
@@ -132,7 +153,6 @@ export class HttpChat {
     const previous = this.messages.slice(0, start);
     this.stopped = false;
     const turn = [];
-    const tools = s.tools ? TOOL_SPECS.map((t) => ({ type: 'function', function: t })) : undefined;
     let promptTokens = 0;
     let tokens = 0;
     let usageTokens = 0;
@@ -158,23 +178,12 @@ export class HttpChat {
       }
       turn.push(this.userMessage(text, media, s.detail));
       for (let round = 0; !this.stopped; round++) {
-        const messages = [...(s.system ? [{ role: 'system', content: s.system }] : []), ...(s.options?.caption ? [] : previous), ...turn];
         content = '';
         reasoning = '';
         pending = true;
         this.ctl = new AbortController();
         const r = await this.api.chatStream(
-          {
-            model: this.model,
-            messages,
-            max_tokens: s.maxTokens,
-            temperature: s.temperature,
-            top_p: s.topP,
-            ...(s.noRepeatNgram > 0 ? { no_repeat_ngram_size: s.noRepeatNgram } : {}),
-            reasoning_effort: s.think ? 'medium' : 'none',
-            ...s.options,
-            tools,
-          },
+          this.request(s, previous, turn),
           {
             progress: (p) => hooks.onStage?.(fmtStage(p)),
             delta: (d) => {

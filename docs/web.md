@@ -147,6 +147,11 @@ Speak or Transcribe pauses playback. Audio completed in the background waits
 for you to play it. Dismissing a result here keeps its server file available
 in Files until it expires. Changing the chat model starts a new conversation.
 Reloading the page or signing in again clears the tab's state.
+For a text-only chat, **Count tokens** sends your draft, history and settings
+to the selected model's tokenizer. It can load the model. It shows the prompt
+length and, when the context limit is known, the remaining reply budget.
+You can apply that limit before sending. Editing the draft clears the count.
+
 Use **Retry** to rerun the latest prompt or **Edit** to resend an earlier message
 with its original media. A successful edit replaces subsequent turns. An unsent
 draft stays in the composer. Each reply shows the time to the first token and

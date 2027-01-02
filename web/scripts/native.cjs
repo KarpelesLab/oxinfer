@@ -142,7 +142,9 @@ async function smoke(page, url) {
       case '/v1/videos':
         videos.push(body);
         return send({ id: video, model: body.get('model'), status: 'completed', has_audio: false, variants: { video: true } });
-      case '/v1/tokenize': return send({ tokens: [1, 12], token_strs: ['Test', '.'], count: 2, max_model_len: 4096 });
+      case '/v1/tokenize':
+        if (body.count_only) return send({ count: 128, max_model_len: 400 });
+        return send({ tokens: [1, 12], token_strs: ['Test', '.'], count: 2, max_model_len: 4096 });
       case '/v1/detokenize': return send({ content: 'Test.' });
       case '/v1/completions': return send({ choices: [{ index: 0, text: 'Filled', finish_reason: 'stop' }], usage: { prompt_tokens: 4, completion_tokens: 2 } });
       default: errors.push('unexpected ' + pathname); return send({});
@@ -231,6 +233,8 @@ async function smoke(page, url) {
   await button('Send').click();
   await button('Stop').waitFor({ state: 'hidden' });
   const chat = requests['/v1/chat/completions'];
+  await label('Message').fill('New text');
+  assert.equal(await button('Count tokens').count(), 0, 'the history includes media');
   assert.equal(chat.model, 'janus');
   assert.deepEqual(chat.messages.at(-1).content[0], { type: 'image_url', file_id: 'file-1' });
   assert.equal(chat.top_k, 7);
@@ -275,6 +279,13 @@ async function smoke(page, url) {
   await select('Chat model', 'judge');
   await page.getByLabel('Reply format').selectOption('json_schema');
   await label('Message').fill('Classify.');
+  await button('Count tokens').click();
+  await page.getByText('128 prompt tokens of 400').waitFor();
+  const { count_only, ...countBody } = requests['/v1/tokenize'];
+  assert.equal(count_only, true);
+  assert.equal(countBody.messages.at(-1).content, 'Classify.');
+  await button('Limit reply to 272').click();
+  assert.equal(await page.getByLabel('Longest reply').inputValue(), '272');
   await button('Send').click();
   await button('Stop').waitFor({ state: 'hidden' });
   assert.equal(requests['/v1/chat/completions'].response_format.type, 'json_schema');
@@ -282,7 +293,13 @@ async function smoke(page, url) {
   // Transfer only editable text, even across a lazy view. A transfer must
   // neither send a prompt nor overwrite a draft without an explicit choice.
   const original = requests['/v1/chat/completions'];
+  assert.deepEqual(original, { ...countBody, max_tokens: 272, stream: true, stream_options: { include_usage: true, progress: true } });
+  await label('Message').fill('Test context');
+  await button('Count tokens').click();
+  await page.getByText('128 prompt tokens of 400').waitFor();
+  assert.equal(requests['/v1/tokenize'].messages.at(-2).content, 'Answer.');
   await label('Message').fill('Keep this');
+  assert.equal(await page.locator('.context-count').count(), 0);
   await button('Use in speech').click();
   assert.equal(await label('Text to say').inputValue(), 'Answer.');
   assert.equal(requests['/v1/audio/speech'], undefined);
