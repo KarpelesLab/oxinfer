@@ -191,10 +191,11 @@ the CPU. Set `OXINFER_SAM_ATTN_GPU=0` to run the global blocks on the CPU too.
 When the backend can run the entire decoder, the default path now groups the
 prompt into chunks of up to 1,152 tokens and runs each reply step on the GPU.
 This includes attention, expert routing, the shared and routed experts and the
-output projection. Compatible greedy and sampled requests can keep the next
-token selection and embedding lookup on the device. A repetition filter that
-needs host logits still gets them. The host keeps a copy of the KV cache, so an
-unsupported operation can fall back to the layer-by-layer path.
+output projection. Metal and CUDA can choose greedy tokens and look up the next
+embedding on the device. CUDA can also do this for compatible sampling settings.
+On Metal, sampling uses host logits, as do repetition filters that need them.
+The host keeps a copy of the KV cache, so an unsupported operation can fall
+back to the layer-by-layer path.
 
 - `OXINFER_PREFILL_TOKENS=512` reduces the prompt workspace. Values from 32 to
   1,152 set the chunk size.
