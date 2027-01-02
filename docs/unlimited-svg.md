@@ -144,12 +144,15 @@ pictures are recognisably the inputs (the shapes, their colors and places; the c
 its four labels as `<text>`; in the landscape the trees are redrawn approximately, not one for
 one). No measure of fidelity was computed.
 
-With a GPU active (`--device cuda`) the replies for the three opaque pictures are the same
-documents, byte for byte.
+The original layer-by-layer CUDA path produced the same three documents for the opaque
+pictures, byte for byte.
 
 ## Speed and memory
 
-On a Threadripper 9970X (32 threads used) with an RTX 5080, bf16 weights:
+### Earlier measurements
+
+These timings predate whole-step GPU decoding. The host was a Threadripper 9970X
+(32 threads used) with an RTX 5080 and bf16 weights.
 
 | | `--device cpu` | `--device cuda` |
 |---|---|---|
@@ -174,43 +177,72 @@ difference 1e-5); see [Performance](performance.md#vision-encoders-on-an-x86-64-
 memory above was measured before that change; the GPU's memory use was not measured (the card
 was shared with other jobs during these runs).
 
-**On Metal** (M3 Ultra, December 9; the 512 x 512 picture of flat shapes, 1057 image tokens,
-174 tokens of reply): the SAM's four global-attention blocks (16384 tokens, 12 heads of 64) ran
-on the CPU kernel beside the GPU's linear layers, 0.37 s a block. They now run on the GPU
-(`Backend::sam_attention`, Metal's `sam_relpos` + `sam_attn64`: per head, a kernel writes each
-query's relative-position terms against the grid's rows and columns, `[n, 128 + 128]`, then a
-flash attention of f32 SIMD-group matrices adds them to the scaled scores as it streams the keys;
-`OXINFER_SAM_ATTN_GPU=0` keeps the CPU). Within 2e-4 of the whole-score-matrix path
-(`sam_attention_metal_matches`); the same SVG, byte for byte. Three runs alternated: image
-encoder 2.59-2.69 -> 1.43-1.44 s, the whole run 5.62-6.80 -> 4.42-4.47 s (prompt 2752-2764 ->
-3005-3114 tok/s, reply 109-110 tok/s). The windows' attention (0.012 s) stays on the CPU.
+The M3 Ultra got its first encoder speedup on December 9. The four global-attention
+blocks of SAM use Metal's `sam_relpos` and `sam_attn64`. Each head precomputes
+query terms for the rows and columns of the grid, then adds them to scores while
+streaming the keys through flash attention. The result was within 2e-4 of the
+whole-score-matrix path (`sam_attention_metal_matches`). The 512 × 512 test
+picture of flat shapes produced the same 174-token SVG in three alternating
+runs. Encoding fell from 2.59–2.69 s to 1.43–1.44 s. The small windows still use
+the CPU. Set `OXINFER_SAM_ATTN_GPU=0` to run the global blocks on the CPU too.
 
-## Not done, not verified
+### GPU prompt and decoding
 
-- **The checkpoint's code as the reference**: see above. Nothing was compared with a run of
-  Baidu's `infer()` or of the vLLM recipe.
-- **Quality**: the synthetic pictures above (flat shapes, a bar chart with text, a landscape of
-  about 120 shapes) and nothing else. No photo, no scan, no dense diagram; no reply longer than 2619
-  tokens (a context of 3679), though the model card speaks of replies past 10000 tokens.
-  Sampling (`--temp`) was not tried.
-- **Speed**: only the encoder's attention was reworked (above; on Metal the global blocks run on
-  the GPU). The rest of the encoder and the per-token
-  attention run on the CPU even with a GPU active (the encoder's linear layers go to the GPU and
-  are no faster there).
-  Decoding slows as the reply grows (every token reads all the earlier ones).
-- **Other view sizes**: the model's code can run smaller views and tiles (DeepSeek-OCR's modes);
-  the model card uses 2048 pixels without tiles, and that is the only mode here.
-- **Inputs**: PNG files only were compared. JPEG files are decoded as libjpeg does, to Pillow's
-  pixels ([measured](deepseek-v4.md#image-input) on 47 files), but none was run through this
-  model's comparison. An EXIF orientation is applied by the model card's script
-  (`ImageOps.exif_transpose`) and was not checked here. Transparency is composited onto white
-  for image files; frames handed over already decoded (the library's
-  `Attachments::image_frames`) have no alpha left to composite.
-- **One image per request**, no second turn; session snapshots, the prompt cache, prompt lookup,
-  speculative decoding, runtime interventions and typed decisions are not available (as for
-  Unlimited-OCR-2).
-- **Quantized weights**: `--quant q8|q4` go through the usual loaders (the decoder's matrices
-  only); not looked at for this model. No `--save-quantized`, no GGUF.
-- **Other DeepSeek-OCR checkpoints**: only this one is recognised. DeepSeek-OCR itself has the
-  same `model_type` and tensors but other prompts, tiles and post-processing, none of which is
-  wired or was tried.
+When the backend can run the entire decoder, the default path now groups the
+prompt into chunks of up to 1,152 tokens and runs each reply step on the GPU.
+This includes attention, expert routing, the shared and routed experts and the
+output projection. Compatible greedy and sampled requests can keep the next
+token selection and embedding lookup on the device. A repetition filter that
+needs host logits still gets them. The host keeps a copy of the KV cache, so an
+unsupported operation can fall back to the layer-by-layer path.
+
+- `OXINFER_PREFILL_TOKENS=512` reduces the prompt workspace. Values from 32 to
+  1,152 set the chunk size.
+- `OXINFER_PREFILL_GPU=0` disables the whole prompt plan.
+- `OXINFER_GPU_CHAIN=0` moves token selection back to the host.
+- `OXINFER_GPU_DECODE=0` disables both whole-step and whole-prompt plans.
+  Individual operations can still use the GPU.
+
+On an M3 Ultra, the bf16 feed-forward layers of SAM and CLIP also keep their
+intermediate activations on Metal. The table compares the previous layer-by-layer
+build with all these changes together. Each cell gives the mean of two runs per
+build, alternating in ABBA order. The CLI used the released bf16 weights, a
+single 2048 × 2048 view, a 1,060-token prompt, greedy decoding and a 2,500-token
+limit. Times exclude model loading.
+
+| Synthetic input | Reply tokens | Image, s | Prompt, s | Reply, s | Reply tokens/s |
+|---|---:|---:|---:|---:|---:|
+| Emblem | 279 | 1.52 → 1.30 | 0.36 → 0.13 | 2.66 → 0.72 | 105 → 385 |
+| Bar chart | 416 | 1.51 → 1.30 | 0.37 → 0.13 | 4.17 → 1.08 | 100 → 387 |
+| 6 × 6 tiles | 824 | 1.49 → 1.28 | 0.36 → 0.13 | 8.50 → 2.16 | 97 → 381 |
+
+The SVGs parsed as XML and matched byte for byte. Two longer checks of a dial
+gave the same result. Decoding the transparent PNG took 25.63 → 5.96 s
+(2,170 tokens) and the JPEG took 22.09 → 5.31 s (1,929 tokens). Each ran once
+per build. CPU builds overlapped part of the measurements. These timings are
+specific to the M3 Ultra. On CUDA the new path was checked with the tiny decoder.
+
+## Limits and remaining checks
+
+- The CPU reference above comes from a separate PyTorch implementation. A
+  direct comparison with Baidu's `infer()` or the vLLM recipe is still open.
+- The inputs were synthetic. Photos, scans, dense diagrams and replies longer
+  than 2,619 tokens remain untested. The model card describes replies past
+  10,000 tokens. Each new token attends to the whole preceding sequence.
+- On Metal, `--quant q8` and `--quant q4` (decoder matrices only) and a separate
+  bf16 sampling run (`--seed 3 --temp 0.5 --top-k 20 --top-p 0.9`) produced
+  parseable SVGs on all three inputs in the table. Quantized replies can
+  differ from the previous build. No fidelity metric was measured for these
+  runs. This loader does not support `--save-quantized` or GGUF.
+- The only view is the model card's single 2048-pixel view. The upstream code
+  also offers smaller views and tiles.
+- Only PNG files were checked against PyTorch. The JPEG decoder was checked
+  [against Pillow](deepseek-v4.md#image-input) separately. The model card's
+  script applies EXIF orientation, which was not checked here. File inputs
+  composite transparency onto white. Frames passed as
+  `Attachments::image_frames` already lack an alpha channel.
+- Requests accept one image and one turn. Session snapshots, the prompt cache,
+  prompt lookup, speculative decoding, runtime interventions and typed
+  decisions are unavailable, as for Unlimited-OCR-2.
+- DeepSeek-OCR itself uses the same `model_type` and tensors. Its other
+  prompts, tiles and post-processing remain unsupported.
