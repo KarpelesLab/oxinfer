@@ -1817,6 +1817,7 @@ fn speech_regions_with_signed_clips_and_transcription() {
     std::fs::create_dir_all(&vad).unwrap();
     std::fs::write(vad.join("vad.ckpt"), include_bytes!("../../../tests/data/gigaam_tiny_vad.ckpt")).unwrap();
     let asr = dir.join("whisper");
+    std::fs::create_dir_all(&asr).unwrap();
     crate::whisper::tiny::write(&asr, 2).unwrap();
     let api = server(
         &dir,
@@ -1893,4 +1894,54 @@ fn speech_regions_with_signed_clips_and_transcription() {
     );
     let text = call("oxinfer_transcribe", tr, &user);
     assert!(text["structuredContent"]["text"].is_string(), "{text}");
+}
+
+#[test]
+fn isolator_options_and_stored_tracks_match_inline() {
+    let dir = TestDir::new("mcp-isolate");
+    let path = dir.join("voice.safetensors");
+    crate::voice_isolator::tiny::write(&path, true);
+    let api = server(&dir, &format!("api_key=boot;threads=2;model=vi={},device=cpu", path.display()));
+    let call = |name: &str, args: Value| rpc(&api, "tools/call", json!({"name":name,"arguments":args}), "boot")["result"].clone();
+    let input = crate::voice_isolator::tests::signal(1200);
+    let wav = crate::tts::wav_bytes_f32(&input, 1600);
+    let args = json!({"model":"vi","file":crate::b64::encode(&wav),"response_format":"json","output_sample_rate":1600});
+    for (k, v) in [
+        ("cache_frames", json!(usize::MAX)),
+        ("chunk_seconds", json!("NaN")),
+        ("offline_passes", json!(0)),
+        ("output_sample_rate", json!(u32::MAX)),
+        ("window_frames", json!(99999)),
+        ("block_frames", json!(0)),
+    ] {
+        let mut bad = args.clone();
+        bad[k] = v;
+        let req = ApiRequest::post_json("/v1/audio/isolations", &bad.to_string()).with_authorization("Bearer boot");
+        send(&api, &req, 400);
+    }
+    let tool = "oxinfer_isolate_audio";
+    let inline = call(tool, args.clone());
+    assert_eq!(inline["content"][1]["type"], "audio", "{inline}");
+    let mut args = args;
+    args["file_mode"] = "reference".into();
+    let res = call(tool, args.clone());
+    let by_id = &res["structuredContent"];
+    for (i, name) in ["voice", "background"].iter().enumerate() {
+        let url = by_id[name]["download_url"].as_str().unwrap();
+        let file = api.handle(&ApiRequest::new("GET", url, None, vec![])).collect();
+        assert_eq!(file.content_type, "audio/wav");
+        assert_eq!(crate::b64::encode(&file.body), inline["content"][i + 1]["data"]);
+        args["output"] = json!(name);
+        args["response_format"] = "wav".into();
+        let single = call(tool, args.clone());
+        let url = single["structuredContent"]["download_url"].as_str().unwrap();
+        let raw = api.handle(&ApiRequest::new("GET", url, None, Vec::new())).collect();
+        assert_eq!(file.body, raw.body);
+    }
+    let listing = call("oxinfer_models", json!({"model":"vi"}));
+    let info = &listing["structuredContent"]["models"][0]["isolation"];
+    assert_eq!(info["mode"], "streaming", "{listing}");
+    assert_eq!(info["sample_rate"], 1600);
+    assert!(info["lookahead_choices"].is_array() && info["default_lookahead"].is_number());
+    assert!(info.get("path").is_none());
 }

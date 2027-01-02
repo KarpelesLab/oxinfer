@@ -283,12 +283,24 @@ impl Loaded {
             prompt_cache: None,
             plan_rooms: Vec::new(),
             separation: None,
+            isolation: None,
         };
         if let Loaded::ZonosSmall(z) = self {
             d.device = Some("cpu".into());
             d.model_type = Some("zonos3_small".into());
             d.format = Some("gguf");
             d.checkpoint_bytes = Some(z.weight_bytes() as u64);
+        }
+        if let Loaded::Isolation(iso) = self {
+            let info = iso.info();
+            d.device = Some(info.device.clone());
+            d.model_type = Some(info.name.clone());
+            d.checkpoint_bytes = info.path.metadata().ok().map(|m| m.len());
+            d.isolation = Some(serde_json::json!({
+                "mode":info.mode, "sample_rate":info.sample_rate, "lookahead_choices":info.lookahead_choices,
+                "default_lookahead":info.default_lookahead, "attention_window_frames":info.attention_window_frames,
+                "f32_weights":info.f32_weights
+            }));
         }
         if let Loaded::Vad(_) = self {
             d.device = Some("cpu".into());
@@ -365,6 +377,8 @@ pub(super) struct PromptUsage {
 /// What is known of a loaded model beyond its spec (chat models: from the engine).
 #[derive(Clone, Debug)]
 pub(crate) struct Details {
+    /// Public recording controls, without the local checkpoint path.
+    isolation: Option<serde_json::Value>,
     /// Loaded stem names, output rate and maximum segment length (local bags may differ).
     separation: Option<(Vec<String>, u32, f64)>,
     /// `cpu` or the GPU backend's name (chat models).
@@ -566,6 +580,19 @@ impl Entry {
     fn listed_kind(&self) -> Option<Kind> {
         self.kind()
             .or_else(|| self.catalog.and_then(super::web::catalog_kind).and_then(Kind::parse))
+    }
+
+    pub(super) fn isolation(&self) -> Option<serde_json::Value> {
+        if let Some(info) = lock(&self.details).as_ref().and_then(|d| d.isolation.clone()) {
+            return Some(info);
+        }
+        // A local file can carry either model, regardless of the selected
+        // repository default. Only a named repository has a known mode.
+        if !crate::voice_isolator::is_repo_id(&self.spec.source) {
+            return None;
+        }
+        let mode = crate::voice_isolator::Mode::parse(self.spec.option("mode").unwrap_or("offline")).ok()?;
+        Some(serde_json::json!({"mode":mode,"sample_rate":crate::voice_isolator::SAMPLE_RATE}))
     }
 
     pub(super) fn separation(&self) -> Option<(Vec<String>, u32, f64)> {

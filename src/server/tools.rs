@@ -162,19 +162,77 @@ pub(super) fn isolations(api: &Arc<Api>, inference: &mut super::files::Inference
             (r != 0).then_some(r)
         }
     };
+    if out_rate.is_some_and(|r| !(1000..=384000).contains(&r)) {
+        return Err(ApiError::bad("output_sample_rate must be 0 or 1000–384000 Hz").param("output_sample_rate"));
+    }
+    // These counts control the size of the streaming attention cache,
+    // scratch buffers, or the number of full passes over the recording.
+    for (k, n, min, max) in [
+        ("offline_passes", o.offline_passes, 1, 16),
+        ("block_frames", o.block_frames, 1, 1024),
+        ("cache_frames", o.cache_frames, 1, 6000),
+        ("window_frames", o.window_frames, 0, 6000),
+        ("crossfade_frames", o.crossfade_frames, 1, 6000),
+    ] {
+        if n.is_some_and(|v| !(min..=max).contains(&v)) {
+            return Err(ApiError::bad(format!("{k} must be between {min} and {max}")).param(k));
+        }
+    }
+    if o.chunk_seconds.is_some_and(|v| !(v > 0. && v <= 60.)) {
+        return Err(ApiError::bad("chunk_seconds must be positive and at most 60").param("chunk_seconds"));
+    }
+    if o.overlap_seconds.is_some_and(|v| !(0.0..=60.0).contains(&v)) {
+        return Err(ApiError::bad("overlap_seconds must be between 0 and 60").param("overlap_seconds"));
+    }
     api.models.check(&model, Kind::Isolation)?;
-    let ext = extension(&file.data, file.content_type.as_deref(), file.filename.as_deref());
-    let mut temp = TempFiles::default();
-    let p = temp.write(&file.data, &ext)?;
-    let (pcm, rate) = crate::voice_isolator::load_audio(&p).map_err(|e| ApiError::bad(format!("decode audio: {e:#}")))?;
+    let (pcm, rate) = if let Ok(wav) = crate::tts::read_wav(&file.data) {
+        (wav.samples, wav.sample_rate)
+    } else {
+        let ext = extension(&file.data, file.content_type.as_deref(), file.filename.as_deref());
+        let mut temp = TempFiles::default();
+        let path = temp.write(&file.data, &ext)?;
+        crate::voice_isolator::load_audio(&path).map_err(|_| ApiError::bad("cannot decode the audio file").param("file"))?
+    };
+    if !(1000..=384000).contains(&rate) || pcm.is_empty() || pcm.iter().any(|s| !s.is_finite()) {
+        return Err(ApiError::bad("expected nonempty finite audio at 1000–384000 Hz").param("file"));
+    }
+    let rate_out = out_rate.unwrap_or(rate);
+    let samples = |r: u32| (pcm.len() as u64 * r as u64).div_ceil(rate as u64);
+    let width = match format.as_str() {
+        "wav16" => 2,
+        "json" => 8,
+        _ => 4,
+    };
+    if 88 + width * samples(rate_out) > super::files::MAX_BYTES as u64
+        || samples(crate::voice_isolator::SAMPLE_RATE) * 4 > super::files::MAX_BYTES as u64
+    {
+        return Err(ApiError::new(
+            413,
+            "voice isolation exceeds 256 MiB. Select a shorter recording or a lower output rate",
+        )
+        .param("file"));
+    }
     let t0 = std::time::Instant::now();
     let mut lease = api.models.acquire(&model, Kind::Isolation)?;
     let Loaded::Isolation(iso) = lease.model() else { unreachable!() };
     let sr = iso.sample_rate();
-    let voice = iso.isolate(&pcm, rate, &o).map_err(|e| {
+    let both = format == "json";
+    // When the residual needs the checkpoint-rate input, reuse exactly
+    // the conversion sent to the network. A voice-only request can skip
+    // the entire residual path, including any extra rate conversion.
+    let convert = |x: &[f32], from: u32, to: u32| crate::audio::resample_kaiser_best(x, from as usize, to as usize);
+    let (input, input_rate) = if (both || background) && rate_out == sr && rate != sr {
+        (convert(&pcm, rate, sr), sr)
+    } else {
+        (pcm, rate)
+    };
+    let mut voice = iso.isolate(&input, input_rate, &o).map_err(|e| {
+        if super::activity::cancelled() {
+            return super::activity::cancelled_error();
+        }
         let msg = format!("{e:#}");
         ApiError::new(
-            if msg.contains("must") || msg.contains("applies") {
+            if msg.contains("must") || msg.contains("applies") || msg.contains("shorter than") {
                 400
             } else {
                 500
@@ -184,57 +242,53 @@ pub(super) fn isolations(api: &Arc<Api>, inference: &mut super::files::Inference
     })?;
     drop(lease);
     let secs = t0.elapsed().as_secs_f64();
-    let (rate_out, voice, input) = match out_rate {
-        Some(r) if r == sr => {
-            let x = crate::audio::resample_kaiser_best(&pcm, rate as usize, sr as usize);
-            (r, voice, x)
+    if rate_out != sr {
+        voice = convert(&voice, sr, rate_out);
+        if out_rate.is_none() {
+            voice.resize(input.len(), 0.0);
         }
-        Some(r) => (
-            r,
-            crate::audio::resample_kaiser_best(&voice, sr as usize, r as usize),
-            crate::audio::resample_kaiser_best(&pcm, rate as usize, r as usize),
-        ),
-        None => {
-            let mut v = crate::audio::resample_kaiser_best(&voice, sr as usize, rate as usize);
-            v.resize(pcm.len(), 0.0);
-            (rate, v, pcm)
+    }
+    let mut main = if both || background {
+        let mut input = if rate_out == input_rate {
+            input
+        } else {
+            convert(&input, input_rate, rate_out)
+        };
+        input.truncate(voice.len());
+        for (x, v) in input.iter_mut().zip(&voice) {
+            *x -= v;
         }
+        if both {
+            let mut wav = |samples: &[f32]| -> ApiResult<Value> {
+                let bytes = crate::tts::wav_bytes_f32(samples, rate_out);
+                match &mut inference.files {
+                    Some(files) => files.wav(bytes),
+                    None => Ok(Value::String(crate::b64::encode(&bytes))),
+                }
+            };
+            let out = json!({"object":"audio.isolation","model":model,"sample_rate":rate_out,
+                "duration":voice.len()as f64/rate_out as f64, "seconds":secs,
+                "voice":wav(&voice)?, "background":wav(&input)?});
+            return Ok(Output::Full(ApiResponse::json(200, &out)));
+        }
+        input
+    } else {
+        voice
     };
-    let residual: Vec<f32> = input.iter().zip(&voice).map(|(a, v)| a - v).collect();
-    let main = if background { &residual } else { &voice };
-    let body = |ct: &str, b: Vec<u8>| {
-        Output::Full(ApiResponse {
-            status: 200,
-            content_type: ct.into(),
-            body: b,
-        })
-    };
-    Ok(match format.as_str() {
-        "wav" => body("audio/wav", crate::tts::wav_bytes_f32(main, rate_out)),
+    let (ct, bytes) = match format.as_str() {
         "wav16" => {
             let peak = main.iter().fold(0f32, |m, v| m.max(v.abs()));
-            let s: Vec<f32> = if peak > 1.0 {
-                main.iter().map(|v| v / peak).collect()
-            } else {
-                main.clone()
-            };
-            body("audio/wav", crate::tts::wav_bytes(&s, rate_out))
+            if peak > 1.0 {
+                for v in &mut main {
+                    *v /= peak;
+                }
+            }
+            ("audio/wav", crate::tts::wav_bytes(&main, rate_out))
         }
-        "pcm" => body("application/octet-stream", main.iter().flat_map(|v| v.to_le_bytes()).collect()),
-        _ => body(
-            "application/json",
-            serde_json::to_vec(&json!({
-                "object": "audio.isolation",
-                "model": model,
-                "sample_rate": rate_out,
-                "duration": voice.len() as f64 / rate_out as f64,
-                "seconds": secs,
-                "voice": crate::b64::encode(&crate::tts::wav_bytes_f32(&voice, rate_out)),
-                "background": crate::b64::encode(&crate::tts::wav_bytes_f32(&residual, rate_out)),
-            }))
-            .unwrap_or_default(),
-        ),
-    })
+        "pcm" => ("application/octet-stream", main.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        _ => ("audio/wav", crate::tts::wav_bytes_f32(&main, rate_out)),
+    };
+    Ok(Output::Full(ApiResponse::new(200, ct, bytes)))
 }
 
 /// Text-prompted SAM3 segmentation. All coordinates are in the original,

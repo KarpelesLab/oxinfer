@@ -67,6 +67,7 @@ pub(super) fn tools(has_files: bool, profiles: bool) -> Vec<Value> {
                 "chat" | "embeddings" => " Use a file_id in place of base64 audio.",
                 "responses" => " An input_image part accepts file_id or an earlier image_id as image_url.",
                 "messages" => " Images can use a file_id.",
+                "detect_speech" => " With clips and file_mode=reference pass a segment's file_id directly to oxinfer_transcribe as file.",
                 "world" => " Prefer file_mode=reference.",
                 "generate_video" => " Media fields accept file IDs. Frames and image references can also use image_id.",
                 _ => "",
@@ -269,7 +270,7 @@ pub(super) fn tools(has_files: bool, profiles: bool) -> Vec<Value> {
     );
     inference(
         "detect_speech",
-        "Find speech in up to one hour of audio with GigaAM VAD. Returns start and end times in seconds. Choose chunks to pad, merge and split for transcription. With clips and file_mode=reference pass a segment's file_id directly to oxinfer_transcribe as file. Page through timestamps with next_offset and through clips with next_clip_offset.",
+        "Find speech in up to one hour of audio with GigaAM VAD. Returns start and end times in seconds. Choose chunks to pad, merge and split for transcription. Page through timestamps with next_offset and through clips with next_clip_offset.",
         json!({"file":file,
             "mode":{"enum":["speech","chunks"],"default":"speech"},
             "threshold":{"type":"number","minimum":0,"maximum":1,"default":0.5,"description":"Speech onset probability."},
@@ -304,7 +305,18 @@ pub(super) fn tools(has_files: bool, profiles: bool) -> Vec<Value> {
     inference(
         "isolate_audio",
         "Extract the voice or background from audio. Request json for both tracks and timing information.",
-        json!({"file":file,"output":{"enum":["voice","background"]},"output_sample_rate":int,"response_format":{"enum":["wav","wav16","json","pcm"]}}),
+        json!({"file":file,"output":{"enum":["voice","background"]},
+            "output_sample_rate":{"type":"integer","description":"1000–384000 Hz or zero for original input rate. Defaults to 48000."},
+            "response_format":{"enum":["wav","wav16","json","pcm"]},
+            "chunk_seconds":{"type":"number","exclusiveMinimum":0,"maximum":60,"description":"Offline window size."},
+            "overlap_seconds":{"type":"number","minimum":0,"maximum":60,"description":"Offline window overlap."},
+            "offline_passes":{"type":"integer","minimum":1,"maximum":16},
+            "lookahead_frames":{"type":"integer","minimum":0,"description":"Realtime model. See isolation.lookahead_choices on the loaded model."},
+            "block_frames":{"type":"integer","minimum":1,"maximum":1024},
+            "cache_frames":{"type":"integer","minimum":1,"maximum":6000},
+            "window_frames":{"type":"integer","minimum":0,"maximum":6000,"description":"Realtime windows. Use 0 to disable."},
+            "crossfade_frames":{"type":"integer","minimum":1,"maximum":6000,"description":"Shorter than window_frames."}
+        }),
         &["file"],
     );
     inference(

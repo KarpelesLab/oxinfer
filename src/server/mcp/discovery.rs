@@ -236,6 +236,7 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             "lora_ids",
             "systemone",
             "audio_out",
+            "isolation",
             "sources",
             "sample_rate",
             "segment",
@@ -278,6 +279,7 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             for field in [
                 "capabilities",
                 "capabilities_source",
+                "isolation",
                 "sources",
                 "sample_rate",
                 "segment",

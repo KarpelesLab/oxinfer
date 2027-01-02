@@ -70,6 +70,28 @@ oxinfer serve --model vi=inworld/voice-isolator --model live=inworld/voice-isola
 curl -s localhost:8080/v1/audio/isolations -F model=vi -F file=@talk.wav -o voice.wav
 ```
 
+The web UI and MCP's `oxinfer_isolate_audio` take the same options.
+`oxinfer_models` and `GET /v1/models` report the `isolation` mode for
+named repositories. Once loaded, the model also supplies its actual
+`sample_rate`, `lookahead_choices`, `default_lookahead`,
+`attention_window_frames` and `f32_weights`. A local checkpoint's
+mode comes from its weights.
+
+To save bandwidth when you only need speech, select `output:"voice"` and
+`response_format:"wav16"`. Use `response_format:"json"` with
+`file_mode:"reference"` for separate temporary WAVs in `voice` and
+`background`. Pass either track's `file_id` to transcription or speech
+detection as `file`. See [temporary media](server.md) for uploads and jobs.
+
+The HTTP server bounds working memory and per-request work. It accepts
+audio at 1–384 kHz, with a 256 MiB limit each for the float32 model input
+and the combined output tracks. Choose a shorter input or a lower output
+rate for longer recordings. The offline model accepts up to 16 passes
+and 60-second chunks and overlaps. For the streaming model
+`block_frames` ranges from 1 to 1,024 and the cache, window and
+crossfade each allow up to 6,000 frames. The crossfade must be positive
+and shorter than the window when windows are enabled.
+
 A download of `inworld/voice-isolator` through the server (the GUI's *Set up…*, `POST
 /api/web/downloads`, a cluster member's) takes both checkpoints, 489 MB, so that either mode
 loads from it afterwards without the hub; a load that finds its file missing (the command line,

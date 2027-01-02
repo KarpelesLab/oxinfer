@@ -528,6 +528,11 @@ fn video(row: &mut Value, pipeline: &str, path: Option<&Path>) {
 impl Api {
     /// The public projection shared by /v1/models, both web roles and cluster inventory.
     pub(super) fn describe_model(&self, row: &mut Value, id: &str, kind: Option<Kind>, observed: Option<crate::engine::Capabilities>) {
+        if kind == Some(Kind::Isolation)
+            && let Some(info) = self.models.lookup(id).and_then(|e| e.isolation())
+        {
+            row["isolation"] = info;
+        }
         if kind == Some(Kind::Vad) {
             write_caps(row, &[AudioInput, VoiceActivityDetection]);
             row["modalities"] = json!({"input":["audio"], "output":["timestamps","audio"]});
