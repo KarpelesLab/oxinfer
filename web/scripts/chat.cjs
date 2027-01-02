@@ -8,6 +8,7 @@ const model = (id, source, capabilities) => ({ id, source, kind: 'chat', capabil
 const models = [
   model('chat', 'example/instruct', ['text', 'thinking', 'tools']),
   model('text', 'example/text', ['text']),
+  model('ds', 'example/DeepSeek-V4.1-Flash-GGUF', ['text', 'image-input', 'thinking', 'tools']),
 ];
 const sse = rows => ({ contentType: 'text/event-stream', body: rows.map(row => 'data: ' + JSON.stringify(row) + '\n\n').join('') + 'data: [DONE]\n\n' });
 
@@ -33,6 +34,7 @@ async function smoke(page, url) {
     }
     const body = req.postDataJSON();
     calls.push(body);
+    if (body.messages.at(-1)?.task === 'title') return send({ choices: [{ message: { role: 'assistant', content: 'A useful title' } }] });
     const tool = (index, name) => ({
       index, id: 'call_' + index, type: 'function', function: { name, arguments: name === 'get_datetime' ? '{}' : '{"code":"return 6 * 7"}' },
     });
@@ -152,6 +154,73 @@ async function smoke(page, url) {
   assert.equal(streamed.stream, true);
   assert.equal(streamed.return_token_ids, undefined);
   assert.equal(streamed.messages.some(m => m.token_ids || m.prompt_token_ids), false);
+  const advanced = page.getByText('DeepSeek tasks and reminder', { exact: true });
+  const task = select('Task for next message');
+  const reminder = label('Latest reminder');
+  assert.equal(await advanced.count(), 0);
+  await select('Chat model').selectOption('ds');
+  await advanced.click();
+  await first.selectOption('required');
+  await reminder.fill('  Wednesday  ');
+  await task.selectOption('query');
+  await label('Message').fill('Plan a walk.');
+  await button('Count tokens').click();
+  await page.getByText('64 prompt tokens of 4,096').waitFor();
+  await task.selectOption('domain');
+  assert.equal(await page.locator('.context-count').count(), 0);
+  await button('Count tokens').click();
+  await page.getByText('64 prompt tokens of 4,096').waitFor();
+  const request = await submit();
+  assert.deepEqual(count.messages, request.messages);
+  assert.equal(request.tool_choice, undefined);
+  assert.deepEqual(request.messages.slice(-2), [
+    { role: 'latest_reminder', content: 'Wednesday' },
+    { role: 'user', content: 'Plan a walk.', task: 'domain' },
+  ]);
+  assert.equal(await task.inputValue(), '');
+  await label('Message').fill('Do not replace this');
+  await button('Suggest title').click();
+  await button('Copy suggested title').waitFor();
+  const title = calls.at(-1);
+  assert.deepEqual(title.messages.at(-1), { role: 'assistant', content: 'All done.', task: 'title' });
+  assert.equal(title.max_tokens, 48);
+  assert.equal(title.stream, false);
+  assert.equal(title.tool_choice, undefined);
+  assert.equal(await label('Message').inputValue(), 'Do not replace this');
+  await task.selectOption('read_url');
+  await button('Retry').click();
+  await button('Stop').waitFor({ state: 'hidden' });
+  assert.equal(calls.at(-1).messages.at(-1).task, 'domain');
+  assert.equal(await task.inputValue(), 'read_url');
+  await button('Edit').click();
+  const edit = select('Task for edited message');
+  assert.equal(await edit.inputValue(), 'domain');
+  await edit.selectOption('authority');
+  await button('Send edit').click();
+  await button('Stop').waitFor({ state: 'hidden' });
+  assert.equal(calls.at(-1).messages.at(-1).task, 'authority');
+  await page.setViewportSize({ width: 320, height: 780 });
+  const settings = page.getByRole('button', { name: /Model and settings/ });
+  await settings.click();
+  assert(await page.locator('.settings').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await settings.click();
+  const check = await submit('https://example.invalid/');
+  assert.equal(check.messages.at(-1).task, 'read_url');
+  assert.equal(check.messages.at(-2).task, undefined);
+  assert.equal(check.messages.at(-3).task, 'authority');
+  assert.equal(check.messages.filter(m => m.role === 'latest_reminder').length, 1);
+  assert(!check.messages.some(m => m.content === 'A useful title'));
+  await button('Suggest title').click();
+  await button('Copy suggested title').waitFor();
+  assert.equal(await page.evaluate(() => document.body.scrollWidth - innerWidth), 0);
+  await button('New conversation').click();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  assert.equal(await reminder.inputValue(), '');
+  await reminder.fill('Another reminder');
+  await task.selectOption('action');
+  await select('Chat model').selectOption('chat');
+  const other = await submit('Fresh conversation');
+  assert(!other.messages.some(m => m.task || m.role === 'latest_reminder'));
   assert.deepEqual(errors, []);
 }
 
@@ -162,7 +231,7 @@ async function main() {
   try {
     browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
     await smoke(await browser.newPage(), vite.resolvedUrls.local[0]);
-    console.log('Tool selection, multi-call replies, token IDs and handoff to Text tools passed.');
+    console.log('DeepSeek tasks, tool selection, multi-call replies, token IDs and handoff to Text tools passed.');
   } finally {
     await browser?.close();
     await vite.close();

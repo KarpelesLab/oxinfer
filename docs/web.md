@@ -199,6 +199,26 @@ removes the stored reply, while follow-ups keep their own copies of the
 history. Older finished replies expire as the store fills. Restarting
 the server clears the store.
 
+### DeepSeek tasks in Chat
+
+When the model name or source identifies [DeepSeek V4 or
+V4.1](deepseek-v4.md#reminders-tasks-response-format-and-kept-reasoning),
+open **DeepSeek tasks and reminder** in Chat. Choose a task for the next
+message to ask whether a search is needed, suggest queries, assess
+source requirements, identify the topic or choose URLs. These are model
+predictions. The page does no web searches and opens no links.
+
+The task applies to one message and takes precedence over a required
+first tool call. **Retry** keeps the task. **Edit** lets you change it.
+**Latest reminder** adds a message after the system prompt on every
+turn. **Count tokens** includes it and the chosen task. Starting a new
+conversation or changing the model clears the reminder.
+
+Choose **Suggest title** below the latest reply to send a copy of the
+conversation to the same model with the title task on that reply. This
+request uses up to 48 output tokens. The title stays outside your chat
+history.
+
 ### Comparing replies
 
 Open **Tools → Compare replies** or choose *Compare* beside a text message

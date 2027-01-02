@@ -6,7 +6,7 @@
 //   session.reset()    starts a new conversation
 //
 // settings: { images: [{ url, kind: 'image' | 'audio' | 'video', name }], system, think,
-//             maxTokens, temperature, topP, noRepeatNgram, tools, toolChoice }
+//             maxTokens, temperature, topP, noRepeatNgram, tools, toolChoice, task, reminder }
 // hooks:    { onText(text, thinking), onTool(call) -> Promise<result text>, onNextReply(),
 //             onStage(text) }
 import { TOOL_SPECS, runTool } from './tools.js';
@@ -146,8 +146,9 @@ export class HttpChat {
     this.supports = { images: true, tools: true, think: true, stages: true };
   }
 
-  userMessage(text, media, detail = false, imageTokens) {
-    if (!media?.length) return { role: 'user', content: text };
+  userMessage(text, media, { detail, imageTokens, task }) {
+    const user = { role: 'user', ...(task ? { task } : {}) };
+    if (!media?.length) return { ...user, content: text };
     const parts = [];
     for (const m of media) {
       if (m.fileId) {
@@ -162,7 +163,7 @@ export class HttpChat {
       }
     }
     if (text) parts.push({ type: 'text', text });
-    return { role: 'user', content: parts, ...(detail ? { pan_and_scan: true } : {}),
+    return { ...user, content: parts, ...(detail ? { pan_and_scan: true } : {}),
       ...(imageTokens ? { max_soft_tokens: imageTokens } : {}) };
   }
 
@@ -171,10 +172,14 @@ export class HttpChat {
   request(s, previous, turn, round = 0) {
     // Force at most the first call of a turn. Follow-up requests must
     // let the model stop calling tools and give an answer.
-    const first = !round && s.tools && s.toolChoice;
+    const first = !round && !s.task && s.tools && s.toolChoice;
     return {
       model: this.model,
-      messages: [...(s.system ? [{ role: 'system', content: s.system }] : []), ...(s.options?.caption ? [] : previous), ...turn],
+      messages: [
+        ...(s.system ? [{ role: 'system', content: s.system }] : []),
+        ...(s.reminder ? [{ role: 'latest_reminder', content: s.reminder }] : []),
+        ...(s.options?.caption ? [] : previous), ...turn,
+      ],
       max_tokens: s.maxTokens,
       temperature: s.temperature,
       top_p: s.topP,
@@ -187,8 +192,21 @@ export class HttpChat {
   }
 
   count(text, settings, signal) {
-    const body = this.request(settings, this.messages, [this.userMessage(text)]);
+    const body = this.request(settings, this.messages, [this.userMessage(text, null, settings)]);
     return this.api.post('v1/tokenize', { ...body, count_only: true }, { signal });
+  }
+
+  async suggestTitle({ system, reminder, tools, maxTokens }, signal) {
+    const last = this.messages.at(-1);
+    if (last?.role !== 'assistant') throw new Error('Finish a reply before asking for a title.');
+    if (!Number.isInteger(maxTokens) || maxTokens < 1) throw new Error('Set a positive reply length.');
+    const body = this.request({
+      system, reminder, tools, maxTokens: Math.min(maxTokens, 48), temperature: 0,
+    }, this.messages.slice(0, -1), [{ ...last, task: 'title' }]);
+    const result = await this.api.post('v1/chat/completions', { ...body, stream: false }, { signal });
+    const text = result.choices?.[0]?.message?.content?.trim();
+    if (!text) throw new Error('The model returned no title.');
+    return text;
   }
 
   // A turn can expand into several tool calls, or be a stand-alone caption
@@ -238,7 +256,7 @@ export class HttpChat {
           media.push(value.startsWith('file-') ? { kind: a.kind, fileId: value } : { kind: a.kind, url: value });
         }
       }
-      turn.push(this.userMessage(text, media, s.detail, s.imageTokens));
+      turn.push(this.userMessage(text, media, s));
       for (let round = 0; !this.stopped; round++) {
         content = '';
         reasoning = '';

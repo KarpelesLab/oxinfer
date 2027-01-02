@@ -40,6 +40,7 @@ const props = defineProps({
 });
 const emit = defineEmits(['busy', 'error', 'reset-system', 'tools']);
 const openText = inject('openText');
+const DeepSeekTitle = defineAsyncComponent(() => import('./DeepSeekTitle.vue'));
 const ChatTokenIds = defineAsyncComponent(() => import('./ChatTokenIds.vue'));
 const background = computed(() => props.native && store.status?.response_storage && modelsOf('responses').some(m => m.id === props.modelName));
 const compare = computed(() => props.native && modelsOf('chat').length > 1);
@@ -52,7 +53,7 @@ const follow = ref(true);
 let replacing = null;
 const alternative = shallowRef(null);
 function editTurn(index) {
-  edit.value = { index, text: messages.value[index].text };
+  edit.value = { index, text: messages.value[index].text, task: messages.value[index].task };
   nextTick(() => transcript.value?.querySelector('.edit-turn textarea')?.focus());
 }
 function followScroll() {
@@ -85,6 +86,17 @@ const toolChoice = ref('');
 const systemText = ref(props.system);
 const restrictedChat = computed(() => props.audioChat || !!props.imageChat);
 const fullSampling = computed(() => !restrictedChat.value && !props.fermion);
+const deepSeek4 = computed(() => props.native && fullSampling.value &&
+  [props.modelSource, props.modelName].some(value => /deepseek[-_ ]?v4(?:[._]?1)?(?!\d|[._]\d)/i.test(value)));
+const tasks = {
+  action: 'Decide whether to search',
+  query: 'Suggest search queries',
+  authority: 'Assess source requirements',
+  domain: 'Identify the topic',
+  read_url: 'Choose URLs to read',
+};
+const task = ref('');
+const reminder = ref('');
 const context = computed(() => props.audioChat ? 16384 : props.imageChat ? (props.imageChat === 'bagel' ? 8192 : 4096) : props.contextLength || 0);
 const canThink = computed(() => !props.capabilities?.length || props.capabilities.includes('thinking'));
 const thinkingOn = computed(() => think.value && canThink.value);
@@ -159,6 +171,7 @@ watch(
     detail.value = false;
     imageTokens.value = '';
     toolChoice.value = '';
+    task.value = reminder.value = '';
     returnIds.value = false;
     caption.value = false;
     attachmentError.value = '';
@@ -240,9 +253,11 @@ function nativeOptions(media, captioning) {
   return options;
 }
 
-function replySettings(options) {
+function replySettings(options, turnTask = task.value) {
   return {
     options, system: options?.caption ? '' : systemText.value.trim(),
+    task: deepSeek4.value ? turnTask : '',
+    reminder: deepSeek4.value ? reminder.value.trim() : '',
     think: thinkingOn.value, maxTokens: maxTokens.value, temperature: temperature.value, topP: topP.value,
     textHistory: props.audioChat, noRepeatNgram: fullSampling.value ? noRepeatNgram.value : 0,
     tools: props.toolsAvailable && !restrictedChat.value && useTools.value,
@@ -266,7 +281,7 @@ function resetCount() {
   countError.value = '';
   counting.value = false;
 }
-watch([() => props.session, countAvailable, draft, systemText, thinkingOn, effort, budget, history, useTools, toolChoice,
+watch([() => props.session, countAvailable, draft, systemText, task, reminder, thinkingOn, effort, budget, history, useTools, toolChoice,
   () => props.toolsAvailable, maxTokens, format, schema, () => messages.value.length], resetCount);
 onDeactivated(resetCount);
 onBeforeUnmount(resetCount);
@@ -318,6 +333,7 @@ async function submit(text, index = null) {
   const captioning = original?.caption ?? caption.value;
   const useDetail = original?.detail ?? (canCrop.value && detail.value && media.some(m => m.kind === 'image'));
   const tokenLimit = original ? original.imageTokens : (canBudget.value && imageTokens.value || undefined);
+  const turnTask = deepSeek4.value ? (original ? edit.value?.task ?? original.task : task.value) : '';
   const from = original?.from ?? session.checkpoint?.();
   let options;
   try {
@@ -334,12 +350,13 @@ async function submit(text, index = null) {
   } else {
     draft.value = '';
     attachments.value = [];
+    task.value = '';
   }
   follow.value = true;
   error.value = '';
   stage.value = '';
   generating.value = true;
-  messages.value.push({ role: 'user', text, media, from, caption: captioning, detail: useDetail, imageTokens: tokenLimit });
+  messages.value.push({ role: 'user', text, media, from, task: turnTask, caption: captioning, detail: useDetail, imageTokens: tokenLimit });
   messages.value.push({ role: 'model', text: '', thinking: '' });
   let reply = messages.value[messages.value.length - 1];
   await scrollDown();
@@ -349,7 +366,7 @@ async function submit(text, index = null) {
   try {
     const st = await session.send(
       text,
-      { ...replySettings(options), from, images: media, detail: useDetail, imageTokens: tokenLimit },
+      { ...replySettings(options, turnTask), from, images: media, detail: useDetail, imageTokens: tokenLimit },
       {
         onText(t, thinking) {
           if (!current()) return;
@@ -457,6 +474,7 @@ function stop() {
 function newConversation() {
   if (!props.session || generating.value) return;
   props.session.reset();
+  task.value = reminder.value = '';
   releaseMessages();
   messages.value = [];
   stats.value = null;
@@ -625,6 +643,22 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         </p>
       </details>
 
+      <details v-if="deepSeek4" class="more">
+        <summary>DeepSeek tasks and reminder</summary>
+        <label class="block">Task for next message
+          <select class="field" v-model="task">
+            <option value="">Normal reply</option>
+            <option v-for="(name, key) in tasks" :value="key" :key="key">{{ name }}</option>
+          </select>
+        </label>
+        <p class="hint">Ask the model for a decision or search terms. This page never searches the web or opens the URLs.</p>
+        <p v-if="task && useTools && toolChoice" class="hint">The task skips the required first tool call.</p>
+        <label class="block">Latest reminder
+          <textarea v-model="reminder" class="field" rows="3" placeholder="Optional date, place or language" />
+        </label>
+        <p class="hint">Sent after the system prompt on every turn. A new conversation clears it.</p>
+      </details>
+
       <details v-if="native" class="more">
         <summary>Sampling and output</summary>
         <label class="inline">Top-k <input v-model="sampling.top_k" class="num" type="number" min="0" placeholder="default" /></label>
@@ -697,8 +731,15 @@ defineExpose({ newConversation, send, draft, messages, useTools });
                   <video v-else :src="a.url" controls muted></video>
                 </template>
               </div>
+              <p v-if="m.task" class="hint">{{ tasks[m.task] }}</p>
               <p v-if="m.imageTokens" class="hint">{{ m.imageTokens }} tokens per image requested</p>
               <form v-if="edit?.index === i" class="edit-turn" @submit.prevent="submit(edit.text.trim(), i)">
+                <label v-if="deepSeek4" class="block">Task for edited message
+                  <select class="field" v-model="edit.task">
+                    <option value="">Normal reply</option>
+                    <option v-for="(name, key) in tasks" :value="key" :key="key">{{ name }}</option>
+                  </select>
+                </label>
                 <textarea v-model="edit.text" class="field" rows="4" aria-label="Edit message" @keydown.esc.prevent="edit = null"></textarea>
                 <p class="hint">Sending replaces the reply and later turns. You can switch back until you continue.</p>
                 <div class="actions">
@@ -726,6 +767,8 @@ defineExpose({ newConversation, send, draft, messages, useTools });
                 <span v-if="m.stats.elapsedMs != null">{{ (m.stats.elapsedMs / 1000).toFixed(2) }} s total</span>
               </p>
               <p v-if="m.stats?.hostFallback" class="fallback">Part of this reply ran on the CPU because device memory was short. {{ m.stats.hostFallback }}</p>
+              <DeepSeekTitle v-if="deepSeek4 && !generating && !edit && m.stats?.committed && i === messages.length - 1"
+                :reply="m" :session="session" :settings="replySettings()" />
               <TokenProbabilities v-if="m.logprobs" :scores="m.logprobs" />
               <ChatTokenIds v-if="m.rounds" :rounds="m.rounds" :model="modelName" />
               <p v-else-if="m.idsReleased" class="hint">Older token IDs were released to save memory.</p>
@@ -742,6 +785,10 @@ defineExpose({ newConversation, send, draft, messages, useTools });
       <form class="composer" @submit.prevent="send">
         <DraftInsert v-if="native" target="chat" :draft="draft" @insert="caption = false; startWith($event)" />
         <button v-if="!follow && messages.length" type="button" class="jump quiet" @click="jumpToEnd">↓ Latest</button>
+        <div v-if="deepSeek4 && task" class="row-actions wrap">
+          <strong>{{ tasks[task] }}</strong>
+          <button type="button" class="link" @click="task = ''">Clear task</button>
+        </div>
         <div v-if="attachments.length" class="attached" aria-label="Attachments">
           <span v-for="(a, i) in attachments" :key="i" class="chip">
             <img v-if="a.kind === 'image'" :src="a.url" alt="" />
