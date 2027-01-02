@@ -1453,6 +1453,41 @@ Batched logits matched the solo steps at all 745 positions after
 the corpus prompts. All 344 positions starting at 2,046 also matched,
 as did 344 with tensor-core plane sweeps off.
 
+## Low-bit Qwen4 experts on GB10
+
+Qwen4's three-plane expert path can share gate and up projection
+weights across sessions for IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S and
+IQ3_S. The grid groups 16 output rows across sessions and starts at
+six requests. For IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S the down
+projection can also sum eight slots in one block. Both paths require
+a hidden size of 2,048 and expert width of 512.
+
+These are aggregate tokens/s for Qwen4-35B-A3B GSQ-RCO IQ2_S.
+The earlier build already includes the mixed-format sweeps above.
+Each run used 137-token prompts at different offsets in
+`tools/bench/corpus.txt`, two warmup steps and 56 timed steps. The
+second run reversed the build order and session counts. This repeats
+a comparison with a noisy baseline, which ranged from 251.9 to 293.4
+tokens/s at 32 sessions.
+
+| Sessions | Earlier | With low-bit experts |
+|---:|---:|---:|
+| 1 | 76.4 / 76.6 | 77.2 / 77.0 |
+| 4 | 163.2 / 162.0 | 166.2 / 165.1 |
+| 6 | 206.4 / 206.8 | 214.6 / 212.9 |
+| 8 | 233.9 / 234.5 | 246.1 / 246.1 |
+| 9 | 229.2 / 229.6 | 242.1 / 242.1 |
+| 12 | 245.8 / 246.1 | 263.1 / 264.1 |
+| 16 | 265.2 / 266.1 | 286.8 / 288.9 |
+| 24 | 277.8 / 279.1 | 305.3 / 305.8 |
+| 32 | 295.3 / 294.4 | 323.3 / 324.2 |
+
+The batched logits matched solo steps at 966 positions with GSQ-RCO
+IQ2_S, including a 33-session split, and at 248 positions with
+UD-Q4_K_M. Separate tests compare the raw gate and up results, their
+activated products and the weighted down sums against the general
+kernels on generated matrices of each supported type.
+
 ## Single-plane Q8_0 and half tiles on GB10
 
 For 17 to 32 sessions a single-plane Q8_0 projection can use the
