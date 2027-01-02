@@ -144,6 +144,16 @@ async function smoke(page, base) {
   assert(!(await live.isChecked()));
   await live.check();
   await field('Text').fill('A question');
+  await field('Max reply slots').fill('18.1');
+  assert(await button('Send').isDisabled());
+  await field('Max reply slots').fill('200');
+  await field('Images').setInputFiles({
+    name: 'photo.png', mimeType: 'image/png',
+    buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64'),
+  });
+  await field('Tokens per image').fill('70000');
+  assert(await button('Send').isDisabled());
+  await field('Tokens per image').fill('280');
   await button('Send').click();
   await page.getByText('Answer', { exact: true }).waitFor();
   const voice = (await stats()).bodies[0];
@@ -152,7 +162,10 @@ async function smoke(page, base) {
   assert.equal(voice.stream, true);
   assert.equal(voice.stream_options.include_usage, true);
   assert.equal(voice.file_mode, undefined);
-  assert.equal(voice.messages.at(-1).content[0].text, 'A question');
+  assert.equal(voice.max_tokens, 200);
+  assert.match(voice.messages.at(-1).content[0].image_url.url, /^data:image\/png;base64,/);
+  assert.equal(voice.messages.at(-1).content[1].text, 'A question');
+  assert.equal(voice.messages.at(-1).max_soft_tokens, 280);
   assert.equal(await page.getByTestId('voice-reply').count(), 0);
   await page.evaluate(() => window.finish());
   await page.getByText('Answer complete.', { exact: true }).waitFor();
@@ -184,6 +197,10 @@ async function smoke(page, base) {
   const end = await stats();
   assert.equal(end.opened, end.closed);
   assert.equal(await page.getByTestId('voice-reply').count(), 1);
+  for (const width of [320, 360, 720, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    assert.equal(await page.evaluate(() => document.body.scrollWidth - innerWidth), 0);
+  }
   assert.deepEqual(errors, []);
 }
 

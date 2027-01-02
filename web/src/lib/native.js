@@ -125,6 +125,12 @@ export function serves(m, want) {
   return kind === want;
 }
 
+export function voiceFamily(m) {
+  if (m?.audio_out) return m.audio_out;
+  if (!m?.capabilities?.includes('speech-to-speech')) return '';
+  return m.kind === 'speech' ? 'haru' : m.kind === 'chat' ? 'lfm3_omni' : '';
+}
+
 const PAGES = {
   chat: 'chat', decision: 'decide', voice: 'voice', image: 'image', video: 'video',
   transcription: 'transcribe', speech: 'speak', isolation: 'isolate', embedding: 'embed',
@@ -146,7 +152,7 @@ const TOOLS = {
   chat: ['Chat', 'conversation questions', { 'image-input': 'images vision', 'audio-input': 'audio', 'video-input': 'video', tools: 'tools', thinking: 'reasoning' }],
   decision: ['Decisions', 'choices scores classify', { choice: 'choice', 'image-input': 'images', 'video-input': 'video' }],
   language: ['Text tools', 'tokenize detokenize tokens complete completion prompts'],
-  voice: ['Voice chat', 'speech to speech recording', { 'voice-cloning': 'clone a voice' }],
+  voice: ['Voice chat', 'speech to speech recording', { 'voice-cloning': 'clone a voice', 'image-input': 'images vision' }],
   image: ['Images', 'image', {
     'text-to-image': 'generate', 'image-to-image': 'transform', 'image-edit': 'edit', inpainting: 'inpaint mask',
     control: 'control', 'layer-decomposition': 'separate layers RGBA', upscaling: 'upscale resolution', 'size-conditioning': 'SDXL framing',

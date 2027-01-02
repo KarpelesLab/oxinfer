@@ -1,6 +1,6 @@
 // Match each concrete input to its picker. One model can offer several
 // destinations for the same file (e.g. chat, editing and a control image).
-import { modelTools } from './native.js';
+import { modelTools, voiceFamily } from './native.js';
 import { imageFeatures } from './image.js';
 
 export function fileTools(models, type, features = {}) {
@@ -41,6 +41,9 @@ export function fileTools(models, type, features = {}) {
           if (audio && has('voice-cloning')) add(kind, 'Voice reference');
           break;
         case 'voice':
+          if (audio) add();
+          if (image && voiceFamily(model) === 'lfm3_omni' && (!caps.length || has('image-input'))) add('voice-image', 'Voice chat with an image');
+          break;
         case 'isolation':
         case 'audio_embedding':
           if (audio) add();

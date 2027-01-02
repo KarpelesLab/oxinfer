@@ -16,6 +16,7 @@ const models = [
   model('clone', 'speech', ['voice-cloning'], { voice_reference_text: true }),
   model('small', 'speech', ['text', 'text-to-speech', 'text-to-audio', 'audio-input', 'speech-to-text', 'voice-cloning', 'translation'], { voice_reference_text: false }),
   model('haru', 'speech', ['speech-to-speech'], { audio_out: 'haru' }),
+  model('omni', 'chat', ['text', 'speech-to-speech', 'image-input', 'audio-input'], { audio_out: 'lfm3_omni' }),
   model('sky', 'computer-use', ['image-input', 'computer-use'], { source: 'Accio-Lab/SkyCUA-27B', runtime: 'skycua' }),
   model('scan', 'ocr', ['ocr']), model('depth', 'depth'), model('segment', 'segmentation'),
   model('ltx', 'video', ['text-to-video', 'image-input', 'audio-input', 'video-input'], { video_pipeline: 'ltx' }),
@@ -609,12 +610,45 @@ async function smoke(page, url) {
   await openResult(page.locator('.clips .clip').first(), 'voice:haru');
   assert.equal(uploads.length, 2);
   await select('Reuse voice reference', 'file-2');
+  await label('End after silence (s)').fill('1.5');
+  await label('Longest answer (s)').fill('20');
+  await label('Top-p').fill('1.1');
+  assert(await button('Send').isDisabled());
+  await label('Top-p').fill('0.8');
+  await label('Top-k').fill('12');
+  await label('Temperature').fill('0');
   await button('Send').click();
   await page.getByText('Welcome!', { exact: true }).waitFor();
   const voice = requests['/v1/chat/completions'];
   assert.equal(voice.audio.voice_reference, 'file-2');
   assert.equal(voice.messages.at(-1).content[0].file_id, 'file-clip1');
   assert.equal(voice.file_mode, 'reference');
+  assert.equal(voice.max_reply_seconds, 20);
+  assert.equal(voice.end_silence_seconds, 1.5);
+  assert.equal(voice.temperature, 0);
+  assert.equal(voice.top_p, .8);
+  assert.equal(voice.top_k, 12);
+  assert.equal(voice.max_tokens, undefined);
+  assert.equal(await label('Images').count(), 0);
+  await go('Tools', 'Files');
+  await openWith('file-1', 'voice-image:omni');
+  await label('Tokens per image').fill('140');
+  await select('Reuse recording', 'file-2');
+  await label('Max reply slots').fill('123');
+  await label('Text').fill('Use both inputs.');
+  await button('Send').click();
+  await page.getByText('Welcome!', { exact: true }).waitFor();
+  const spoken = requests['/v1/chat/completions'];
+  assert.equal(spoken.model, 'omni');
+  assert.equal(spoken.max_tokens, 123);
+  assert.equal(spoken.max_reply_seconds, undefined);
+  assert.deepEqual(spoken.messages.at(-1), { role: 'user', max_soft_tokens: 140, content: [
+    { type: 'image_url', file_id: 'file-1' }, { type: 'input_audio', file_id: 'file-2' }, { type: 'text', text: 'Use both inputs.' },
+  ] });
+  assert.equal(uploads.length, 2);
+  await openResult(page.locator('.turns .turn').first(), 'transcription:small');
+  await page.locator('audio[src*="file-reply"]').waitFor();
+  assert.equal(uploads.length, 2);
 
   await go('Tools', 'Decisions');
   await select('Use temporary file', 'file-1');
