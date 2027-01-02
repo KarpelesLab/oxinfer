@@ -319,7 +319,6 @@ pub(crate) const FLAT: &[&str] = &[
 /// the same bits). One dispatched with more threads than its pipeline takes goes out with
 /// the largest multiple of 32 it takes, over the same grid.
 pub(crate) const ANY: &[&str] = &[
-    "cd_attn",
     "d41_amax",
     "d41_amax_fin",
     "d41_collapse",

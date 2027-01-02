@@ -289,6 +289,42 @@ with only this change reduced encoder time from 135 to 132 ms for one chunk,
 441 to 427 ms for three, and 1,439 to 1,392 ms for nine. The full transcript
 JSON matched byte for byte on all three inputs.
 
+### Timing word timestamps and decoder steps
+
+Use the transcribe example to time warm runs without reloading the checkpoint
+or decoding the input file on each pass. Timings go to stderr. The final
+transcript goes to stdout. Add `--also AUDIO` to time an entire batch.
+
+```sh
+cargo run --profile ci --all-features --example transcribe -- \
+  CohereLabs/cohere-transcribe-2.0 speech.wav --device metal --precision bf16 \
+  --language en --words --json --warmup 1 --reps 3 > transcript.json
+```
+
+Each Metal decoder layer now runs one self-attention and one cross-attention
+dispatch per step. The corresponding kernel normalizes the query and computes
+scores in groups of 16 four-float loads. Each self-attention group rotates
+its own query and key. Groups sharing a key use a local copy of the current
+row, and only the first writes that row to the cache for the next token.
+
+On an M3 Ultra, a 15.65 s locally synthesized English clip and repetitions of
+its PCM gave these times with word timestamps. Each entry averages two run
+medians, reversing build order on the second pass. All runs used a BF16
+encoder and an explicit language. Decoder times include cache setup. The
+total also includes feature extraction and word alignment.
+
+| Decoder | Audio | Tokens | Decoder before → after | Total before → after |
+|---|---:|---:|---:|---:|
+| BF16 | 15.65 s | 75 | 126 → 115 ms | 235 → 223 ms |
+| BF16 | 62.58 s | 300 | 297 → 266 ms | 637 → 606 ms |
+| BF16 | 219.03 s | 1,050 | 386 → 366 ms | 1,631 → 1,619 ms |
+| Q8 | 62.58 s | 300 | 283 → 252 ms | 622 → 590 ms |
+| Q4 | 62.58 s | 300 | 294 → 263 ms | 632 → 601 ms |
+
+All five comparisons retained the transcript, tokens and word timings.
+Segment mean log probabilities differed by less than 0.00000001. These
+checks measure speed and consistency on repeated speech.
+
 ### DGX Spark (GB10)
 
 One DGX Spark (GB10, sm_121, 20 Arm cores), December 9, the machine's cluster server idle; 321.3

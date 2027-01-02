@@ -7,7 +7,7 @@
 //! The decoder's steps ([`MetalCohereDec`]) run there too: up to [`DEC_ROWS`] rows a step (a
 //! token of each of several chunks), each matrix read once for all of them (the multi-token
 //! matvecs of the decode plans), the per-head norms, RoPE and the cache stores and both
-//! attentions (`cd_qk`, `cd_attn`) per row over its own chunk's caches, in one command buffer.
+//! attentions (`cd_self`, `cd_cross`) per row over its own chunk's caches, in one command buffer.
 
 use super::decode::{FastEnc, Fns, MvMode, MvWeight, MvkPipe, NormParams, encode_mvk_t, mv_variant, run_concurrent};
 use super::*;
@@ -646,7 +646,7 @@ impl MetalCohere {
 
 /// Most rows a decoder step takes (the multi-token matvecs' widest class).
 const DEC_ROWS: usize = 16;
-/// Most keys `cd_attn` takes (`CD_MAXK` in the shader).
+/// Maximum keys per decoder attention group (`CD_MAXK` in the shader).
 const CD_MAXK: usize = 4096;
 
 /// Buffer slots of a decoder session.
@@ -714,8 +714,8 @@ pub(crate) struct MetalCohereDec {
     be: &'static MetalBackend,
     f: Fns,
     norm: Id,
-    qk: Id,
-    attn: Id,
+    self_attn: Id,
+    cross_attn: Id,
     bufs: Vec<DBuf>,
     prep: Option<DecPrep>,
     /// The sequences: their cross rows' offsets and counts, their next positions.
@@ -730,29 +730,16 @@ pub(crate) struct MetalCohereDec {
 unsafe impl Send for MetalCohereDec {}
 
 #[repr(C)]
-struct Cdq {
-    nh: u32,
-    nkv: u32,
-    hd: u32,
-    rope: u32,
-    eps: f32,
-    scale: f32,
-    max_len: u32,
-    slots: u32,
-    layer: u32,
-    _p: [u32; 3],
-}
-
-#[repr(C)]
 struct Cda {
     nh: u32,
     nkv: u32,
     hd: u32,
-    cross: u32,
     max_len: u32,
     slots: u32,
     layer: u32,
     sum_n: u32,
+    eps: f32,
+    scale: f32,
 }
 
 impl MetalBackend {
@@ -762,8 +749,8 @@ impl MetalBackend {
             be: self,
             f: Fns::new(self),
             norm: self.named_pipeline("dec_rms_norm")?,
-            qk: self.named_pipeline("cd_qk")?,
-            attn: self.named_pipeline("cd_attn")?,
+            self_attn: self.named_pipeline("cd_self")?,
+            cross_attn: self.named_pipeline("cd_cross")?,
             bufs: (0..NDBUF)
                 .map(|_| DBuf {
                     id: std::ptr::null_mut(),
@@ -921,6 +908,7 @@ impl MetalCohereDec {
             && nh.is_multiple_of(nkv)
             && hd.is_multiple_of(32)
             && (32..=256).contains(&hd)
+            && hd <= self.be.max_threads(self.self_attn).min(self.be.max_threads(self.cross_attn))
             && (1..=CD_MAXK).contains(&max_len)
             && (1..=32768).contains(&m.inter)
             && (1..=1048576).contains(&m.vocab)
@@ -1175,37 +1163,8 @@ impl DecSession for MetalCohereDec {
                 (sx, sy, 0),
             );
         };
-        let qk = |e: &FastEnc, l: usize, nkh: usize, rope: bool, qn: usize, kn: usize| {
-            e.pipe(self.qk);
-            e.buf(id(D::Q), 0, 0);
-            e.buf(id(D::K), 0, 1);
-            e.buf(id(D::V), 0, 2);
-            e.buf(cst, qn, 3);
-            e.buf(cst, kn, 4);
-            e.buf(id(D::Cs), 0, 5);
-            e.buf(id(D::Meta), 0, 6);
-            e.buf(id(D::SelfK), 0, 7);
-            e.buf(id(D::SelfV), 0, 8);
-            e.bytes(
-                &Cdq {
-                    nh: nh as u32,
-                    nkv: nkh as u32,
-                    hd: hd as u32,
-                    rope: rope as u32,
-                    eps: m.eps,
-                    scale,
-                    max_len: max_len as u32,
-                    slots: s as u32,
-                    layer: l as u32,
-                    _p: [0; 3],
-                },
-                9,
-            );
-            e.dispatch((nh + 2 * nkh, t), hd);
-            e.barrier();
-        };
         let attn = |e: &FastEnc, l: usize, cross: bool| {
-            e.pipe(self.attn);
+            e.pipe(if cross { self.cross_attn } else { self.self_attn });
             e.buf(id(D::Q), 0, 0);
             e.buf(id(if cross { D::CrossK } else { D::SelfK }), 0, 1);
             e.buf(id(if cross { D::CrossV } else { D::SelfV }), 0, 2);
@@ -1216,14 +1175,23 @@ impl DecSession for MetalCohereDec {
                     nh: nh as u32,
                     nkv: if cross { nh } else { nkv } as u32,
                     hd: hd as u32,
-                    cross: cross as u32,
                     max_len: max_len as u32,
                     slots: s as u32,
                     layer: l as u32,
                     sum_n: sum_n as u32,
+                    eps: m.eps,
+                    scale,
                 },
                 5,
             );
+            let nm = &pr.norms[l];
+            e.buf(cst, nm[if cross { 4 } else { 1 }], 6);
+            if !cross {
+                e.buf(cst, nm[2], 7);
+                e.buf(id(D::Cs), 0, 8);
+                e.buf(id(D::K), 0, 9);
+                e.buf(id(D::V), 0, 10);
+            }
             e.dispatch((nh, t), hd);
             e.barrier();
         };
@@ -1236,7 +1204,6 @@ impl DecSession for MetalCohereDec {
                 mv(e, &w[1], None, MvMode::Store, D::H, D::K, d, kvd);
                 mv(e, &w[2], None, MvMode::Store, D::H, D::V, d, kvd);
                 e.barrier();
-                qk(e, li, nkv, true, nm[1], nm[2]);
                 attn(e, li, false);
                 mv(e, &w[3], None, MvMode::Add, D::Att, D::X, d, d);
                 e.barrier();
@@ -1244,7 +1211,6 @@ impl DecSession for MetalCohereDec {
                 norm(e, nm[3]);
                 mv(e, &w[4], None, MvMode::Store, D::H, D::Q, d, d);
                 e.barrier();
-                qk(e, li, 0, false, nm[4], nm[4]);
                 attn(e, li, true);
                 mv(e, &w[5], None, MvMode::Add, D::Att, D::X, d, d);
                 e.barrier();
