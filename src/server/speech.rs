@@ -186,6 +186,15 @@ struct Spoken {
     finished: bool,
 }
 
+/// One second or less per event. Report the actual sample rate from
+/// the codec with every piece, so players can start on the first one.
+fn spoken_chunks(id: &str, samples: &[f32], rate: u32, mut send: impl FnMut(Value) -> bool) -> bool {
+    samples.chunks((rate as usize).clamp(1, 24_000)).all(|piece| {
+        let data = crate::b64::encode(&crate::tts::pcm16_bytes(piece));
+        send(json!({"audio": {"id": id, "sample_rate": rate, "data": data}}))
+    })
+}
+
 /// `POST /v1/chat/completions` with `modalities` holding `audio`: LFM3-Omni (a chat model) or
 /// Haru (a speech model). Only the system prompt and the last user message are read; the reply
 /// is `message.audio` (`data`: base64 in `audio.format`, `transcript`: its text), streamed as
@@ -231,7 +240,7 @@ pub(super) fn spoken_chat(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     let include_usage = input.include_usage;
     let stream = input.stream;
     let api2 = api.clone();
-    let run = move |on_text: &mut dyn FnMut(&str), on_audio: &mut dyn FnMut(&[f32]) -> bool| -> ApiResult<Spoken> {
+    let run = move |on_text: &mut dyn FnMut(&str), on_audio: &mut dyn FnMut(&[f32], u32) -> bool| -> ApiResult<Spoken> {
         let _temp = &temp;
         if kind == Kind::Chat {
             let lease = api2.models.acquire_chat(&input.model, None)?;
@@ -255,7 +264,7 @@ pub(super) fn spoken_chat(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
             let r = engine
                 .speak_omni(&input.text, &input.media, &o, on_text)
                 .map_err(|e| ApiError::new(500, format!("{e:#}")))?;
-            on_audio(&r.samples);
+            on_audio(&r.samples, r.sample_rate);
             Ok(Spoken {
                 text: r.text,
                 samples: r.samples,
@@ -310,7 +319,7 @@ pub(super) fn spoken_chat(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
                     if !text.is_empty() {
                         on_text(text);
                     }
-                    on_audio(audio)
+                    on_audio(audio, rate)
                 })
                 .map_err(|e| ApiError::new(500, format!("{e:#}")))?;
             Ok(Spoken {
@@ -330,7 +339,7 @@ pub(super) fn spoken_chat(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
         })
     };
     if !stream {
-        let s = run(&mut |_| {}, &mut |_| true)?;
+        let s = run(&mut |_| {}, &mut |_, _| true)?;
         let data = crate::b64::encode(&encode_audio(&s.samples, s.rate, &out.format));
         let msg = json!({
             "role": "assistant",
@@ -371,21 +380,12 @@ pub(super) fn spoken_chat(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
                         alive = send(&chunk(json!({"audio": {"id": audio_id, "transcript": t}}), Value::Null));
                     }
                 },
-                &mut |a| {
-                    // In pieces of at most a second (24000 samples).
-                    for piece in a.chunks(24_000) {
-                        let data = crate::b64::encode(&crate::tts::pcm16_bytes(piece));
-                        if !send(&chunk(json!({"audio": {"id": audio_id, "data": data}}), Value::Null)) {
-                            return false;
-                        }
-                    }
-                    true
-                },
+                &mut |a, rate| spoken_chunks(&audio_id, a, rate, |delta| send(&chunk(delta, Value::Null))),
             );
             match r {
                 Ok(s) => {
                     let mut last = chunk(
-                        json!({"audio": {"id": audio_id, "expires_at": created + 3600}}),
+                        json!({"audio": {"id": audio_id, "expires_at": created + 3600, "sample_rate": s.rate}}),
                         json!(if s.finished { "stop" } else { "length" }),
                     );
                     if include_usage {
@@ -461,4 +461,33 @@ pub(super) fn omni_speech(api: &Arc<Api>, body: &Value, model: &str, input: &str
 /// Whether `/v1/audio/speech` should go to [`omni_speech`] for `model`.
 pub(super) fn speech_goes_to_omni(api: &Api, model: &str) -> bool {
     matches!(api.models.kind_of(model), Ok(Kind::Chat)) && is_omni(api, model)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spoken_chunks_preserve_rate_pcm_and_cancellation() {
+        let mut samples = vec![0.; 16_001];
+        samples[15_999] = -0.5;
+        samples[16_000] = 0.25;
+        let mut parts = Vec::new();
+        assert!(spoken_chunks("audio_1", &samples, 16_000, |v| {
+            let a = &v["audio"];
+            assert_eq!(a["sample_rate"], 16_000);
+            assert_eq!(a["id"], "audio_1");
+            parts.push(crate::b64::decode(a["data"].as_str().unwrap()).unwrap());
+            true
+        }));
+        assert_eq!((parts[0].len(), parts[1].len()), (32_000, 2));
+        assert_eq!(parts.concat(), crate::tts::pcm16_bytes(&samples));
+
+        let mut count = 0;
+        assert!(!spoken_chunks("audio_2", &samples, 16_000, |_| {
+            count += 1;
+            false
+        }));
+        assert_eq!(count, 1);
+    }
 }

@@ -250,9 +250,11 @@ audio, `transcript` its text, `id`, `expires_at`; `content` is null), from two k
 
 `audio.format` is `wav` (default) or `pcm16` (16-bit little-endian mono at 24 kHz). With
 `"stream": true` (`pcm16` only, as OpenAI) the chunks carry `delta.audio.transcript` as the text
-grows and `delta.audio.data` (base64 PCM16, at most a second each: Haru's as it is made,
-LFM3-Omni's once its codec has decoded the reply), then a `finish_reason`, `usage` with
-`stream_options.include_usage`, and `data: [DONE]`.
+grows and `delta.audio.data` (base64 PCM16, at most a second each). Haru sends audio
+as it generates it. LFM3-Omni sends audio once its codec has decoded the reply. Each
+audio data chunk and the final chunk carry `delta.audio.sample_rate` in Hz. The final
+chunk includes `finish_reason` and, with `stream_options.include_usage`, `usage`.
+The stream ends with `data: [DONE]`.
 
 `POST /v1/audio/speech` on LFM3-Omni is its text to speech (`voice` `female`, the default, or
 `male`; `instructions` replaces the system prompt "Perform TTS in American English using a
