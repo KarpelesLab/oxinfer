@@ -11,7 +11,8 @@
 //!
 //! `PASS_PROMPT=1` times a fresh session reading each prompt length in one pass
 //! through `lm_prefill` (the model's prompt GEMM, no logits or recording). This mode
-//! ignores MODES. It warms each length once and reports throughput and a hash of
+//! ignores MODES. `PASS_CHUNK=N` splits a prompt into passes of at most N tokens.
+//! It warms each length once and reports throughput and a hash of
 //! every final hidden row. `PASS_DEVICE` selects cpu (default), auto, cuda, metal
 //! or vulkan. `PASS_QUANT` selects bf16 (default), q8 or q4 for dense weights.
 //! Weights are memory-mapped by default. `PASS_HEAP=1` requests a copy
@@ -185,6 +186,15 @@ fn bench_prompts(model: &QwenModel<'_>, threads: &str, counts: &[usize], repeats
     let vocab = model.cfg.vocab_size.min(100_000);
     anyhow::ensure!(vocab > 0, "empty vocabulary");
     let profile = std::env::var_os("PASS_PROFILE").is_some();
+    let chunk = std::env::var("PASS_CHUNK")
+        .ok()
+        .map(|s| s.parse::<usize>())
+        .transpose()?
+        .unwrap_or(usize::MAX);
+    anyhow::ensure!(chunk > 0, "PASS_CHUNK must be positive");
+    if chunk < usize::MAX {
+        eprintln!("prompt chunk {chunk} tokens");
+    }
     let decode = std::env::var("PASS_DECODE")
         .ok()
         .map(|s| s.parse::<usize>())
@@ -201,16 +211,23 @@ fn bench_prompts(model: &QwenModel<'_>, threads: &str, counts: &[usize], repeats
             if profile && i == repeats {
                 oxinfer::prof::reset();
             }
-            let start = Instant::now();
-            let rows = oxinfer::kernels::lm_prefill(|| model.forward_hidden_mm(&mut session, &tokens, &[]));
-            let elapsed = start.elapsed().as_secs_f64();
+            let mut elapsed = 0.;
+            let mut h = 1u64;
+            let mut last = Vec::new();
+            for (j, part) in tokens.chunks(chunk).enumerate() {
+                let start = Instant::now();
+                let rows = oxinfer::kernels::lm_prefill(|| model.forward_hidden_mm(&mut session, part, &[]));
+                elapsed += start.elapsed().as_secs_f64();
+                for &v in &rows {
+                    anyhow::ensure!(v.is_finite(), "non-finite prompt output at {t} tokens");
+                    h = (h ^ u64::from(v.to_bits())).wrapping_mul(0x100000001b3);
+                }
+                if decode > 0 && j + 1 == t.div_ceil(chunk) {
+                    last = rows;
+                }
+            }
             if profile && i == repeats {
                 oxinfer::prof::report(elapsed, t);
-            }
-            let mut h = 1u64;
-            for &v in &rows {
-                anyhow::ensure!(v.is_finite(), "non-finite prompt output at {t} tokens");
-                h = (h ^ u64::from(v.to_bits())).wrapping_mul(0x100000001b3);
             }
             if i == 0 {
                 hash = h;
@@ -222,7 +239,7 @@ fn bench_prompts(model: &QwenModel<'_>, threads: &str, counts: &[usize], repeats
                 continue;
             }
             let greedy = |scores: &[f32]| scores.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
-            let mut token = greedy(&model.logits(&rows[rows.len() - model.cfg.hidden_size..], 1));
+            let mut token = greedy(&model.logits(&last[last.len() - model.cfg.hidden_size..], 1));
             let _guard = oxinfer::pool::decode_scope();
             if profile && i == repeats {
                 oxinfer::prof::reset();
