@@ -1,7 +1,7 @@
 <script setup>
 import CallbackStatus from './CallbackStatus.vue';
 import { computed, nextTick, ref, shallowRef, watch } from 'vue';
-import { modelsOf, store } from '../lib/native.js';
+import { modelsOf, store, saveBlob } from '../lib/native.js';
 import { callbackIssue, running, submissionError } from '../lib/jobs.js';
 import { responseId, useBackgroundJobs } from '../lib/backgroundJobs.js';
 import CopyText from './CopyText.vue';
@@ -11,6 +11,8 @@ import JobCallback from './JobCallback.vue';
 import MediaInput from './MediaInput.vue';
 import ResponseInputs from './ResponseInputs.vue';
 import Reply from './Reply.vue';
+import ReplyFormat, { defaultSchema, replyFormat } from './ReplyFormat.vue';
+import { samplingFields, samplingIssue } from '../lib/sampling.js';
 import SettingsPanel from './SettingsPanel.vue';
 import TextActions from './TextActions.vue';
 import TokenProbabilities from './TokenProbabilities.vue';
@@ -37,6 +39,16 @@ const limit = ref(1024);
 const temperature = ref('');
 const seed = ref('');
 const inspect = ref(false);
+const candidates = ref(3);
+const sampling = ref({});
+const stops = ref('');
+const sequences = computed(() => stops.value.split('\n').filter(Boolean));
+const format = ref('');
+const schema = ref(defaultSchema);
+const structured = computed(() => {
+  try { return { format: replyFormat(format.value, schema.value, true) }; }
+  catch (e) { return { error: e.message }; }
+});
 const callback = ref(null);
 const previous = ref('');
 const parent = computed(() => jobs.value.find(j => j.id === previous.value));
@@ -61,7 +73,10 @@ const issue = computed(() => {
   if (current.value?.context_length && limit.value >= current.value.context_length) return 'Leave room for input in the context.';
   if (temperature.value !== '' && (!Number.isFinite(temperature.value) || temperature.value < 0 || temperature.value > 2)) return 'Choose a temperature from 0 to 2.';
   if (seed.value !== '' && (!Number.isSafeInteger(seed.value) || seed.value < 0)) return 'Use a nonnegative safe integer for the seed.';
-  return '';
+  if (inspect.value && (!Number.isInteger(candidates.value) || candidates.value < 0 || candidates.value > 20)) {
+    return 'Choose a whole number of top candidates from 0 to 20.';
+  }
+  return structured.value.error || samplingIssue(sampling.value, sequences.value);
 });
 const ready = computed(() => current.value && input.value.trim() && !working.value && !issue.value);
 const request = computed(() => ({
@@ -70,7 +85,10 @@ const request = computed(() => ({
   temperature: temperature.value === '' ? undefined : temperature.value,
   seed: seed.value === '' ? undefined : seed.value,
   reasoning: canThink.value && effort.value ? { effort: effort.value } : undefined,
-  top_logprobs: inspect.value ? 3 : undefined,
+  top_logprobs: inspect.value ? candidates.value : undefined,
+  ...Object.fromEntries(Object.entries(sampling.value).filter(([, value]) => Number.isFinite(value))),
+  stop: sequences.value.length ? sequences.value : undefined,
+  text: structured.value.format ? structured.value : undefined,
   max_soft_tokens: hasImage.value && imageTokens.value || undefined,
   pan_and_scan: canCrop.value && detail.value || undefined,
   // Keep counting and submission on the addressed server. Counting
@@ -171,6 +189,16 @@ const output = computed(() => data.value?.output || []);
 const calls = computed(() => output.value.filter(item => item.type === 'function_call'));
 const answer = computed(() => output.value.filter(item => item.type === 'message').flatMap(item => item.content || []).filter(p => p.type === 'output_text'));
 const text = computed(() => answer.value.map(p => p.text).join(''));
+const json = computed(() => ['json_object', 'json_schema'].includes(data.value?.text?.format?.type));
+const validJson = computed(() => {
+  if (!json.value || !text.value) return false;
+  try { JSON.parse(text.value); return true; } catch { return false; }
+});
+function save() {
+  // Preserve number precision and original whitespace.
+  const type = validJson.value ? 'application/json' : 'text/plain';
+  saveBlob(new Blob([text.value], { type }), validJson.value ? 'reply.json' : 'reply.txt');
+}
 const scores = computed(() => answer.value.flatMap(p => p.logprobs || []));
 const reasoning = computed(() => output.value.filter(item => item.type === 'reasoning').flatMap(item => item.content || []).map(p => p.text).join(''));
 const statuses = { queued: 'Queued', in_progress: 'Writing', completed: 'Complete', incomplete: 'Token limit reached', cancelled: 'Cancelled', failed: 'Failed' };
@@ -204,6 +232,19 @@ const statuses = { queued: 'Queued', in_progress: 'Writing', completed: 'Complet
           </select>
         </label>
         <label class="inline"><input type="checkbox" v-model="inspect" /> Include token probabilities</label>
+        <template v-if="inspect">
+          <label class="inline">Top candidates per token <input type="number" class="num" v-model="candidates" min="0" max="20" /></label>
+          <p class="hint">Use 0 for just the chosen tokens. Extra scores can slow generation.</p>
+        </template>
+        <details class="more">
+          <summary>Sampling and output</summary>
+          <label v-for="[key, label, min, max, step] in samplingFields" :key="key" class="inline">{{ label }}
+            <input class="num" type="number" :min="min" :max="max" :step="step" v-model="sampling[key]" placeholder="default" />
+          </label>
+          <label class="block">Stop sequences, one per line<textarea v-model="stops" class="field" rows="2"></textarea></label>
+          <ReplyFormat v-model:format="format" v-model:schema="schema" />
+          <p v-if="format" class="hint">A stop sequence or token limit can cut off the JSON reply.</p>
+        </details>
         <label class="block">Instructions<textarea v-model="instructions" class="field" rows="3" placeholder="Optional system message" /></label>
       </section>
     </SettingsPanel>
@@ -279,7 +320,11 @@ const statuses = { queued: 'Queued', in_progress: 'Writing', completed: 'Complet
             <summary>Reasoning</summary>
             <p>{{ reasoning }}</p>
           </details>
-          <Reply v-if="text" :text="text" />
+          <template v-if="text && json">
+            <p class="hint">{{ validJson ? 'JSON reply' : 'This reply is incomplete or invalid JSON. You can save the raw text.' }}</p>
+            <pre class="out mono">{{ text }}</pre>
+          </template>
+          <Reply v-else-if="text" :text="text" />
           <p v-if="calls.length" class="hint">This response requested a tool call. Supply tool results through the API to continue.</p>
           <p v-else-if="!text && ['completed', 'incomplete'].includes(data.status)" class="hint">No visible reply.</p>
           <TokenProbabilities v-if="scores.length" :scores="scores" />
@@ -288,6 +333,7 @@ const statuses = { queued: 'Queued', in_progress: 'Writing', completed: 'Complet
           <div class="row-actions wrap">
             <button v-if="!calls.length && ['completed', 'incomplete'].includes(data.status)" class="quiet" type="button" :disabled="!!working || !!job.operation" @click="continueFrom(job)">Follow up</button>
             <CopyText v-if="text" label="Copy reply" caption="Copy reply" :text="text" />
+            <button v-if="text" type="button" class="link" @click="save">{{ validJson ? 'Save JSON' : 'Save text' }}</button>
             <TextActions :text="text" />
             <button type="button" class="link" :disabled="!!job.operation" @click="update(job)">Refresh job</button>
             <button v-if="!running(data) || job.error" type="button" class="link" :disabled="!!job.operation || !!working" @click="forget(job)">Forget from tab</button>

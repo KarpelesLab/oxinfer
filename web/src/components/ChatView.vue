@@ -12,6 +12,7 @@ import { modelsOf, store } from '../lib/native.js';
 import DraftInsert from './DraftInsert.vue';
 import TextActions from './TextActions.vue';
 import Reply from './Reply.vue';
+import ReplyFormat, { defaultSchema, replyFormat } from './ReplyFormat.vue';
 import CopyText from './CopyText.vue';
 import TokenProbabilities from './TokenProbabilities.vue';
 import { runTool } from '../lib/tools.js';
@@ -80,7 +81,7 @@ const returnIds = ref(false);
 const topLogprobs = ref(3);
 const stops = ref('');
 const format = ref('');
-const schema = ref('{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}');
+const schema = ref(defaultSchema);
 const useTools = ref(props.initialTools);
 const toolChoice = ref('');
 const systemText = ref(props.system);
@@ -243,13 +244,7 @@ function nativeOptions(media, captioning) {
     options.logprobs = true;
     options.top_logprobs = topLogprobs.value;
   }
-  if (format.value === 'json_object') options.response_format = { type: 'json_object' };
-  if (format.value === 'json_schema') {
-    let definition;
-    try { definition = JSON.parse(schema.value); } catch { throw new Error('Enter a valid JSON schema.'); }
-    if (!definition || typeof definition !== 'object' || Array.isArray(definition)) throw new Error('The schema must be a JSON object.');
-    options.response_format = { type: 'json_schema', json_schema: { name: 'reply', strict: true, schema: definition } };
-  }
+  if (format.value) options.response_format = replyFormat(format.value, schema.value);
   return options;
 }
 
@@ -678,12 +673,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         <label v-if="fullSampling && canThink" class="block">Previous reasoning
           <select class="field" v-model="history"><option value="">Model default</option><option value="keep">Keep</option><option value="drop">Drop</option></select>
         </label>
-        <label v-if="fullSampling" class="block">Reply format
-          <select class="field" v-model="format"><option value="">Text</option><option value="json_object">JSON object</option><option value="json_schema">JSON schema</option></select>
-        </label>
-        <label v-if="fullSampling && format === 'json_schema'" class="block">Schema
-          <textarea v-model="schema" class="field mono" rows="6" spellcheck="false"></textarea>
-        </label>
+        <ReplyFormat v-if="fullSampling" v-model:format="format" v-model:schema="schema" />
       </details>
       <slot name="after" />
     </SettingsPanel>

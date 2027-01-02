@@ -186,6 +186,15 @@ attachments can fill the store quickly. **Count tokens** includes
 attachments and earlier turns when the model can count them. You can
 request a one-time [HTTPS callback](server.md#https-job-callbacks).
 
+Open **Sampling and output** to set top-p, top-k, min-p, a repetition
+penalty, a ban on repeated token sequences or up to 16 stop sequences.
+Leave settings blank for model defaults. Choose **JSON object** or
+**JSON schema** under **Reply format** to constrain the answer. **Save
+JSON** preserves the original text, including large numbers. If the
+reply ends partway through a value, use **Save text**. When inspecting
+token probabilities, choose from 0 to 20 candidates per token. Use 0 to
+get only the score of the chosen token.
+
 Choose **Run in background** and copy the response ID. The server keeps
 working after you close the tab. Return to the same server with the same
 key and choose **Open by ID** to check it later. Anyone sharing your key

@@ -2,6 +2,7 @@
 import SettingsPanel from './SettingsPanel.vue';
 import { computed, inject, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { readCompletion } from '../lib/completion.js';
+import { samplingFields, samplingIssue } from '../lib/sampling.js';
 import { store } from '../lib/native.js';
 import ModelPicker from './ModelPicker.vue';
 import TokenList from './TokenList.vue';
@@ -30,8 +31,7 @@ const echo = ref(false);
 const settings = ref({ max_tokens: 64, n: 1 });
 const fields = [
   ['max_tokens', 'Max tokens', 1], ['n', 'Choices per prompt', 1, 8], ['temperature', 'Temperature', 0, 2, 0.1],
-  ['top_p', 'Top-p', 0, 1, 0.05], ['top_k', 'Top-k', 0], ['min_p', 'Min-p', 0, 1, 0.05],
-  ['repetition_penalty', 'Repetition penalty', 0.01, null, 0.05], ['no_repeat_ngram_size', 'No repeat n-gram', 0],
+  ...samplingFields,
   ['seed', 'Seed'], ['logprobs', 'Top log probabilities', 0, 20],
 ];
 const stop = ref('');
@@ -107,6 +107,8 @@ function request() {
     }
     body.echo = echo.value;
     const sequences = stop.value.split('\n').filter(Boolean);
+    const invalid = samplingIssue(settings.value, sequences);
+    if (invalid) throw new Error(invalid);
     if (sequences.length) body.stop = sequences;
     for (const [key, value] of Object.entries(settings.value)) if (Number.isFinite(value)) body[key] = value;
   }

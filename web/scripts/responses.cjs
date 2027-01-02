@@ -13,6 +13,7 @@ async function smoke(page, base) {
   let role = 'admin', enabled = false, counted, stalled, delayed;
   const id = n => 'resp_' + n.toString(16).padStart(32, '0');
   const callback = 'https://example.org/notify?private=7';
+  const exact = '{"large":18446744073709551615,"html":"<img src=unused>"}';
   const complete = (obj, status = 'completed') => ({
     ...obj, status, output: [
       { type: 'reasoning', content: [{ type: 'reasoning_text', text: 'Working.' }] },
@@ -42,6 +43,12 @@ async function smoke(page, base) {
       started.push(body);
       const row = { id: id(started.length), object: 'response', status: 'queued', output: [], model: body.model, background: true };
       if (body.callback_url) row.callback_status = 'pending';
+      if (body.text) {
+        row.text = body.text;
+        const done = body.text.format.type === 'json_schema';
+        row.status = done ? 'completed' : 'incomplete';
+        row.output = [{ type: 'message', content: [{ type: 'output_text', text: done ? exact : '{"large":' }] }];
+      }
       stored.set(row.id, row);
       return send({ ...row, callback_url: body.callback_url });
     }
@@ -262,6 +269,57 @@ async function smoke(page, base) {
   assert.doesNotMatch(await page.locator('article').innerText(), /report.md|signature=|file-report|aGVsbG8=|notes.txt/);
   const saved = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, location.href, history.state]));
   assert.doesNotMatch(saved, /report.md|signature=|file-report|aGVsbG8=|notes.txt/);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await label('Prompt').fill('Write JSON');
+  await label('Include token probabilities').check();
+  await label('Top candidates per token').fill('21');
+  assert(await submit.isDisabled());
+  await label('Top candidates per token').fill('0');
+  await text('Sampling and output').click();
+  await label('Top-p').fill('0.8');
+  await label('Min-p').fill('0.01');
+  await label('No repeat n-gram').fill('0');
+  await label('Top-k').fill('7');
+  await label('Repetition penalty').fill('0');
+  assert(await submit.isDisabled());
+  await label('Repetition penalty').fill('1.05');
+  const stops = label('Stop sequences, one per line');
+  await stops.fill('a\n'.repeat(17));
+  assert(await submit.isDisabled());
+  await stops.fill('end\nstop');
+  const format = page.getByRole('combobox', { name: 'Reply format' });
+  await format.selectOption('json_schema');
+  await label('Schema').fill('{');
+  await text('Enter a valid JSON schema.').waitFor();
+  assert(await submit.isDisabled());
+  await label('Schema').fill('[]');
+  await text('The schema must be a JSON object.').waitFor();
+  assert(await button('Count tokens').isDisabled());
+  const schema = { type: 'object', properties: { large: { type: 'integer' }, html: { type: 'string' } } };
+  await label('Schema').fill(JSON.stringify(schema));
+  await button('Count tokens').click();
+  await text('23 input tokens').waitFor();
+  assert.deepEqual(counted, {
+    model: 'Gemma-3-demo', input: 'Write JSON', max_output_tokens: 1024, store: true, top_logprobs: 0,
+    top_p: 0.8, top_k: 7, min_p: 0.01, repetition_penalty: 1.05, no_repeat_ngram_size: 0, stop: ['end', 'stop'],
+    text: { format: { type: 'json_schema', name: 'reply', strict: true, schema } },
+  });
+  await submit.click();
+  await text('JSON reply').waitFor();
+  assert.deepEqual(started.at(-1), { ...counted, background: true });
+  assert.equal(await page.locator('article img').count(), 0);
+  const [savedJson] = await Promise.all([page.waitForEvent('download'), button('Save JSON').click()]);
+  assert.equal(savedJson.suggestedFilename(), 'reply.json');
+  assert.equal(await require('node:fs/promises').readFile(await savedJson.path(), 'utf8'), exact);
+  await label('Prompt').fill('More JSON');
+  await format.selectOption('json_object');
+  await submit.click();
+  await page.getByText(/incomplete or invalid JSON/).waitFor();
+  assert.deepEqual(started.at(-1).text, { format: { type: 'json_object' } });
+  assert.equal(await button('Save JSON').count(), 0);
+  const [fragment] = await Promise.all([page.waitForEvent('download'), button('Save text').click()]);
+  assert.equal(fragment.suggestedFilename(), 'reply.txt');
+  assert.equal(await require('node:fs/promises').readFile(await fragment.path(), 'utf8'), '{"large":');
   assert.deepEqual(errors, []);
 }
 
@@ -272,7 +330,7 @@ async function main() {
   try {
     browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
     await smoke(await browser.newPage(), vite.resolvedUrls.local[0]);
-    console.log('Background replies, attachments, storage access, token counts, callbacks, continuation, cancellation and resume passed.');
+    console.log('Background replies, attachments, JSON export, sampling, storage access, token counts, callbacks, continuation, cancellation and resume passed.');
   } finally {
     await browser?.close();
     await vite.close();
