@@ -14,7 +14,7 @@
 use super::ApiError;
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -377,6 +377,20 @@ pub struct RequestInfo {
 }
 
 impl RequestInfo {
+    /// A short burst (e.g. the first speculative block) can look much faster
+    /// than the rest of the reply. Only count sustained, local text decoding.
+    pub(crate) fn decode_rate(&self) -> Option<f64> {
+        let rate = self.tokens_per_sec?;
+        (self.peer.is_none()
+            && !self.cancelling
+            && matches!(self.kind, "chat" | "completion")
+            && self.tokens >= 16
+            && rate.is_finite()
+            && rate > 0.0
+            && (self.tokens - 1) as f64 / rate >= 0.25)
+            .then_some(rate)
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "id": self.id,
@@ -430,6 +444,9 @@ fn room_holders(infos: &mut [RequestInfo]) {
 pub(crate) struct Activity {
     tasks: Mutex<Vec<Arc<Task>>>,
     recent: Mutex<VecDeque<Value>>,
+    /// Only the model, time and decode rate of a completed local answer.
+    /// Independent of the status page, where unrelated requests turn over quickly.
+    decode: Mutex<VecDeque<(String, Instant, f64)>>,
     next: AtomicU64,
     /// Requests served, and cancelled, since the start.
     served: AtomicU64,
@@ -464,7 +481,6 @@ impl Drop for Registration {
     fn drop(&mut self) {
         let a = &self.activity;
         lock(&a.tasks).retain(|t| !Arc::ptr_eq(t, &self.task));
-        a.notify();
         let (outcome, status) = match self.outcome {
             _ if self.task.cancelled() => ("cancelled", Some(499)),
             Some(o) => o,
@@ -474,7 +490,17 @@ impl Drop for Registration {
         if outcome == "cancelled" {
             a.cancelled.fetch_add(1, Ordering::Relaxed);
         }
-        let mut v = self.task.info().to_json();
+        let info = self.task.info();
+        if outcome == "ok"
+            && let Some(model) = info.model.as_deref()
+            && let Some(rate) = info.decode_rate()
+        {
+            let mut decode = lock(&a.decode);
+            decode.push_front((super::learn::base_model(model).to_owned(), Instant::now(), rate));
+            decode.truncate(128);
+        }
+        a.notify();
+        let mut v = info.to_json();
         v["outcome"] = json!(outcome);
         v["status"] = json!(status);
         let mut r = lock(&a.recent);
@@ -488,6 +514,7 @@ impl Activity {
         Self {
             tasks: Mutex::new(Vec::new()),
             recent: Mutex::new(VecDeque::new()),
+            decode: Mutex::new(VecDeque::new()),
             next: AtomicU64::new(1),
             served: AtomicU64::new(0),
             cancelled: AtomicU64::new(0),
@@ -659,6 +686,31 @@ impl Activity {
 
     pub fn recent(&self) -> Vec<Value> {
         lock(&self.recent).iter().cloned().collect()
+    }
+
+    /// Per-model median of up to nine recent replies. Each reply contributes
+    /// once, regardless of length, polling frequency or how many ran together.
+    pub(crate) fn session_rates(&self) -> BTreeMap<String, (f64, usize)> {
+        let history = lock(&self.decode);
+        let mut samples = BTreeMap::<&str, Vec<f64>>::new();
+        for (model, at, rate) in history.iter() {
+            if at.elapsed().as_secs() >= 1800 {
+                break;
+            }
+            let rates = samples.entry(model).or_default();
+            if rates.len() < 9 {
+                rates.push(*rate);
+            }
+        }
+        samples
+            .into_iter()
+            .map(|(model, mut rates)| {
+                rates.sort_unstable_by(f64::total_cmp);
+                let n = rates.len();
+                let median = (rates[(n - 1) / 2] + rates[n / 2]) * 0.5;
+                (model.to_owned(), (median, n))
+            })
+            .collect()
     }
 
     pub fn counters(&self) -> (u64, u64) {
@@ -1120,6 +1172,39 @@ pub(crate) fn gpu_json() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_speed_counts_each_completed_local_reply_once() {
+        let a = Arc::new(Activity::new());
+        let answer = |tokens, ms, peer: Option<&str>, outcome| {
+            let mut r = a.start("chat", "/v1/messages", Some("org/m@a".into()), None, None, None);
+            {
+                let mut s = r.task.state();
+                s.tokens = tokens;
+                s.peer = peer.map(str::to_owned);
+                let first = Instant::now();
+                s.first_token = Some(first);
+                s.last_token = Some(first + std::time::Duration::from_millis(ms));
+            }
+            r.finish(outcome, None);
+        };
+        answer(8, 500, None, "ok");
+        answer(50, 10, None, "ok");
+        answer(50, 1000, Some("other"), "ok");
+        answer(50, 1000, None, "cancelled");
+        answer(50, 1000, None, "error");
+        assert!(a.session_rates().is_empty());
+        answer(48, 1000, None, "ok");
+        answer(50, 1000, None, "ok");
+        assert_eq!(a.session_rates()["org/m"], (48.0, 2));
+        answer(151, 1000, None, "ok");
+        assert_eq!(a.session_rates()["org/m"], (49.0, 3));
+        for _ in 0..130 {
+            answer(27, 1000, None, "ok");
+        }
+        assert_eq!(a.session_rates()["org/m"], (26.0, 9));
+        assert_eq!(lock(&a.decode).len(), 128);
+    }
 
     /// A client watched ([`Task::watch_client`]) is asked once per [`CLIENT_LOOK_MS`] at most
     /// (not at every check, which comes at every token), and its leaving cancels the request;

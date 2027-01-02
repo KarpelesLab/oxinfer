@@ -17,8 +17,8 @@
 //! (the node id last), so that every member gives the same answer from the same figures and a
 //! figure that moves a little between two polls does not move the model.
 //!
-//! The speeds come, in this order of preference, from what was observed (the tokens per second
-//! this model reached on that member), from what the member measured of itself (its CPU kernels'
+//! The speeds come, in this order of preference, from what was observed (the median per-session
+//! decode rate on that member), from what the member measured of itself (its CPU kernels'
 //! rates, [`crate::advisor::calibrate`], published as `speed` in its state), and from its
 //! hardware alone (cores; a GPU's backend, its reference device scaled by the device's memory
 //! bandwidth, [`crate::advisor::gpu_scale`]; whether the backend decodes the model's family at
@@ -538,8 +538,18 @@ pub(crate) struct Node {
     pub loading: bool,
     /// It is the front of a split of the model, with this member (a node id).
     pub split_with: Option<String>,
-    /// Tokens per second this model reached there (the best seen since it started).
+    /// Tokens per second for one session of this model on this member.
     pub observed: Option<f64>,
+}
+
+/// Earlier members send only the aggregate peak across concurrent requests.
+/// Fall back to an estimate for them, as for a model with no recent samples.
+pub(crate) fn session_rate(load: &Value, id: &str) -> Option<f64> {
+    load.get("models")?
+        .get(id)?
+        .get("session_tokens_per_sec")?
+        .as_f64()
+        .filter(|x| x.is_finite() && *x > 0.0)
 }
 
 impl Node {
@@ -656,12 +666,7 @@ impl Node {
                 self.reserved = self.reserved.saturating_sub(n("need"));
             }
         }
-        self.observed = raw
-            .pointer("/load/models")
-            .and_then(|m| m.get(id))
-            .and_then(|m| m.get("peak_tokens_per_sec"))
-            .and_then(Value::as_f64)
-            .filter(|x| *x > 0.0);
+        self.observed = raw.get("load").and_then(|load| session_rate(load, id));
         self
     }
 

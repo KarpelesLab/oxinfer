@@ -852,6 +852,26 @@ fn real_cluster(files: u64) -> Vec<Node> {
     real_cluster_of(&real_states(), files)
 }
 
+#[test]
+fn glimmer_placement_never_compares_a_batch_peak_to_one_session() {
+    let model = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q8_0";
+    let bytes = 29_612_982_752;
+    let m = Model::new(model, Some("chat"), &[], bytes, bytes, true);
+    let mut nodes = real_cluster(bytes);
+    let mut raw = json!({"load": {"models": {model: {"peak_tokens_per_sec": 150.7}}}});
+    let loaded = json!({"loaded": true});
+    nodes[0] = nodes[0].clone().with_entry(Some(&loaded), &raw, model);
+    assert!(nodes[0].observed.is_none());
+    let opts = rank(&m, &nodes, 0, Purpose::Request, &POLICY);
+    let (s, l) = (est(&opts, &nodes, "shiro"), est(&opts, &nodes, "gpujp"));
+    assert!((45.0..55.0).contains(&s) && (24.0..28.0).contains(&l), "{s} {l}");
+    raw["load"]["models"][model]["session_tokens_per_sec"] = json!(47.2);
+    nodes[0] = nodes[0].clone().with_entry(Some(&loaded), &raw, model);
+    let opts = rank(&m, &nodes, 0, Purpose::Request, &POLICY);
+    assert_eq!(est(&opts, &nodes, "shiro"), 47.2);
+    assert_eq!(est(&opts, &nodes, "gpujp"), l);
+}
+
 /// The estimate of the whole model on member `name`.
 fn est(opts: &[Opt], nodes: &[Node], name: &str) -> f64 {
     opts.iter()
@@ -1554,7 +1574,7 @@ fn hostile_member_states_are_read_and_ranked() {
             "id": "Qwen/Qwen3-32B", "loaded": true, "requests": 0, "memory": 30 * GB, "vram": 30 * GB,
             "need": 30 * GB, "idle_secs": 5.0, "state": "loaded", "arch": "qwen3", "split": {"worker": "b2"},
         }]);
-        s["load"]["models"] = json!({"Qwen/Qwen3-32B": {"peak_tokens_per_sec": 30.0}});
+        s["load"]["models"] = json!({"Qwen/Qwen3-32B": {"peak_tokens_per_sec": 30.0, "session_tokens_per_sec": 20.0}});
         s["links"] = json!([{"id": "b2", "rtt_us": 300, "bytes_per_sec": 1_000_000_000u64, "reverse": false}]);
         s["cache"] = json!({"free": 100 * GB});
     }

@@ -587,7 +587,7 @@ for static peers below. Members ignore fields they do not know.
 | `models[]` | per listed model: `id`, `kind`, `loaded`, `requests`, `forwarded` (those of its requests other servers sent it, by the sending server's name for itself: each takes its own off the count), `parallel`, `memory`, `source`, `options`, `on_disk`, `size` (its files), `need` (the memory a load takes), `device`, `split` (`worker`, `worker_name`: the member that runs its last layers), `state` and `load` (where a load by hand stands, as `GET /api/web/models`), `audio_out`, `arch` (the checkpoint's `model_type`), `layer_work` (of a model whose layers do not each run once: [Where a model goes](#where-a-model-goes)) |
 | `speed` | what the member measured of itself, null until it has: `cpu_gbps` (the rates of its CPU kernels per format, GB/s), `formats` (their names), `basis` ([Where a model goes](#where-a-model-goes)) |
 | `links[]` | the link this member uses to each other member: `id`, `rtt_us`, `bytes_per_sec`, `reverse` |
-| `load` | `requests` (running here), `forwarding` (sent on to another member), `tokens_per_sec` (generated here, over the last 10 s), `peak_tokens_per_sec` (the best such figure since the start), `tokens_total`, `models.ID.tokens_per_sec` / `.peak_tokens_per_sec` |
+| `load` | `requests` (running here), `forwarding` (sent on to another member), `tokens_per_sec` (generated here, over the last 10 s), `peak_tokens_per_sec` (the best such figure since the start), `tokens_total`, `models.ID.tokens_per_sec` / `.peak_tokens_per_sec`, `.session_tokens_per_sec`, `.session_samples` |
 | `disk[]` | the models in the cache: `model` (the name that loads it), `bytes`, `name` (the folder), `kind`, `audio_out`, `arch`, `layer_work` (as in `models[]`) |
 | `partial[]` | the cache folders that are not a model yet (an interrupted download): `name`, `bytes` |
 | `cache` | `free`, `total`: the disk of the cache (null where the system does not say) |
@@ -861,10 +861,10 @@ cost = seconds until it can answer + work / speed
   | `compute` | image, video, speech, audio, depth and OCR models of 4 GB and more | compute | a GPU that holds the weights: 25x (CUDA), 12x (Metal), 2x (Vulkan) a reference CPU, counted as 15 tokens/s. Orders of magnitude, not measurements |
   | `small` | anything under 4 GB | latency | as its kind above, but nothing counts beyond 30 tokens/s: among members that fast, the member asked, else the nearest |
 
-  The figures behind a speed, in the order they are preferred: the tokens per second this
-  model **reached on that member** since it started (`load.models.ID.peak_tokens_per_sec`);
-  the rates the member **measured** of its own CPU kernels (below); its **hardware** alone
-  (the reference rates scaled by its cores, a guess). A model in the catalog has its bytes per
+  The planner first uses the median decode rate of a **single reply** on that member
+  (`load.models.ID.session_tokens_per_sec`). When the sample is empty, including on older
+  members that report only aggregate peaks, it uses the member's measured CPU kernel
+  rates or GPU bandwidth where available, then estimates from the hardware. A model in the catalog has its bytes per
   token and layers from there, in the format the release is stored in (FP8, MXFP8, NVFP4: its
   name does not say it; until December 24 such a release was taken for bf16 and its bytes per
   token guessed from its size); any other is taken to read 93% of its weights per token (for a
@@ -1158,9 +1158,17 @@ costs, and nothing more); a loaded model moves to a better member that frees up 
 when that member is twice as fast by these estimates (what the estimates' error allows), the
 time saved on the expected use pays for the load, and the model is lightly used
 ([above](#a-request-that-waits-and-more-copies-of-a-busy-model)); more than two members never
-share one model's layers. Tokens per second observed for a model are those of the
-member's current run (its best 10 s, all conversations of the model together): they are not
-kept across a restart.
+share one model's layers.
+
+**Reading the rates.** The current and peak throughput of a model include all its simultaneous
+requests. The planner uses `session_tokens_per_sec` for the time one answer takes.
+`session_samples` counts up to nine recent successful text replies generated on that member,
+each measured from first to last token, including requests sent there by another member.
+A reply counts once if it spans at least 16 tokens and 250 ms of decoding. This avoids
+extrapolating from a short speculative burst. The server keeps the latest 128 qualifying
+replies across models, for up to 30 minutes or until restart. With no samples, the rate
+is null. A Glimmer Q8 server peaking at 150.7 tokens/s across several conversations can
+therefore still advertise a per-reply rate of 47 tokens/s.
 
 #### What to check on real machines
 
@@ -1175,7 +1183,7 @@ MODEL` (and `--json`) on each member:
 
 - `speed.cpu_gbps` in each member's `GET /v1/cluster` against what that member decodes: for
   a model loaded on its CPU, `tokens_per_sec` of its first option (basis `measured`) against
-  `load.models.ID.peak_tokens_per_sec` once it ran there (the option then says `observed`).
+  `load.models.ID.session_tokens_per_sec` once it ran there (the option then says `observed`).
   The fit behind it ([`oxinfer --models`](cli.md)) was made on one x86 machine; a machine
   with unified memory may be far from it.
 - The GPU estimates (basis `measured` or `bandwidth`: the reference's rates scaled by the

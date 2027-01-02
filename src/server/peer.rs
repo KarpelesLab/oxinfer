@@ -637,16 +637,16 @@ pub(crate) fn time_left(typical: f64, tokens: u64, rate: Option<f64>, speed: f64
 }
 
 /// One answer's tokens per second here, for [`offload_decision`]: the mean of the answers that
-/// run here (`running`), else the best this machine saw of the model (`peak`), else the mean of
+/// run here (`running`), else the recent median of this model here (`recent`), else the mean of
 /// what the machines that have it loaded saw there (`there`: a copy that has answered nothing
 /// yet is taken to run as they do, as they are taken to run as here when they said nothing),
 /// else [`Offload::unknown_speed`]. Before, a copy that had answered nothing took that guess
 /// for itself against what the others had seen: a copy of 0.8B just loaded on an RTX 5080,
 /// with requests waiting, took itself for 10 tokens/s and sent them back to the member they
 /// came from ("start here in about 1100 s ... there in 62 s").
-pub(crate) fn speed_here(running: &[f64], peak: Option<f64>, there: &[f64], o: &Offload) -> f64 {
+pub(crate) fn speed_here(running: &[f64], recent: Option<f64>, there: &[f64], o: &Offload) -> f64 {
     let mean = |v: &[f64]| (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64);
-    mean(running).or(peak).or_else(|| mean(there)).unwrap_or(o.unknown_speed)
+    mean(running).or(recent).or_else(|| mean(there)).unwrap_or(o.unknown_speed)
 }
 
 /// A version as numbers to compare (`0.0.24` and `v0.0.24-rc1` alike: the first four runs of
@@ -3303,22 +3303,16 @@ impl Peers {
             .collect();
         lengths.sort_unstable();
         let typical = lengths.get(lengths.len() / 2).copied().unwrap_or(OFFLOAD.typical_tokens) as f64;
-        let rates: Vec<f64> = here.iter().filter_map(|r| r.tokens_per_sec).filter(|r| *r > 0.0).collect();
-        let peak = |raw: &Value| {
-            raw.get("load")
-                .and_then(|l| l.get("models"))
-                .and_then(|m| m.get(model))
-                .and_then(|m| m.get("peak_tokens_per_sec"))
-                .and_then(Value::as_f64)
-                .filter(|x| *x > 0.0)
-        };
+        let rates: Vec<f64> = here.iter().filter_map(|r| r.decode_rate()).collect();
+        let session = |raw: &Value| place::session_rate(raw.get("load")?, model);
         let list = self.peers();
         let seen_there: Vec<f64> = list
             .iter()
             .filter(|p| p.model(model).is_some_and(|m| m.loaded))
-            .filter_map(|p| p.raw().as_ref().and_then(peak))
+            .filter_map(|p| p.raw().as_ref().and_then(session))
             .collect();
-        let speed = speed_here(&rates, peak(&api.cluster.auto.load_json(api)), &seen_there, &OFFLOAD);
+        let recent = api.activity.session_rates().get(model).map(|s| s.0);
+        let speed = speed_here(&rates, recent, &seen_there, &OFFLOAD);
         // (The tests' speed, for every answer here and there: `WatchOptions::offload_speed`.)
         let fixed = fixed_speed(&api.opts.watch);
         let speed = fixed.unwrap_or(speed);
@@ -3326,7 +3320,7 @@ impl Peers {
         let running: Vec<f64> = here
             .iter()
             .filter(|r| !matches!(r.stage, activity::Stage::Queued | activity::Stage::Starting))
-            .map(|r| time_left(typical, r.tokens, r.tokens_per_sec.filter(|_| fixed.is_none()), speed, r.idle))
+            .map(|r| time_left(typical, r.tokens, r.decode_rate().filter(|_| fixed.is_none()), speed, r.idle))
             .collect();
         let ahead = here
             .iter()
@@ -3338,7 +3332,7 @@ impl Peers {
             let Some(s) = p.standing(api).filter(|s| !s.draining && !s.suspect) else {
                 continue;
             };
-            let speed_there = fixed.or_else(|| p.raw().as_ref().and_then(peak)).unwrap_or(speed);
+            let speed_there = fixed.or_else(|| p.raw().as_ref().and_then(session)).unwrap_or(speed);
             there.push(Runner {
                 at: i + 1,
                 requests: m.others(&self.me) + p.inflight(model),

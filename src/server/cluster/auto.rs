@@ -395,8 +395,12 @@ impl Auto {
     pub fn load_json(&self, api: &Api) -> Value {
         let reqs = api.activity.requests();
         let local: Vec<_> = reqs.iter().filter(|r| r.peer.is_none()).collect();
+        let sessions = api.activity.session_rates();
         let st = lock(&self.st);
         let mut models: BTreeMap<String, (f64, f64)> = st.model_peaks.iter().map(|(k, p)| (k.clone(), (0.0, *p))).collect();
+        for model in sessions.keys() {
+            models.entry(model.clone()).or_default();
+        }
         for r in &local {
             if let (Some(m), Some(rate)) = (&r.model, r.tokens_per_sec) {
                 models.entry(learn::base_model(m).to_string()).or_insert((0.0, 0.0)).0 += rate;
@@ -409,10 +413,15 @@ impl Auto {
             "tokens_per_sec": round(st.rate),
             "peak_tokens_per_sec": round(st.peak),
             "tokens_total": api.activity.tokens_total(),
-            "models": models.iter().map(|(k, (now, peak))| (k.clone(), json!({
-                "tokens_per_sec": round(*now),
-                "peak_tokens_per_sec": round(peak.max(*now)),
-            }))).collect::<serde_json::Map<_, _>>(),
+            "models": models.iter().map(|(k, (now, peak))| {
+                let session = sessions.get(k);
+                (k.clone(), json!({
+                    "tokens_per_sec": round(*now),
+                    "peak_tokens_per_sec": round(peak.max(*now)),
+                    "session_tokens_per_sec": session.map(|s| round(s.0)),
+                    "session_samples": session.map_or(0, |s| s.1),
+                }))
+            }).collect::<serde_json::Map<_, _>>(),
         })
     }
 
