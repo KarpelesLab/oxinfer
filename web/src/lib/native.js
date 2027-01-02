@@ -101,6 +101,22 @@ function poll() {
   if (!refreshing && !store.needKey && !document.hidden) refresh();
 }
 
+// The Unlimited models use chat completions but each request is an
+// independent document. Keep them out of OCRia's /v1/ocr pipeline.
+export function documentKind(m) {
+  if (!m || m.component || (m.kind && m.kind !== 'chat')) return '';
+  const runtime = m.runtime || m.cluster?.runtime;
+  if (runtime) return runtime === 'unlimited-ocr' ? 'pages' : runtime === 'unlimited-svg' ? 'svg' : '';
+  // Older servers, cache entries and catalog models have no runtime.
+  for (const spec of [m.source, m.model, m.id, ...(m.specs || [])]) {
+    if (typeof spec !== 'string') continue;
+    const repo = spec.split(':')[0].replace(/\/+$/, '').toLowerCase();
+    if (repo === 'baidu/unlimited-ocr-2') return 'pages';
+    if (repo === 'baidu/unlimited-svg') return 'svg';
+  }
+  return '';
+}
+
 /// Whether a model (or a cache entry) of `kind` serves the views of `want`: chat, embedding, rerank,
 /// image, transcription, speech (text to speech: the speech models but Haru, and LFM3-Omni),
 /// voice (spoken replies: LFM3-Omni and Haru), video.
@@ -110,6 +126,7 @@ export function serves(m, want) {
   const has = (cap) => Array.isArray(m.capabilities) && m.capabilities.includes(cap);
   const decisions = m.systemone === true || (has('decisions') && !has('text'));
   if (want === 'decision') return decisions || has('decisions');
+  if (want === 'ocr') return kind === 'ocr' || !!documentKind(m);
   if (want === 'image' && has('text-to-image')) return true;
   if (want === 'chat' && (kind === 'image' || kind === 'speech') && has('text')) return true;
   if (want === 'transcription' && kind === 'speech' && has('speech-to-text')) return true;
@@ -141,6 +158,7 @@ const PAGES = {
 
 export function viewKind(m) {
   if (m.component) return null;
+  if (documentKind(m)) return 'ocr';
   if (serves(m, 'decision') && !serves(m, 'chat')) return 'decision';
   if (serves(m, 'voice') && !serves(m, 'speech') && m.kind === 'speech') return 'voice';
   if (m.kind === 'transcription' && !serves(m, 'transcription')) return 'audio_embedding';
@@ -189,7 +207,9 @@ export function modelTools(m) {
     if (kind === 'image' && m.world_mode) extras.push('panorama');
     if (kind === 'image' && (m.lora_ids?.length || m.cluster?.lora_ids?.length)) extras.push('LoRA');
     if (kind === 'chat' && m.kind === 'speech') extras.push('captions');
-    const title = kind === 'transcription' && caps.includes('emotion-recognition') ? 'Recognize emotion' : label;
+    let title = kind === 'transcription' && caps.includes('emotion-recognition') ? 'Recognize emotion' : label;
+    if (kind === 'ocr' && documentKind(m) === 'svg') title = 'Redraw as SVG';
+    if (kind === 'ocr' && documentKind(m) === 'pages') title = 'Document OCR';
     const tool = { kind, page: PAGES[kind], label: title, hint: extras.join(' · '), terms: [title, hint, ...caps, ...extras].join(' ') };
     if (kind === first) tools.unshift(tool);
     else tools.push(tool);
@@ -514,6 +534,7 @@ export function catalogGroup(m) {
 // several tasks can also be found in the catalog under each of those tasks.
 export function catalogGroups(m) {
   const groups = new Set([catalogGroup(m)]);
+  if (documentKind(m)) groups.add('ocr');
   const tasks = {
     decisions: 'decision', 'speech-to-text': 'stt', 'language-detection': 'stt', 'audio-question-answering': 'stt', 'text-to-speech': 'tts',
     'text-to-audio': 'audio', 'speech-to-speech': 'audio', 'text-to-image': 'image',

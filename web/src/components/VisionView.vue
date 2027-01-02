@@ -7,16 +7,18 @@ import { mediaUrl, releaseUrl } from '../lib/files.js';
 // Depth and OCR use the same file picker and authenticated upload. Changing
 // the input, model or settings detaches the previous request and its result.
 import { computed, inject, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
-import { store } from '../lib/native.js';
+import { store, documentKind, modelsOf } from '../lib/native.js';
 import { inspect, visionForm, visionResult } from '../lib/vision.js';
 import ModelPicker from './ModelPicker.vue';
 import DepthResult from './DepthResult.vue';
 import TextJobResult from './TextJobResult.vue';
+import DocumentView from './DocumentView.vue';
 
 const props = defineProps({ kind: { type: String, required: true } });
 const emit = defineEmits(['manage', 'busy']);
 const ocr = props.kind === 'ocr';
 const model = computed({ get: () => store.chosen[props.kind] || '', set: (v) => (store.chosen[props.kind] = v) });
+const document = computed(() => ocr && documentKind(modelsOf('ocr').find(m => m.id === model.value)));
 function initialInput() {
   const incoming = inject('openingFile', null)?.value;
   if (incoming?.target === 'panorama') return 'world';
@@ -96,7 +98,9 @@ async function run() {
 </script>
 
 <template>
-  <main class="layout">
+  <DocumentView v-if="document" v-model="model" :kind="document" :key="document"
+    @manage="emit('manage')" @busy="emit('busy', $event)" />
+  <main v-else class="layout">
     <SettingsPanel :summary="model" :required="!model" :key="kind">
       <ModelPicker v-model="model" :kind="kind" :title="ocr ? 'OCR model' : 'Depth model'" @manage="emit('manage')" />
       <section v-if="world">
@@ -177,7 +181,7 @@ async function run() {
             </button>
             <button v-if="busy" type="button" class="link" @click="clear">Cancel</button>
           </div>
-          <p v-if="!model" class="hint">Choose a model such as {{ ocr ? 'llamaindex/OCRia-nano-1' : 'apple/DepthPro2-S' }}.</p>
+          <p v-if="!model" class="hint">Choose a model such as {{ ocr ? 'llamaindex/OCRia-nano-1, baidu/Unlimited-OCR-2 or baidu/Unlimited-SVG' : 'apple/DepthPro2-S' }}.</p>
           <p v-if="error" role="alert" class="error">{{ error }}</p>
           <TextJobResult v-if="result && ocr" :data="result" :image="preview" ocr />
           <DepthResult v-else-if="result" :data="result" :format="video ? clip.response_format : 'image'" />

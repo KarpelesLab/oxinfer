@@ -140,7 +140,7 @@ before that.
 | **Decisions** | Submit several typed questions with optional images and videos to [Clef-2](clef.md), or ask one choice, score or yes/no question with [JEV or GEV](decisions.md). Choose a strategy for more than 16 options. Image decisions require a compatible vision checkpoint. |
 | **Reports** | Inspect a saved JSON perturbation report in the browser. The file stays on this device. |
 | **Computer use** | Choose a [SkyCUA](skycua.md) model, upload a screenshot and describe a task. Review numbered markers and the proposed actions. Record steps manually to continue with a new screenshot. |
-| **OCR** | Extract [text from images](ocr-nano.md), inspect each detected line and its confidence, and save text or JSON with boxes. You can also [run in the background](#media-jobs). Load the model with `layoutnet=1` for Markdown, tables and text with columns. |
+| **OCR** | Extract [text from images](ocr-nano.md), inspect each detected line and its confidence, and save text or JSON with boxes. You can also [run in the background](#media-jobs). Load OCRia with `layoutnet=1` for Markdown, tables and text with columns. Use [Unlimited-OCR-2 for multi-page documents or Unlimited-SVG to redraw a picture](#reading-documents-and-drawing-svg). |
 | **Status** | what the server is doing, refreshed every second while shown (`GET /api/web/activity`): the requests running (id, kind, model, what it does: waiting for the model, loading, reading the prompt with its progress, generating, *Step N of M*; time, tokens, tokens per second, the client) and those waiting for their model, each with *Cancel*; the running video jobs; the loaded models (state, device, memory and GPU memory, how they stream from disk: resident weights, the experts cached and their hit rate, predicted experts used, storage reads and waits, the page-cache budget, decode batch sizes and shared prompt restores; when they were loaded) with *Unload* (*Stop and unload* when a request uses one: its requests are cancelled first, after a confirmation) and *Free cache* for a streamed model's cached experts; the server (version, uptime, address, requests served and cancelled), this process (CPU use, memory, peak, GPU memory allocated) and the machine (memory, free memory, memory pressure), the models' memory against the budget; the prompt cache per directory and model (snapshots, tokens, size, last use) with *Clear* per model and *Clear all*; the last 20 requests finished with how they ended |
 | **Cluster** | this server's part in a [cluster](cluster.md): see [The Cluster page](#the-cluster-page) |
 | **Learning** | Review [profiled replies](#learning-profiles), filter by model, profile or session, record outcomes and inspect or remove an adapter. Requires profile access. |
@@ -754,9 +754,40 @@ the original response. Links, image references and raw HTML remain text.
 **Copy reply** copies the original response in either view. **Copy code**
 copies a single block without its fences.
 
+### Reading documents and drawing SVG
+
+In **Tools → OCR**, choose [Unlimited-OCR-2](ocr.md) to read a document.
+Use **Add page images** for local files or **Use temporary file** for a
+server file. Put pages in reading order with **Move up** and **Move down**.
+**Read document** sends all pages in one chat completion. It keeps the
+conversation in Chat separate. The initial settings use the model's
+`Multi page parsing.` instruction and a shared budget of 8,000 reply
+tokens per page.
+
+For small print, send one page at a time so the model can examine tiles.
+**Single page overview only** skips the extra tiles to save time. The
+model uses overviews automatically when you send multiple pages.
+
+Choose a page and click a box or use **Inspect block**. **Output** can
+show just that block, the page, the full document or the original reply.
+HTML tables stay visible as text. **Save blocks as JSON** includes page
+text and any parsed boxes, in the model's coordinates from 0 to 1,000
+on each axis. Check the original reply when a page is missing or the
+model stopped early.
+
+Choose [Unlimited-SVG](unlimited-svg.md) in the same picker to redraw
+one image. Start with temperature 0 for diagrams or 0.5 to 0.8 for photos.
+**Redraw as SVG** shows the original beside a preview. The browser only
+previews and saves complete drawings with static shapes, paths and text.
+If the model returns other markup or reaches the token limit before
+finishing, **Save text** keeps the original reply for review.
+
+Both tools stream results while you visit other tabs in this web app.
+**Stop** preserves the partial reply. Reloading the site clears it.
+
 ### Media jobs
 
-In **Depth** (including video and 3D panoramas), **Segment**, **OCR**,
+In **Depth** (including video and 3D panoramas), **Segment**, **OCR** with OCRia,
 **Transcribe**, **Speak**, **Isolate**, **Separate** or **Speech regions**, choose **Run in background** to
 keep processing after leaving the tool. Speak and Transcribe support
 individual clips and batches. Turn off live playback or streaming text

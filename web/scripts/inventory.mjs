@@ -1,7 +1,18 @@
 // No browser or network needed. The API snapshots can arrive out of order.
 import assert from 'node:assert/strict';
 import { ApiError } from '../src/lib/api.js';
-import { allModels, clusterModel, modelsOf, refresh, setup, startPolling, store } from '../src/lib/native.js';
+import { allModels, catalogGroups, clusterModel, modelTools, modelsOf, refresh, setup, startPolling, store } from '../src/lib/native.js';
+import { readPages } from '../src/lib/documents.js';
+
+const docModel = { kind: 'chat', model: 'baidu/Unlimited-OCR-2', capabilities: ['text', 'image-input'] };
+assert.deepEqual(catalogGroups(docModel), ['chat', 'ocr', 'vision']);
+assert.equal(modelTools(docModel)[0].label, 'Document OCR');
+assert.equal(modelTools({ ...docModel, model: 'baidu/Unlimited-SVG' })[0].label, 'Redraw as SVG');
+assert.equal(modelTools({ ...docModel, model: 'org/other' })[0].kind, 'chat');
+assert.deepEqual(readPages('Text without tags'), [{ text: 'Text without tags', blocks: [] }]);
+const [truncated] = readPages('Prefix<PAGE><BLOCK>title[1,0,2,9999]<FORK>Heading<BLOCK>partial');
+assert.equal(truncated.text, 'Heading\npartial');
+assert.equal(truncated.blocks[0].box, undefined);
 
 const local = { id: 'voice', kind: 'speech', capabilities: ['text-to-speech'], loaded: false };
 const other = { id: 'vision', source: 'org/vision', usable: true, kind: 'image', context_length: 4096,
