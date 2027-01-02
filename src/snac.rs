@@ -86,6 +86,9 @@ impl SnacConfig {
         if !cfg.depthwise {
             bail!("SNAC models without depthwise convolutions are not supported");
         }
+        if cfg.codebook_size == 0 || cfg.codebook_dim == 0 {
+            bail!("SNAC codebooks must have positive dimensions");
+        }
         if cfg.vq_strides.is_empty() || cfg.decoder_rates.is_empty() {
             bail!("SNAC config without codebooks or decoder rates");
         }
@@ -618,6 +621,54 @@ struct EncBlock {
     down: StridedConv,
 }
 
+/// Unit vectors and their squared f32 lengths. Reuse the latter across
+/// all frames. After rounding the lengths need not be exactly one.
+struct Codebook {
+    rows: Vec<f32>,
+    squared: Vec<f32>,
+}
+
+impl Codebook {
+    fn new(mut rows: Vec<f32>, d: usize) -> Self {
+        let mut squared = Vec::with_capacity(rows.len() / d);
+        for row in rows.chunks_exact_mut(d) {
+            let n = row.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
+            for v in row.iter_mut() {
+                *v /= n;
+            }
+            squared.push(row.iter().map(|v| v * v).sum());
+        }
+        Self { rows, squared }
+    }
+
+    /// Minimize |e|² - 2 e.c + |c|² in reference order. A tie takes the first entry.
+    fn nearest(&self, e: &mut [f32]) -> u32 {
+        let norm = e.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+        for x in e.iter_mut() {
+            *x /= norm;
+        }
+        let e2 = e.iter().map(|x| x * x).sum::<f32>();
+        let (mut best, mut distance) = (0, f32::INFINITY);
+        let mut visit = |k: usize, dot: f32| {
+            let dist = e2 - 2.0 * dot + self.squared[k];
+            if dist < distance {
+                (best, distance) = (k as u32, dist);
+            }
+        };
+        // All three published codecs use eight dimensions.
+        if let Ok(v) = <&[f32; 8]>::try_from(&*e) {
+            for (k, row) in self.rows.as_chunks::<8>().0.iter().enumerate() {
+                visit(k, v.iter().zip(row).map(|(a, b)| a * b).sum());
+            }
+        } else {
+            for (k, row) in self.rows.chunks_exact(e.len()).enumerate() {
+                visit(k, e.iter().zip(row).map(|(a, b)| a * b).sum());
+            }
+        }
+        best
+    }
+}
+
 /// The encoder half of a SNAC checkpoint and the quantizers' input side (f32 weights).
 struct Encoder {
     /// First conv, 1 -> `encoder_dim` channels, taps `[k][c]`.
@@ -629,7 +680,7 @@ struct Encoder {
     conv_out: Depthwise,
     /// Per codebook: `in_proj` (latent -> code dim) and the L2-normalized codebook.
     in_proj: Vec<Mat>,
-    codebooks: Vec<Vec<f32>>,
+    codebooks: Vec<Codebook>,
 }
 
 impl Encoder {
@@ -683,15 +734,13 @@ impl Encoder {
         let mut codebooks = Vec::new();
         for i in 0..cfg.vq_strides.len() {
             let p = format!("quantizer.quantizers.{i}");
-            in_proj.push(pointwise(files, &format!("{p}.in_proj"), true, true)?);
-            let mut cb = files.f32(&format!("{p}.codebook.weight"))?;
-            for e in cb.chunks_mut(cfg.codebook_dim) {
-                let n = e.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
-                for v in e {
-                    *v /= n;
-                }
+            let projection = pointwise(files, &format!("{p}.in_proj"), true, true)?;
+            if projection.n_in != cfg.latent_dim() || projection.n_out != cfg.codebook_dim {
+                bail!("{p}: unexpected input projection shape");
             }
-            codebooks.push(cb);
+            in_proj.push(projection);
+            let cb = files.f32(&format!("{p}.codebook.weight"))?;
+            codebooks.push(Codebook::new(cb, cfg.codebook_dim));
         }
         Ok(Self {
             conv_in,
@@ -1021,30 +1070,15 @@ impl Snac {
                     *v /= s as f32;
                 }
             });
-            let e = enc.in_proj[i].forward(&pooled, n); // [n, d]
+            let mut e = enc.in_proj[i].forward(&pooled, n); // [n, d]
             let cb = &enc.codebooks[i];
-            // Nearest entry by the reference's distance `|e|^2 - 2 e.c + |c|^2` over normalized
-            // vectors (the first minimum wins); stored as f32 bits to go through `for_rows`.
-            let mut best = vec![0f32; n];
-            for_rows(&mut best, 1, |j, b| {
-                let mut v = e[j * d..(j + 1) * d].to_vec();
-                let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
-                for x in &mut v {
-                    *x /= norm;
-                }
-                let e2: f32 = v.iter().map(|x| x * x).sum();
-                let (mut bi, mut bd) = (0usize, f32::INFINITY);
-                for (k, c) in cb.chunks_exact(d).enumerate() {
-                    let dot: f32 = v.iter().zip(c).map(|(a, b)| a * b).sum();
-                    let c2: f32 = c.iter().map(|x| x * x).sum();
-                    let dist = e2 - 2.0 * dot + c2;
-                    if dist < bd {
-                        (bi, bd) = (k, dist);
-                    }
-                }
-                b[0] = f32::from_bits(bi as u32);
+            // A row here searches thousands of entries, so schedule each
+            // independently. Reuse the dead projection for the index bits.
+            for_chunks(&mut e, d, n > 1, |_, row| {
+                row[0] = f32::from_bits(cb.nearest(row));
             });
-            let idx: Vec<u32> = best.iter().map(|b| b.to_bits()).collect();
+            let idx: Vec<u32> = e.chunks_exact(d).map(|row| row[0].to_bits()).collect();
+            recycle(e);
             // The residual minus the chosen entries (through `out_proj`), repeated by the stride.
             let table = &self.tables[i];
             for_rows(&mut residual, latent, |ti, row| {
@@ -1218,6 +1252,30 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         super::tiny::write(&dir);
         dir
+    }
+
+    #[test]
+    fn codebook_keeps_reference_distance_and_first_tie() {
+        for d in [3, 8, 13] {
+            let data = (0..d * 73).map(|i| ((i * 37 + i / 7) % 137) as f32 / 68. - 1.).collect();
+            let cb = Codebook::new(data, d);
+            for j in 0..50 {
+                let mut query = (0..d).map(|i| ((i + 2) * j % 23) as f32 - 11.).collect::<Vec<_>>();
+                let actual = cb.nearest(&mut query);
+                let (mut expected, mut score) = (0, f32::INFINITY);
+                let e2 = query.iter().map(|a| a * a).sum::<f32>();
+                for (k, c) in cb.rows.chunks_exact(d).enumerate() {
+                    let dot = query.iter().zip(c).map(|(a, b)| a * b).sum::<f32>();
+                    let dist = e2 - 2. * dot + c.iter().map(|a| a * a).sum::<f32>();
+                    if dist < score {
+                        (expected, score) = (k as u32, dist);
+                    }
+                }
+                assert_eq!(actual, expected);
+            }
+            let tied = Codebook::new(vec![1.; 3 * d], d);
+            assert_eq!(tied.nearest(&mut vec![1.; d]), 0);
+        }
     }
 
     /// Clips decoded together (different lengths, window offsets and noise, an empty one, more
