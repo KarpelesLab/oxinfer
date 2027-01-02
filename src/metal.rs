@@ -67,6 +67,8 @@ pub(crate) mod inkling_draft;
 pub(crate) mod lamq;
 #[path = "metal_libcache.rs"]
 pub(crate) mod libcache;
+#[path = "metal_media.rs"]
+mod media;
 #[path = "metal_mistral5.rs"]
 pub(crate) mod mistral5;
 #[path = "metal_onnx.rs"]
@@ -3325,7 +3327,8 @@ pub(crate) fn gpu_class() -> GpuClass {
 struct FormatSource {
     head: String,
     metal4: bool,
-    /// None when the GEMMs stay in the main library or are disabled.
+    /// Templates used when SIMD-group GGUF GEMMs and media kernels
+    /// live in their own libraries. Absent in the other shader layouts.
     gguf_mma: Option<String>,
 }
 
@@ -3507,7 +3510,9 @@ impl MetalBackend {
         } else {
             decode::shader_prefix() + &decode::shader_tail()
         };
-        let base_src = format!("{head_src}{decode_src}{}", dit::SRC) + dit::LTX_SRC + dit::H3_SRC + vi::SRC + onnx::SRC + cohere::SRC;
+        // Matrix units, custom shader experiments and the f32 fallback
+        // still compile media operators into the main library.
+        let base_src = || format!("{head_src}{decode_src}{}", dit::SRC) + dit::LTX_SRC + dit::H3_SRC + vi::SRC + onnx::SRC + cohere::SRC;
         // (Through the kernel cache: `metal_libcache.rs`.)
         // (The source the library was made of is kept: `guard::kernel_pipeline`'s narrow
         // variants are compiled from it.)
@@ -3545,16 +3550,15 @@ impl MetalBackend {
         };
         // `OXINFER_MMA_SG_SRC=FILE`: the SIMD-group library's GEMM source from a file (kernel work).
         let sg_override = std::env::var_os("OXINFER_MMA_SG_SRC").and_then(|f| std::fs::read_to_string(f).ok());
-        let split_mma = !one_library && sg_override.is_none();
+        let split_mma = !one_library && sg_override.is_none() && std::env::var_os("OXINFER_MMA_EXTRA").is_none();
         let sg_src = || {
-            let split = if split_mma { "#define OX_SPLIT_MMA 1\n" } else { "" };
-            let mma = sg_override.as_deref().unwrap_or(MMA_SHADER_SRC);
-            format!(
-                "#define GTM {MMA_GTM}\n#define MMA_UNITS 0\n{split}{base_src}{mma}{}{}{}",
-                unet::SRC,
-                unet::SIMD_SRC,
-                extra()
-            )
+            let defs = format!("#define GTM {MMA_GTM}\n#define MMA_UNITS 0\n");
+            if split_mma {
+                format!("{defs}#define OX_SPLIT_MMA 1\n{head_src}{decode_src}{MMA_SHADER_SRC}")
+            } else {
+                let mma = sg_override.as_deref().unwrap_or(MMA_SHADER_SRC);
+                format!("{defs}{}{mma}{}{}{}", base_src(), unet::SRC, unet::SIMD_SRC, extra())
+            }
         };
         let sg_lib = |e: Option<String>| -> Result<(Id, bool, bool, Option<String>)> {
             match compile(&sg_src(), false) {
@@ -3564,14 +3568,20 @@ impl MetalBackend {
                         "metal: the SIMD-group half GEMM kernels failed to compile, so the GPU runs its f32 kernels only: {}",
                         brief(&e2.to_string())
                     ));
-                    Ok((compile(&base_src, false)?, false, false, Some(e.unwrap_or_else(|| e2.to_string()))))
+                    Ok((
+                        compile(&base_src(), false)?,
+                        false,
+                        false,
+                        Some(e.unwrap_or_else(|| e2.to_string())),
+                    ))
                 }
             }
         };
         let (lib, has_mma, units, mma_error) = match want_mma {
             true => match compile(
                 &format!(
-                    "#define GTM {MMA_GTM}\n#define MMA_UNITS 1\n{base_src}{MMA_SHADER_SRC}{}{}{}{}{}{}",
+                    "#define GTM {MMA_GTM}\n#define MMA_UNITS 1\n{}{MMA_SHADER_SRC}{}{}{}{}{}{}",
+                    base_src(),
                     decode::PFM_SRC,
                     unet::SRC,
                     whisper::SRC,
@@ -3603,7 +3613,7 @@ impl MetalBackend {
                     sg_lib(Some(e.to_string()))?
                 }
             },
-            false if mma_env.as_deref() == Some("0") => (compile(&base_src, false)?, false, false, None),
+            false if mma_env.as_deref() == Some("0") => (compile(&base_src(), false)?, false, false, None),
             false => sg_lib(None)?,
         };
         let compiled_ms = t_compile.elapsed().as_secs_f64() * 1e3;
@@ -3805,7 +3815,11 @@ impl MetalBackend {
             sels,
             lib,
             fmt_src,
-            fmt_libs: formats::Libraries::new(decode::kernel_formats().chain([decode::NVFP4_ACT])),
+            fmt_libs: formats::Libraries::new(
+                decode::kernel_formats()
+                    .chain([decode::NVFP4_ACT])
+                    .chain(media::GROUPS.iter().map(|g| g.name)),
+            ),
             named: Mutex::new(std::collections::HashMap::new()),
             index_pipe: std::sync::OnceLock::new(),
             index_off: std::sync::atomic::AtomicBool::new(false),
@@ -3852,13 +3866,13 @@ impl MetalBackend {
         pick("dec_gdn_rule", "dec_gdn_rule_t", hdk / 32 * hdv).or_else(|| pick("dec_gdn_rule_s", "dec_gdn_rule_ts", hdk.max(hdv)))
     }
 
-    /// Look up or compile the library for a weight format. Each model
+    /// Look up or compile a format or media library. Each model
     /// using a given format gets the same source and the same code.
     fn format_library(&self, kernel: &str) -> Option<Id> {
         let source = self.fmt_src.as_ref()?;
         let format = decode::format_of_kernel(kernel).or_else(|| {
             source.gguf_mma.as_ref()?;
-            gguf_mma_format(kernel)
+            gguf_mma_format(kernel).or_else(|| media::of_kernel(kernel))
         })?;
         self.fmt_libs.get(format, |name| self.load_format(name)).map(|lib| lib as Id)
     }
@@ -3867,10 +3881,13 @@ impl MetalBackend {
     fn load_format(&self, format: &str) -> usize {
         let Some(source) = self.fmt_src.as_ref() else { return 0 };
         let t = Instant::now();
-        let Some(kernels) = decode::format_kernels_src(format) else {
+        let mut src = if let Some(media) = media::source(format) {
+            media
+        } else if let Some(kernels) = decode::format_kernels_src(format) {
+            format!("{}{kernels}", source.head)
+        } else {
             return 0;
         };
-        let mut src = format!("{}{kernels}", source.head);
         if let Some(mma) = &source.gguf_mma
             && gguf_mma_formats().any(|k| k == format)
         {
@@ -3884,7 +3901,7 @@ impl MetalBackend {
             Ok(l) => l,
             Err(e) => {
                 crate::gpu::warn(format!(
-                    "metal: the kernels of {format} weights failed to compile, their users fall back to slower paths: {}",
+                    "metal: the {format} kernels failed to compile, their users fall back to slower paths: {}",
                     e.lines().find(|l| l.contains("error")).unwrap_or(&e)
                 ));
                 std::ptr::null_mut()
@@ -3899,8 +3916,8 @@ impl MetalBackend {
         lib as usize
     }
 
-    /// The pipeline of kernel `name` in the library, or in its weight format's (made once,
-    /// then cached).
+    /// The pipeline of kernel `name` in the main library or a library
+    /// loaded on demand. Each pipeline is made once and cached.
     pub(crate) fn named_pipeline(&self, name: &str) -> Option<Id> {
         let mut m = self.named.lock().unwrap();
         if let Some(&p) = m.get(name) {
@@ -3909,7 +3926,7 @@ impl MetalBackend {
         let narrow = |sg: usize| libcache::library(&self.o, self.device, &guard::narrow_src(&self.main_src.0, sg), self.main_src.1).ok();
         let made = match guard::kernel_pipeline(&self.o, self.device, &self.guard, self.lib, name, &narrow) {
             Ok(p) => Ok(p),
-            // (Not a kernel of the library: one of its weight format's, compiled now.)
+            // Try its weight format or media library next.
             Err(e) => match self.format_library(name) {
                 Some(lib) => guard::kernel_pipeline(&self.o, self.device, &self.guard, lib, name, &|_| None),
                 None => Err(e),
@@ -6624,6 +6641,33 @@ mod tests {
                 .map(|i| b.o.nsstring_to_string(at(names, b.o.sel(c"objectAtIndex:"), i)))
                 .collect()
         }
+    }
+
+    #[test]
+    fn media_kernels_resolve_in_their_own_library() {
+        let Ok(b) = MetalBackend::new() else { return };
+        if b.fmt_src.as_ref().is_none_or(|s| s.gguf_mma.is_none()) {
+            return;
+        }
+        let main = function_names(&b, b.lib);
+        assert!(main.iter().all(|n| media::of_kernel(n).is_none()));
+        let mut total = 0;
+        for group in media::GROUPS {
+            let name = group.name;
+            let lib = b
+                .fmt_libs
+                .get(name, |n| b.load_format(n))
+                .unwrap_or_else(|| panic!("missing {name}")) as Id;
+            let kernels = function_names(&b, lib);
+            assert!(!kernels.is_empty(), "{name}");
+            total += kernels.len();
+            for kernel in kernels {
+                assert_eq!(media::of_kernel(&kernel), Some(name), "{kernel}");
+                assert_eq!(b.format_library(&kernel), Some(lib), "{kernel}");
+                assert!(b.named_pipeline(&kernel).is_some(), "{kernel}");
+            }
+        }
+        assert!(total >= 112, "{total} media kernels");
     }
 
     /// Each weight format's kernels are a library of their own, compiled when first

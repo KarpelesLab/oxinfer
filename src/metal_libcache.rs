@@ -21,8 +21,9 @@
 //! the others are left out of the source), so a split that goes by the model would make a
 //! kernel's code depend on what else was loaded. The split that is made is fixed instead:
 //! one library per weight format holds its matrix-vector kernels and, on the SIMD-group
-//! path, regular dense and grouped GGUF GEMMs. Each has the same source on every start,
-//! whether loaded on demand or when opening a GGUF. [`without_kernels`] extracts the
+//! path, regular dense and grouped GGUF GEMMs. That path also loads each group of media
+//! kernels independently (`metal_media.rs`). Each library has the same source on every
+//! start, whether loaded on demand or when opening a GGUF. [`without_kernels`] extracts the
 //! common definitions and templates. Output parity is measured against a single library
 //! (docs/platforms.md, "A start that takes 13 s more on a Mac").
 //! `OXINFER_METAL_LIBRARIES=one` compiles the one library as before.

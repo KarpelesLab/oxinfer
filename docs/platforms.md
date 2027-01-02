@@ -1225,6 +1225,28 @@ target/ci/examples/parity_bench "$MODEL" device=metal lookup=0 draft=none mtp=0 
     startup=1 pp= tg=0 hash=1
 ```
 
+#### Loading media kernels on first use
+
+The default SIMD-group path also stores media operators in five
+independent libraries. Diffusion transformers and CLIP share row
+operations. UNet, Cohere ASR, voice isolation and ONNX each have a
+library of their own. Using an image or audio model loads just the
+groups it needs. A change to one group's shader source leaves the
+text library and the other groups cached. Matrix-unit devices,
+`OXINFER_METAL_MMA=0` and `OXINFER_METAL_LIBRARIES=one` keep the
+previous layout.
+
+This second change cut the M3 Ultra's main library from 538 kernels
+to 426. Across the same five files and run order above, median time
+to prepare the main library and its pipelines fell from 3.995 to
+3.646 seconds with cold shaders and from 14 to 13 ms with cached
+shaders. The cold measurement covers ten starts per build. It excludes
+loading the model's format libraries. The first cold run of the new
+build took 4.474 seconds, including 805 ms creating pipelines.
+End-to-end results varied. With cold shaders, average time to the
+first token fell from 6.99 to 6.28 seconds for Qwen3.5 and rose from
+5.88 to 5.97 seconds for Llama 1B. All reply token hashes matched.
+
 ### Threads a threadgroup
 
 A Metal kernel is dispatched with a number of threads a threadgroup, and a pipeline takes at
