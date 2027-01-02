@@ -37,6 +37,7 @@ pub(in crate::server) fn supported(path: &str) -> bool {
                 | "/v1/images/segment"
                 | "/v1/audio/speech"
                 | "/v1/audio/isolations"
+                | "/v1/audio/separations"
         )
 }
 

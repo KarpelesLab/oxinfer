@@ -316,6 +316,7 @@ emitted by a chat model are for the caller to handle.
 | `oxinfer_voices`, `oxinfer_speech` | List voices with `model` alone. Synthesize `input` with an optional `voice` as WAV |
 | `oxinfer_world` | [Export a 3D scene](hunyuan-world.md#export-a-3d-scene-over-http) from a panorama in `image`. Supply a Depth Pro `model` or a `depth_map`, optionally `sky_mask` and `foreground_masks` |
 | `oxinfer_segment` | [Find matching objects](sam3.md) with an `image` and `prompt`. Choose `response_format` of `json`, `boxes`, `png` or `cutout` |
+| `oxinfer_separate_audio` | `file` and optional `stems` or `two_stems`. Returns individual [Demucs](demucs.md#web-http-and-mcp) WAV tracks. Prefer `file_mode:"reference"` for long recordings |
 | `oxinfer_isolate_audio`, `oxinfer_depth`, `oxinfer_ocr` | `file`. For video depth set `kind` to `video` |
 | `oxinfer_cua_act` | A `task` and PNG or JPEG `image` for a [SkyCUA](skycua.md) proposal. Check `status`, `plan.terminal` and `plan.actions`. Review actions before proceeding. Only include confirmed steps in `history`. |
 | `oxinfer_generate_video` | For [Joi](joi.md) supply `first_frame`, optional `audio_input` and an optional motion prompt. [LongCat avatar](longcat-avatar.md#serving-a-talking-avatar) needs `audio_input` plus `prompt`, with optional `first_frame`, `frames` and `segments`. [MAGI-2-preview](magi2.md#serving-the-preview) takes `prompt`, optional `first_frame` or image `references`, `seconds`, `size`, `negative_prompt` and optional `refine` size with `refiner_steps`. Other pipelines require `prompt` and may take `first_frame`, `last_frame`, `references` or LTX `audio_input`. Keep the returned job ID |
@@ -367,7 +368,7 @@ lifetime unchanged. File IDs are temporary and can expire on restart.
 | `oxinfer_embeddings` | `input_audio.data` for an audio encoder |
 | `oxinfer_systemone`, `oxinfer_decide` | Entries in `images` and `videos` for Clef-2, or `attachments.images` for a vision-capable JEV or GEV |
 | `oxinfer_edit_image`, `oxinfer_generate_image`, `oxinfer_segment` | `image`, `mask` or `control_image` as supported |
-| `oxinfer_transcribe`, `oxinfer_translate`, `oxinfer_isolate_audio`, `oxinfer_depth`, `oxinfer_ocr` | `file`. Batches of audio can mix IDs and inline clips |
+| `oxinfer_transcribe`, `oxinfer_translate`, `oxinfer_isolate_audio`, `oxinfer_separate_audio`, `oxinfer_depth`, `oxinfer_ocr` | `file`. Batches of audio can mix IDs and inline clips |
 | `oxinfer_speech` | `voice_reference` |
 | `oxinfer_world` | `image`, `depth_map`, `foreground_masks` and `sky_mask` |
 | `oxinfer_generate_video` | `first_frame`, `last_frame`, `references`, `audio_input` and LTX inputs such as `video_input`, `video_conditioning`, `conditioning_attention_mask` or `dubit` |
@@ -507,7 +508,7 @@ are returned even if the server cannot retain the image.
 With temporary files enabled, set `async` to true to get a job ID immediately.
 Supported tools include `oxinfer_generate_image`, `oxinfer_edit_image`,
 `oxinfer_segment`, `oxinfer_depth`, `oxinfer_world`, `oxinfer_speech`,
-`oxinfer_isolate_audio`, `oxinfer_transcribe`, `oxinfer_translate` and
+`oxinfer_isolate_audio`, `oxinfer_separate_audio`, `oxinfer_transcribe`, `oxinfer_translate` and
 `oxinfer_ocr`.
 Call `oxinfer_media_job` with that `id` on the same server to see progress.
 To find a lost ID, use `oxinfer_media_jobs`. Filter your recent jobs by

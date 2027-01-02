@@ -48,6 +48,8 @@ pub enum Kind {
     Ocr,
     /// Screenshot and task to a proposed action plan: `/v1/cua/act`.
     ComputerUse,
+    /// Instrument and voice stems: `/v1/audio/separations`.
+    Separation,
 }
 
 impl Kind {
@@ -61,6 +63,7 @@ impl Kind {
             "speech" | "tts" => Kind::Speech,
             "video" | "videos" => Kind::Video,
             "isolation" | "voice-isolation" | "denoise" | "denoising" => Kind::Isolation,
+            "separation" | "source-separation" | "demucs" => Kind::Separation,
             "depth" | "depth-estimation" => Kind::Depth,
             "segmentation" | "segment" => Kind::Segmentation,
             "ocr" => Kind::Ocr,
@@ -78,6 +81,7 @@ impl Kind {
             Kind::Speech => "speech",
             Kind::Video => "video",
             Kind::Isolation => "isolation",
+            Kind::Separation => "separation",
             Kind::Depth => "depth",
             Kind::Segmentation => "segmentation",
             Kind::Ocr => "ocr",
@@ -213,6 +217,7 @@ pub(crate) enum Loaded {
     Haru(Box<crate::haru::Haru>),
     Video(VideoModel),
     Isolation(Box<crate::voice_isolator::VoiceIsolator>),
+    Separation(Box<crate::demucs::Demucs>),
     Depth(Box<crate::depth_pro::DepthPro>),
     Segmentation(Box<crate::sam3::Sam3>),
     Ocr(Box<crate::ocria::Ocria>),
@@ -241,6 +246,10 @@ impl Loaded {
             Loaded::Zonos(z) => z.cancel_handle(),
             Loaded::ZonosSmall(z) => z.cancel_handle(),
             Loaded::Arktts(a) => a.cancel_handle(),
+            Loaded::Separation(m) => {
+                let h = m.cancel_handle();
+                return Some(Box::new(move || h.store(true, Ordering::Relaxed)));
+            }
             Loaded::Isolation(i) => {
                 let h = i.cancel_handle();
                 return Some(Box::new(move || h.store(true, Ordering::Relaxed)));
@@ -268,12 +277,21 @@ impl Loaded {
             cold: None,
             prompt_cache: None,
             plan_rooms: Vec::new(),
+            separation: None,
         };
         if let Loaded::ZonosSmall(z) = self {
             d.device = Some("cpu".into());
             d.model_type = Some("zonos3_small".into());
             d.format = Some("gguf");
             d.checkpoint_bytes = Some(z.weight_bytes() as u64);
+        }
+        if let Loaded::Separation(m) = self {
+            let info = m.info();
+            d.device = Some(info.device.clone());
+            d.model_type = Some("htdemucs".into());
+            d.format = Some("demucs-fp16");
+            d.checkpoint_bytes = info.files.iter().map(|p| p.metadata().ok().map(|m| m.len())).sum();
+            d.separation = Some((info.sources.clone(), info.sample_rate, info.segment));
         }
         if let Loaded::Segmentation(_) = self {
             d.device = Some("cpu".into());
@@ -312,6 +330,7 @@ impl Loaded {
             }
             Loaded::Video(_) => Kind::Video,
             Loaded::Isolation(_) => Kind::Isolation,
+            Loaded::Separation(_) => Kind::Separation,
             Loaded::Depth(_) => Kind::Depth,
             Loaded::Segmentation(_) => Kind::Segmentation,
             Loaded::Ocr(_) => Kind::Ocr,
@@ -335,6 +354,8 @@ pub(super) struct PromptUsage {
 /// What is known of a loaded model beyond its spec (chat models: from the engine).
 #[derive(Clone, Debug)]
 pub(crate) struct Details {
+    /// Loaded stem names, output rate and maximum segment length (local bags may differ).
+    separation: Option<(Vec<String>, u32, f64)>,
     /// `cpu` or the GPU backend's name (chat models).
     pub device: Option<String>,
     /// Why the load's device self-check compared nothing (None: it compared, or no device).
@@ -475,6 +496,7 @@ impl Entry {
                 let p = Path::new(&spec.source);
                 (crate::zonos::small::is_small(p) || crate::zonos::is_zonos(p) || crate::fish::is_drama(p))
                     .then_some((Kind::Speech, None))
+                    .or_else(|| crate::demucs::is_model_name(&spec.source).then_some((Kind::Separation, None)))
                     .or_else(|| crate::voice_isolator::is_repo_id(&spec.source).then_some((Kind::Isolation, None)))
                     .or_else(|| crate::ocria::is_repo_id(&spec.source).then_some((Kind::Ocr, None)))
                     .or_else(|| hunyuan_world::is_world(p).then_some((Kind::Image, Some(ImageKind::HunyuanWorld))))
@@ -532,6 +554,21 @@ impl Entry {
     fn listed_kind(&self) -> Option<Kind> {
         self.kind()
             .or_else(|| self.catalog.and_then(super::web::catalog_kind).and_then(Kind::parse))
+    }
+
+    pub(super) fn separation(&self) -> Option<(Vec<String>, u32, f64)> {
+        if let Some(info) = lock(&self.details).as_ref().and_then(|d| d.separation.clone()) {
+            return Some(info);
+        }
+        let source = self.spec.source.as_str();
+        if !crate::demucs::is_model_name(source) {
+            return None;
+        }
+        let mut names = vec!["drums", "bass", "other", "vocals"];
+        if matches!(source, "htdemucs_6s" | "5c90dfd2") {
+            names.extend(["guitar", "piano"]);
+        }
+        Some((names.into_iter().map(String::from).collect(), 44100, 7.8))
     }
 
     pub(super) fn tasks(&self) -> Option<Tasks> {
@@ -1117,6 +1154,9 @@ impl Registry {
             return None;
         }
         let path = local_path(&spec.source, self.cache_dir.as_deref())?;
+        if crate::demucs::is_model_name(&spec.source) {
+            return crate::demucs::cached_bytes(&path, &spec.source);
+        }
         if spec.source.eq_ignore_ascii_case(crate::glimmer::ora::REPO) || ora_glimmer(&path) {
             return Some(disk_bytes(&path, 0));
         }
@@ -1147,7 +1187,8 @@ impl Registry {
         }
         let cache = self.cache_dir.as_deref();
         local_path(&spec.source, cache).is_some()
-            || (crate::model_cache::bundle(&spec.source).is_none()
+            || (!crate::demucs::is_model_name(&spec.source)
+                && crate::model_cache::bundle(&spec.source).is_none()
                 && !spec.source.contains(':')
                 && !crate::zonos::small::bundle::is_repo(&spec.source)
                 && !crate::model_cache::mixed_repo(&spec.source)
@@ -1181,6 +1222,9 @@ impl Registry {
             && let Some((_, bytes)) = lock(&e.split).as_ref()
         {
             return *bytes;
+        }
+        if crate::demucs::is_model_name(&spec.source) {
+            return estimate(spec, self.cache_dir.as_deref());
         }
         size()
     }
@@ -1629,6 +1673,8 @@ impl Registry {
                 // As for the CLI, only the selected adapter. The FLUX base is separate.
                 let mode = world_mode(e.spec.option("world_mode").unwrap_or("text"))?;
                 hunyuan_world::resolve_adapter(Path::new(&e.spec.source), mode, self.cache_dir.as_deref())?;
+            } else if crate::demucs::is_model_name(&e.spec.source) {
+                crate::demucs::resolve(&e.spec.source, self.cache_dir.as_deref())?;
             } else if e.spec.source.contains('/') && !Path::new(&e.spec.source).exists() {
                 crate::engine::resolve_model_for(
                     &e.spec.source,
@@ -1903,6 +1949,7 @@ impl Registry {
             }
             _ if hunyuan_world::is_world(Path::new(&e.spec.source)) => (Kind::Image, Some(ImageKind::HunyuanWorld)),
             _ if !Path::new(&e.spec.source).exists() && crate::fish::is_drama(Path::new(&e.spec.source)) => (Kind::Speech, None),
+            _ if crate::demucs::is_model_name(&e.spec.source) => (Kind::Separation, None),
             _ if !Path::new(&e.spec.source).exists() && crate::voice_isolator::is_repo_id(&e.spec.source) => (Kind::Isolation, None),
             _ if !Path::new(&e.spec.source).exists() && crate::ocria::is_repo_id(&e.spec.source) => (Kind::Ocr, None),
             // One file of a repository that the catalog lists as a video model (Sulphur-3's
@@ -2215,6 +2262,16 @@ impl Registry {
                 )?))
             }
             Kind::Video => Loaded::Video(load_video(spec, &opts, self.cache_dir.as_deref())?),
+            Kind::Separation => {
+                let mut o = crate::demucs::DemucsOptions {
+                    cache_dir: self.cache_dir.clone(),
+                    ..Default::default()
+                };
+                for (k, v) in &opts {
+                    o.set(k, v)?;
+                }
+                Loaded::Separation(Box::new(crate::demucs::Demucs::load(src, &o)?))
+            }
             Kind::Isolation => {
                 let mut o = crate::voice_isolator::IsolatorOptions {
                     cache_dir: self.cache_dir.clone(),
@@ -2616,7 +2673,7 @@ fn load_video(spec: &ModelSpec, opts: &[(&str, &str)], cache_dir: Option<&Path>)
 /// Whether a model name a request gives may be listed on request ([`Registry::admit`]): a repo
 /// id (`org/name`, `org/name:QUANT`), a cached GigaAM CDN model or a catalog preset.
 pub(crate) fn auto_name(id: &str) -> bool {
-    if cdn_name(id).and_then(crate::gigaam::config::cdn_kind).is_some() {
+    if crate::demucs::is_model_name(id) || cdn_name(id).and_then(crate::gigaam::config::cdn_kind).is_some() {
         return !Path::new(id).exists();
     }
     if crate::advisor::preset(id).is_some() {
@@ -2723,6 +2780,11 @@ fn sd_kind(dir: &Path) -> Option<SdKind> {
 
 /// The kind of the model at `path` (a directory or a GGUF file).
 pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>) {
+    if crate::demucs::is_model_name(source)
+        || (path.is_file() && matches!(path.extension().and_then(|s| s.to_str()), Some("th" | "yml" | "yaml")))
+    {
+        return (Kind::Separation, None);
+    }
     if crate::skycua::is_checkpoint(path) {
         return (Kind::ComputerUse, None);
     }
@@ -2904,6 +2966,10 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
     if super::video::magi::is_source(source) {
         return super::video::magi::cached(source, cache_dir);
     }
+    if crate::demucs::is_model_name(source) {
+        let dir = crate::model_cache::root(cache_dir).join(crate::demucs::CACHE_FOLDER);
+        return crate::demucs::cached_bytes(&dir, source).map(|_| dir);
+    }
     if let Some(name) = cdn_name(source) {
         let dir = crate::model_cache::root(cache_dir).join(format!("gigaam--{name}"));
         return crate::gigaam::config::cdn_ready(&dir, name).then_some(dir);
@@ -2948,6 +3014,12 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
 /// The memory a model takes, from the size of its weight files (a repo id not fetched yet: 0),
 /// scaled down when it is quantized at load.
 fn estimate(spec: &ModelSpec, cache_dir: Option<&Path>) -> u64 {
+    if crate::demucs::is_model_name(&spec.source) {
+        return crate::advisor::lookup(&spec.source)
+            .map(|m| (m.memory_gb * 1e9) as u64)
+            .or_else(|| crate::demucs::checkpoint(&spec.source).map(|(size, _)| 2 * size))
+            .unwrap_or_default();
+    }
     // A Small bundle holds one backbone and three shared codecs. The directory
     // may also contain a second quantization which this request will never load.
     let source = Path::new(&spec.source);
@@ -3154,6 +3226,7 @@ mod tests {
             Kind::Speech,
             Kind::Video,
             Kind::Isolation,
+            Kind::Separation,
             Kind::Depth,
             Kind::Segmentation,
             Kind::Ocr,

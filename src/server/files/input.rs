@@ -425,7 +425,7 @@ fn fields(path: &str) -> Option<&'static [&'static str]> {
         | "/v1/messages/count_tokens"
         | "/v1/embeddings" => &[],
         "/v1/images/generations" | "/v1/images/edits" => IMAGE_FIELDS,
-        "/v1/audio/transcriptions" | "/v1/audio/translations" | "/v1/audio/isolations" => &["file"],
+        "/v1/audio/transcriptions" | "/v1/audio/translations" | "/v1/audio/isolations" | "/v1/audio/separations" => &["file"],
         "/v1/audio/speech" => &["voice_reference"],
         "/v1/images/world" => &["image", "foreground_masks", "sky_mask", "depth_map"],
         "/v1/images/depth" | "/v1/images/segment" | "/v1/ocr" => &["image", "file"],

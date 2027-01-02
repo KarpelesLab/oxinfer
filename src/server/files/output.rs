@@ -56,6 +56,10 @@ impl Batch {
         self.save(bytes, "image/png")
     }
 
+    pub(in crate::server) fn wav(&mut self, bytes: Vec<u8>) -> ApiResult<Value> {
+        self.save_as(bytes, "audio/wav", "wav")
+    }
+
     fn save(&mut self, bytes: Vec<u8>, mime: &str) -> ApiResult<Value> {
         if bytes.is_empty() {
             return Err(malformed());
@@ -109,11 +113,12 @@ impl Batch {
 
     fn transform(&mut self, path: &str, v: &mut Value) -> ApiResult<()> {
         match path {
-            "/v1/images/generations" | "/v1/images/edits" | "/v1/audio/speech" | "/v1/embeddings" => {
+            "/v1/images/generations" | "/v1/images/edits" | "/v1/audio/speech" | "/v1/audio/separations" | "/v1/embeddings" => {
                 if let Some(items) = v.get_mut("data").and_then(Value::as_array_mut) {
                     for item in items {
                         match path {
                             "/v1/embeddings" => self.replace(item, "embedding", "application/octet-stream", false)?,
+                            "/v1/audio/separations" => self.replace(item, "b64_json", "audio/wav", true)?,
                             "/v1/audio/speech" => self.replace(item, "audio", audio_type(item), true)?,
                             _ => self.image(item)?,
                         }
@@ -306,7 +311,7 @@ impl Batch {
         document: Option<&str>,
         check: impl FnOnce(&ApiResponse, &[String]) -> ApiResult<()>,
     ) -> ApiResult<Output> {
-        // A local image request already moved its PNGs into the store. Keep
+        // A local request already moved its media into the store. Keep
         // them only once the router has accepted the response (no late cancel).
         if !self.unpublished.is_empty() {
             if let Output::Full(r) = &out
@@ -327,7 +332,12 @@ impl Batch {
         let media_json = events
             || matches!(
                 path,
-                "/v1/images/depth" | "/v1/images/segment" | "/v1/videos/depth" | "/v1/audio/isolations" | "/v1/embeddings"
+                "/v1/images/depth"
+                    | "/v1/images/segment"
+                    | "/v1/videos/depth"
+                    | "/v1/audio/isolations"
+                    | "/v1/audio/separations"
+                    | "/v1/embeddings"
             );
         let out = match out {
             Output::Full(r) if events && r.status == 200 && r.content_type.starts_with("text/event-stream") => Output::Stream {

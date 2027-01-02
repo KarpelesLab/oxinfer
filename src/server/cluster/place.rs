@@ -135,6 +135,7 @@ pub(crate) fn compute_bound(kind: Option<&str>) -> bool {
                 | "speech-to-text"
                 | "audio"
                 | "isolation"
+                | "separation"
                 | "depth"
                 | "ocr"
         )

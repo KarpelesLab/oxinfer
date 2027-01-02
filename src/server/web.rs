@@ -1267,6 +1267,8 @@ fn status(api: &Api, w: &WebState) -> Value {
         "cores": plat.cpu.cores,
         "chat_defaults": {
             "parallel": api.models.parallel, "max_batch": batch.max_batch, "prompt_rows": batch.prompt_rows,
+            "prompt_cache_enabled":api.models.prompt_cache.is_some(),
+            "prompt_cache_gb":api.models.prompt_cache_gb.unwrap_or(crate::snapshot::DEFAULT_CAP_GB),
             "decode_share": batch.decode_share, "prompt_share": batch.prompt_share as f64 / (1u64 << 30) as f64,
         },
         "memory": plat.cpu.memory_bytes,
@@ -1304,6 +1306,7 @@ pub(super) fn catalog_kind(m: &crate::advisor::Model) -> Option<&'static str> {
         Kind::Speech => "transcription",
         Kind::Tts => "speech",
         Kind::Video => "video",
+        Kind::Audio if m.can(Cap::SourceSeparation) => "separation",
         Kind::Audio => "isolation",
         Kind::Music | Kind::ComputerUse => return None,
         Kind::Depth => "depth",

@@ -185,7 +185,7 @@ optional.
 | [Depth Pro 2](docs/depth.md) | metric depth of a photo or a video at full resolution, focal length estimation (`oxinfer depth`) |
 | [GroovaMusic](docs/groovamusic.md) | local music research with the separately installed Producer runtime |
 | [Voice Isolator](docs/voice-isolation.md) | 48 kHz voice isolation (denoising), offline and as a live stream with 63 ms latency (`oxinfer isolate`) |
-| [Demucs](docs/demucs.md) | music source separation at 44.1 kHz: drums, bass, vocals and the rest of a song (guitar and piano too) with Hybrid Transformer Demucs (`oxinfer separate`) |
+| [Demucs](docs/demucs.md) | music source separation at 44.1 kHz: drums, bass, vocals and the rest of a song (guitar and piano too) with Hybrid Transformer Demucs (`oxinfer separate`, Audio → Separate, HTTP and MCP) |
 | [OCRia-nano-1](docs/ocr-nano.md) | OCR of images on the CPU or the GPU (Metal) with LiteParse's 4M-parameter ONNX models (line detector, script router, Latin / CJK / right-to-left / world recognizers) on oxinfer's own ONNX interpreter, and LayoutNet with LiteParse's projection and table decoder: layout blocks, tables and Markdown (`oxinfer ocr`, `/v1/ocr`) |
 | [Fish Audio Drama 3](docs/fish-drama.md) | text to speech at 44.1 kHz with a 35B MoE, several speakers per text, cloning from a clip and its transcript |
 

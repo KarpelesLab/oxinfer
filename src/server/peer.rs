@@ -1315,7 +1315,12 @@ pub(crate) fn answer_cap(path: &str, body: &[u8]) -> usize {
                 .map_or(10, |v| v.get("n").and_then(Value::as_u64).unwrap_or(1).clamp(1, 10) as usize);
             n * 72 * MIB + MIB
         }
-        "/v1/images/world" | "/v1/images/depth" | "/v1/images/segment" | "/v1/audio/speech" | "/v1/audio/isolations" => 1024 * MIB,
+        "/v1/images/world"
+        | "/v1/images/depth"
+        | "/v1/images/segment"
+        | "/v1/audio/speech"
+        | "/v1/audio/isolations"
+        | "/v1/audio/separations" => 1024 * MIB,
         "/v1/embeddings" => 512 * MIB,
         "/v1/chat/completions" | "/v1/messages" | "/v1/responses" | "/v1/completions" => 256 * MIB,
         _ => 64 * MIB,

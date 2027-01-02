@@ -1067,6 +1067,7 @@ fn all_inference_routes_are_published_and_media_tools_offer_references() {
         "chat",
         "speech",
         "isolate_audio",
+        "separate_audio",
         "depth",
         "segment",
         "video_jobs",
@@ -1449,6 +1450,7 @@ fn zonos_small_shares_one_local_speech_model_across_mcp_and_http() {
         "oxinfer_depth",
         "oxinfer_speech",
         "oxinfer_isolate_audio",
+        "oxinfer_separate_audio",
         "oxinfer_transcribe",
         "oxinfer_translate",
         "oxinfer_ocr",
@@ -1660,4 +1662,98 @@ fn profile_logging_uses_the_operators_permissions_and_session() {
         rpc(&disabled, "tools/call", json!({"name":"oxinfer_episodes"}), "root")["error"]["code"],
         -32602
     );
+}
+
+#[cfg(has_test_data)]
+#[test]
+fn demucs_stems_across_inline_files_and_callback_jobs() {
+    let dir = TestDir::new("mcp-demucs");
+    let path = dir.join("tiny.th");
+    std::fs::write(&path, include_bytes!("../../../tests/data/htdemucs_tiny.th")).unwrap();
+    let api = server(&dir, &format!("api_key=boot;threads=2;model=mix={},device=cpu", path.display()));
+    let user = api.add_key(None, crate::server::KeyRole::User).unwrap();
+    let call = |name: &str, args: Value, key: &str| rpc(&api, "tools/call", json!({"name":name,"arguments":args}), key)["result"].clone();
+    let models = || call("oxinfer_models", json!({"capabilities":["source-separation"]}), &user);
+    let listing = models();
+    let row = &listing["structuredContent"]["models"][0];
+    assert_eq!(row["id"], "mix", "{listing}");
+    assert_eq!(row["kind"], "separation");
+    assert_eq!(row["actions"], json!(["oxinfer_separate_audio"]));
+    assert_eq!(row["loaded"], false);
+    let mut samples = vec![0f32; 4096];
+    samples[20] = 0.75;
+    let wave = crate::tts::wav_bytes(&samples, 44100);
+    let b64 = crate::b64::encode(&wave);
+    let post = |mut body: Value, status| {
+        body["model"] = json!("mix");
+        body["file"] = json!(b64);
+        send(
+            &api,
+            &ApiRequest::post_json("/v1/audio/separations", &body.to_string()).with_authorization(&format!("Bearer {user}")),
+            status,
+        )
+    };
+    for bad in [
+        json!({"stems":[]}),
+        json!({"stems":["bass","bass"]}),
+        json!({"stems":"vocals","two_stems":"bass"}),
+        json!({"overlap":0.99}),
+        json!({"overlap":"NaN"}),
+        json!({"segment":0.00001}),
+        json!({"shifts":11}),
+        json!({"clip_mode":"oops"}),
+        json!({"pcm16":"what"}),
+    ] {
+        post(bad, 400);
+    }
+    assert_eq!(models()["structuredContent"]["models"][0]["loaded"], false);
+    let direct = post(json!({"stems":["vocals"],"pcm16":true}), 200);
+    assert_eq!(direct["channels"], 2);
+    let voice = &direct["data"][0];
+    assert_eq!(voice["stem"], "vocals");
+    let expected = crate::b64::decode(voice["b64_json"].as_str().unwrap()).unwrap();
+    let (pcm, rate) = crate::tts::read_wav_channels(&expected).unwrap();
+    assert_eq!((pcm.len(), pcm[0].len(), rate), (2, 4096, 44100));
+    let after = models();
+    let row = &after["structuredContent"]["models"][0];
+    assert_eq!(row["sources"], json!(["drums", "bass", "other", "vocals"]), "{row}");
+    assert_eq!(row["sample_rate"], 44100);
+    post(json!({"two_stems":"guitar"}), 400);
+    post(json!({"segment":10}), 400);
+    let tool = "oxinfer_separate_audio";
+    let result = call(tool, json!({"model":"mix","file":b64,"two_stems":"vocals","pcm16":true}), &user);
+    assert_eq!(result["content"][1]["type"], "audio");
+    assert_eq!(result["content"][1]["data"], voice["b64_json"]);
+    assert_eq!(result["structuredContent"]["data"][1]["stem"], "no_vocals");
+    assert_eq!(result["structuredContent"]["data"][1]["b64_json"]["content_index"], 2);
+    assert!(!result["content"][0]["text"].as_str().unwrap().contains("UklGR"));
+    let refs = call(
+        tool,
+        json!({"model":"mix","file":b64,"file_mode":"reference","stems":["bass","vocals"],"pcm16":true}),
+        &user,
+    );
+    let wav = &refs["structuredContent"]["data"][1];
+    assert!(wav["file_id"].is_string(), "{wav}");
+    assert!(wav.get("b64_json").is_none());
+    let bytes = api
+        .handle(&ApiRequest::new("GET", wav["download_url"].as_str().unwrap(), None, Vec::new()))
+        .collect();
+    assert_eq!(bytes.content_type, "audio/wav");
+    assert_eq!(bytes.body, expected);
+    let mut args = json!({"model":"mix","file":wav["file_id"],"stems":["drums"]});
+    assert_eq!(call(tool, args.clone(), "boot")["structuredContent"]["http_status"], 404);
+    let events = api.callbacks.capture();
+    args["async"] = true.into();
+    args["callback_url"] = "https://events.example/stems".into();
+    let submitted = call(tool, args, &user);
+    let job = &submitted["structuredContent"];
+    assert_eq!(job["status"], "queued", "{submitted}");
+    let event = events.next();
+    assert_eq!(event["event"], "job.completed", "{event}");
+    assert_eq!(event["id"], job["id"]);
+    let poll = call("oxinfer_media_job", json!({"id":job["id"]}), &user);
+    let output = &poll["structuredContent"]["result"]["data"][0];
+    assert_eq!(output["stem"], "drums", "{poll}");
+    assert!(output["download_url"].is_string());
+    assert!(events.empty());
 }

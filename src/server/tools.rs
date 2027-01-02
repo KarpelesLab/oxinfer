@@ -5,6 +5,9 @@
 //! fields) or a JSON object (the input base64-encoded in `file`, optionally as a `data:` URL;
 //! the image endpoints also take `image`).
 
+mod separation;
+pub(super) use separation::run as separations;
+
 use super::media::{Part, TempFiles, extension, multipart};
 use super::registry::{Kind, Loaded};
 use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Output};

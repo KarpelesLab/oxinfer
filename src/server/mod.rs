@@ -1862,6 +1862,7 @@ impl Api {
                 | "/v1/audio/translations"
                 | "/v1/audio/speech"
                 | "/v1/audio/isolations"
+                | "/v1/audio/separations"
                 | "/v1/images/depth"
                 | "/v1/images/world"
                 | "/v1/images/segment"
@@ -2529,6 +2530,7 @@ impl Api {
             "/v1/audio/speech" if post => media::speech(self, &json_body(req)?),
             "/v1/audio/voices" if get => speech::voices(self, req),
             "/v1/audio/isolations" if post => tools::isolations(self, req),
+            "/v1/audio/separations" if post => tools::separations(self, inference),
             "/v1/images/world" if post => world::export(self, &json_body(req)?),
             "/v1/images/depth" if post => tools::depth(self, req),
             "/v1/images/segment" if post => tools::segment(self, req),
@@ -2559,6 +2561,7 @@ impl Api {
             | "/v1/audio/speech"
             | "/v1/audio/voices"
             | "/v1/audio/isolations"
+            | "/v1/audio/separations"
             | "/v1/images/depth"
             | "/v1/images/world"
             | "/v1/images/segment"

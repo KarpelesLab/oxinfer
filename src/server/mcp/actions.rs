@@ -47,7 +47,16 @@ pub(super) fn tools(has_files: bool, profiles: bool) -> Vec<Value> {
         if has_files
             && matches!(
                 name,
-                "chat" | "generate_image" | "edit_image" | "speech" | "isolate_audio" | "segment" | "depth" | "embeddings" | "world"
+                "chat"
+                    | "generate_image"
+                    | "edit_image"
+                    | "speech"
+                    | "isolate_audio"
+                    | "separate_audio"
+                    | "segment"
+                    | "depth"
+                    | "embeddings"
+                    | "world"
             )
         {
             props["file_mode"] = file_mode.clone();
@@ -258,6 +267,20 @@ pub(super) fn tools(has_files: bool, profiles: bool) -> Vec<Value> {
         &["input"],
     );
     inference(
+        "separate_audio",
+        "Separate a recording into WAV stems with Demucs. Omit stems for all sources. Choose stems to extract only those parts, or two_stems to also return the sum of the rest. htdemucs and htdemucs_ft offer drums, bass, other and vocals. htdemucs_6s adds guitar and piano.",
+        json!({"file":file,
+            "stems":{"type":"array","items":text,"minItems":1,"uniqueItems":true},
+            "two_stems":{"type":"string","description":"One stem name, e.g. vocals. Returns vocals and no_vocals."},
+            "segment":{"type":"number","minimum":0.25,"description":"Seconds per segment up to the model limit (7.8 seconds by default)."},
+            "overlap":{"type":"number","minimum":0,"maximum":0.9,"default":0.25},
+            "shifts":{"type":"integer","minimum":0,"maximum":10,"default":0,"description":"Number of time shifts to average. Each shift costs another pass."},
+            "split":{"type":"boolean","default":true,"description":"Turn off only for input that fits a single segment."},
+            "pcm16":{"type":"boolean","default":false,"description":"Halve file size with 16-bit PCM instead of float32."},
+            "clip_mode":{"enum":["rescale","clamp","none"],"default":"rescale","description":"Clipping policy for 16-bit PCM."}}),
+        &["file"],
+    );
+    inference(
         "isolate_audio",
         "Extract the voice or background from audio. Request json for both tracks and timing information.",
         json!({"file":file,"output":{"enum":["voice","background"]},"output_sample_rate":int,"response_format":{"enum":["wav","wav16","json","pcm"]}}),
@@ -424,6 +447,7 @@ pub(super) const INFERENCE_ROUTES: &[(&str, &str)] = &[
     ("translate", "/v1/audio/translations"),
     ("speech", "/v1/audio/speech"),
     ("isolate_audio", "/v1/audio/isolations"),
+    ("separate_audio", "/v1/audio/separations"),
     ("depth", "/v1/images/depth"),
     #[cfg(feature = "media")]
     ("world", "/v1/images/world"),
@@ -783,6 +807,13 @@ fn attachments(name: &str, path: &str, mut value: Value) -> Value {
             take(&mut value, "png16", "image/png");
             take(&mut value, "depth", "application/octet-stream");
         }
+        "separate_audio" => {
+            if let Some(items) = value.get_mut("data").and_then(Value::as_array_mut) {
+                for item in items {
+                    take(item, "b64_json", "audio/wav");
+                }
+            }
+        }
         "isolate_audio" => {
             take(&mut value, "voice", "audio/wav");
             take(&mut value, "background", "audio/wav");
@@ -828,7 +859,7 @@ fn result(ctx: &Context<'_>, name: &str, path: &str, response: ApiResponse, keep
     if ct == "application/json"
         && matches!(
             name,
-            "generate_image" | "edit_image" | "speech" | "chat" | "isolate_audio" | "depth" | "segment"
+            "generate_image" | "edit_image" | "speech" | "chat" | "isolate_audio" | "separate_audio" | "depth" | "segment"
         )
         && let Ok(mut value) = serde_json::from_slice(&response.body)
     {

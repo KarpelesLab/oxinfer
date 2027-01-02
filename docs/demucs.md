@@ -79,6 +79,56 @@ C: `oxi_separator_load` (`device=cpu`, ...), `oxi_separate_pcm` (interleaved sam
 stems one after the other out), `oxi_separate_file`, `oxi_separator_info_json`,
 `oxi_separator_cancel`, `oxi_separator_free` (see `include/oxinfer.h`).
 
+## Web, HTTP and MCP
+
+Choose **Audio → Separate** to audition the stems at the same point in a recording or
+save them as WAV files. Use a recording you have permission to process. The three catalog
+models use the same checkpoints as the CLI. A server operator can also list a local
+`.th` file or `.yaml` bag under a model ID. Use `kind=separation` to specify the loader.
+
+```sh
+oxinfer serve --model htdemucs
+```
+
+Send a file as multipart data, or use JSON with `file` set to a base64 string, audio
+data URL or [temporary file ID](server.md#reusing-media). For example, to save the
+vocals and backing tracks as two signed files, use an authenticated or trusted local
+server with temporary files enabled.
+
+```sh
+curl -sS localhost:8080/v1/audio/separations -F model=htdemucs \
+  -F file=@recording.wav -F two_stems=vocals -F pcm16=true -F file_mode=reference
+```
+
+The JSON response includes `model`, `sample_rate`, `channels`, `pcm16`, recording
+`duration` and elapsed `seconds`. Each entry of `data` gives the `stem` name and either
+`b64_json` (a WAV, by default) or the file descriptor with `file_id` and `download_url`.
+Use `async=true` for a [background job](server.md#background-media-jobs). It saves the
+files and optionally notifies your HTTPS `callback_url`. A cluster gateway resolves
+the input and owns the signed results even if another worker ran the model.
+
+The MCP tool `oxinfer_separate_audio` accepts the same options. Find suitable models with
+`oxinfer_models` and `{"capabilities":["source-separation"]}`. Check `sources` on the
+model for available stem names. For example, after uploading a recording, ask for just
+the guitar in a background job.
+
+```json
+{"model":"htdemucs_6s","file":"file-…","stems":["guitar"],"async":true}
+```
+
+| Option | Meaning |
+|---|---|
+| `stems` | Array of distinct names or a comma-separated list in multipart data. Omit to return every stem. |
+| `two_stems` | Return the named stem and `no_STEM` with all others summed. Mutually exclusive with `stems`. |
+| `pcm16`, `clip_mode` | 16-bit PCM when true, otherwise float32. For PCM choose `rescale` (default), `clamp` or `none`. |
+| `split`, `segment`, `overlap` | Split by default. Use 0.25 seconds up to the model's segment length (normally 7.8 seconds). Overlap is a fraction from 0 to 0.9, default 0.25. With splitting off the entire recording including shifts must fit a segment. |
+| `shifts` | Average 1–10 shifted passes or use 0 for one unshifted pass (default). |
+
+The server accepts up to ten minutes at 4–384 kHz and limits a request to 4,096 model
+segments and 256 MiB of WAV output. The file store's free capacity and the normal upload
+limit also apply. Select fewer stems or enable PCM16 for large results. A three-minute
+recording with four stereo stems takes about 242 MiB at float32 or 121 MiB at PCM16.
+
 ## How a track runs
 
 As the reference's `Separator` and `apply_model` run it: the track is normalized by the mean and

@@ -236,6 +236,9 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             "lora_ids",
             "systemone",
             "audio_out",
+            "sources",
+            "sample_rate",
+            "segment",
             "voice_reference_text",
             "transcription",
             "video_pipeline",
@@ -275,6 +278,9 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             for field in [
                 "capabilities",
                 "capabilities_source",
+                "sources",
+                "sample_rate",
+                "segment",
                 "voice_reference_text",
                 "transcription",
                 "control_type",
@@ -375,6 +381,7 @@ fn actions(kind: Option<&str>, caps: &[advisor::Cap], world: Option<&str>, fermi
         Some("speech") if can(SpeechToSpeech) => json!(["oxinfer_chat"]),
         Some("speech") => json!(["oxinfer_speech"]),
         Some("isolation") => json!(["oxinfer_isolate_audio"]),
+        Some("separation") => json!(["oxinfer_separate_audio"]),
         Some("depth") if cfg!(feature = "media") => json!(["oxinfer_depth", "oxinfer_world"]),
         Some("depth") => json!(["oxinfer_depth"]),
         Some("segmentation") => json!(["oxinfer_segment"]),
@@ -546,7 +553,7 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
             let Some(id) = m["id"].as_str() else { return false };
             let source = local.get(id).map_or(id, |s| s.spec.source.as_str());
             let pipeline = crate::model_cache::bundle(source);
-            if (pipeline.is_none() && !source.contains(':'))
+            if (pipeline.is_none() && !source.contains(':') && !crate::demucs::is_model_name(source))
                 || !array(m, "disk").iter().any(|n| n["self"] == true)
                 || !registry::auto_name(source)
             {
@@ -555,6 +562,13 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
             let cache = ctx.api.models.cache_dir();
             if let Some(pipeline) = pipeline {
                 if crate::model_cache::folder_of(source, cache).is_some_and(|dir| pipeline.ready(&dir)) {
+                    return true;
+                }
+            } else if crate::demucs::is_model_name(source) {
+                if crate::model_cache::folder_of(source, cache)
+                    .and_then(|dir| crate::demucs::cached_bytes(&dir, source))
+                    .is_some()
+                {
                     return true;
                 }
             } else if let Some(name) = crate::gigaam::config::cdn_name(source) {

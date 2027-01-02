@@ -254,6 +254,7 @@ impl Tasks {
                     return Some(Self::speaker(reference));
                 }
                 Kind::Isolation => &[AudioInput, VoiceIsolation],
+                Kind::Separation => &[AudioInput, SourceSeparation],
                 Kind::Depth if cfg!(feature = "media") => &[ImageInput, VideoInput, DepthEstimation],
                 Kind::Depth => &[ImageInput, DepthEstimation],
                 Kind::Segmentation => &[ImageInput, Segmentation],
@@ -524,7 +525,15 @@ fn video(row: &mut Value, pipeline: &str, path: Option<&Path>) {
 impl Api {
     /// The public projection shared by /v1/models, both web roles and cluster inventory.
     pub(super) fn describe_model(&self, row: &mut Value, id: &str, kind: Option<Kind>, observed: Option<crate::engine::Capabilities>) {
-        if kind == Some(Kind::Image) {
+        if kind == Some(Kind::Separation) {
+            write_caps(row, &[AudioInput, SourceSeparation]);
+            row["modalities"] = json!({"input":["audio"],"output":["audio"]});
+            if let Some((sources, rate, segment)) = self.models.lookup(id).and_then(|e| e.separation()) {
+                row["sources"] = json!(sources);
+                row["sample_rate"] = json!(rate);
+                row["segment"] = json!(segment);
+            }
+        } else if kind == Some(Kind::Image) {
             let ids = self.models.sd_lora_ids(id);
             if !ids.is_empty() {
                 row["lora_ids"] = json!(ids);
