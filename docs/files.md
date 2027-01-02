@@ -103,6 +103,15 @@ storage is full.
 | Base64 embeddings | A descriptor replaces the encoded `embedding`. Numeric vectors are unchanged |
 | Finished video | Request `GET /v1/videos/{job}/content?variant=video&file_mode=reference`, or choose `audio` or `thumbnail` |
 
+For a [background media job](server.md#background-media-jobs), omit
+`file_mode` and use the same file IDs as for a synchronous request.
+The gateway resolves input references before it accepts the job.
+Poll its `status_url` to get the output file descriptors in `result`.
+An [HTTPS callback](server.md#https-job-callbacks) sends the job ID and
+status without including signed URLs. Short transcripts and OCR pages
+are available directly in `result`. Encoded documents larger than 512 KiB
+use a single file, with the original JSON, text, Markdown, SRT or VTT bytes.
+
 ## Lifetime, size and clusters
 
 Each server keeps at most 256 files and 256 MiB of contents in memory,
@@ -115,6 +124,9 @@ Uploads are limited to the smaller of 256 MiB and the request body
 limit (64 MiB by default). A request may use up to 64 references.
 The complete request must also fit after the gateway resolves them.
 Allow for base64 expansion in JSON and form headers in multipart.
+When a multipart request needs a new body, the gateway checks its size
+before copying the attachments into one allocation. An ordinary upload
+without references, job options or a file mode keeps its original body.
 `oxinfer_system` reports the limits in `temporary_files`.
 HTTP 409 indicates an unfinished upload or an already completed PUT,
 413 a size limit, and 507 a full store. Delete unused files to free space.

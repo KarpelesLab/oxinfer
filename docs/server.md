@@ -623,9 +623,12 @@ An explicit origin can resolve to a private address and still needs a
 trusted certificate. An empty list disables callbacks. Any caller
 permitted to submit a job can request callbacks to those origins.
 
-Return a 2xx status promptly. Delivery is best effort with a single
-attempt, no persistent queue and no automatic retries. It never changes
-the job outcome. Each server accepts up to 128 pending callbacks, including
+Return a 2xx status promptly. An informational status such as 103 does
+not acknowledge delivery. If the first TCP connection fails, the sender
+can try a second permitted address for the same host, preferring the
+other IP family. Delivery is best effort with a single HTTPS POST, no
+persistent queue and no retries after connection. It never changes the
+job outcome. Each server accepts up to 128 pending callbacks, including
 jobs still running. When full, a submission requesting a callback returns
 HTTP 429 before starting the job. Jobs without callbacks remain available.
 
