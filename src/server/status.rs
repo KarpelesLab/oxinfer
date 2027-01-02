@@ -9,6 +9,52 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// An externally tagged enum rejects ambiguous, misspelled and duplicate scopes.
+/// A missing model must never be interpreted as permission to clear every cache.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CacheScope {
+    Model(String),
+    All(bool),
+}
+
+pub(super) fn cache_route(api: &Api, req: &super::ApiRequest, path: &str) -> ApiResult<super::Output> {
+    let write = path != "/v1/caches";
+    let method = if write { "POST" } else { "GET" };
+    if !req.method.eq_ignore_ascii_case(method) {
+        return Err(ApiError::new(405, format!("use {method} for {path}")));
+    }
+    api.manage(req, write)?;
+    let body = if write {
+        let scope = serde_json::from_slice::<CacheScope>(&req.body).ok();
+        let model = match &scope {
+            Some(CacheScope::Model(id)) if !id.trim().is_empty() => Some(id.as_str()),
+            Some(CacheScope::All(true)) => None,
+            _ => {
+                return Err(ApiError::bad(
+                    r#"specify exactly {"model":"local-id"} or {"all":true} for all local models"#,
+                ));
+            }
+        };
+        match path {
+            "/v1/caches/prompts/clear" => {
+                let removed = clear_prompt_cache(api, model, None, None)?;
+                json!({"scope":"local", "entries":removed.entries, "bytes":removed.bytes})
+            }
+            "/v1/caches/experts/free" => json!({"scope":"local", "bytes":free_caches(api,model)?}),
+            _ => return Err(ApiError::new(404, "unknown cache action")),
+        }
+    } else {
+        let mut models = api.models.status();
+        models.sort_by(|a, b| a.spec.id.cmp(&b.spec.id));
+        let report = CacheReport::with_disk(api, &models);
+        let rows = models.iter().map(|m| report.model(m)).collect::<Vec<_>>();
+        json!({"scope":"local","models":rows,"disk":report.disk,
+            "session_cache":{"bytes":api.models.session_cache_bytes(),"budget":api.models.session_cache}})
+    };
+    Ok(super::Output::Full(super::ApiResponse::json(200, &body)))
+}
+
 /// What [`Api::clear_prompt_cache`] removed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]

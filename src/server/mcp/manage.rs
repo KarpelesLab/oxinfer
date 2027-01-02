@@ -53,6 +53,20 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
             true,
         ),
         tool(
+            "oxinfer_clear_prompt_cache",
+            r#"Remove saved prompt snapshots on this server. Ask for confirmation first. Specify exactly one model or all=true. A model must have loaded here since startup. Aliases sharing its fingerprint share snapshots. Busy sessions can save new snapshots later."#,
+            json!({"model":text("Exact local model ID."),"all":{"type":"boolean","description":"Explicitly clear all local prompt snapshots."}}),
+            &[],
+            false,
+        ),
+        tool(
+            "oxinfer_free_expert_cache",
+            "Release cached experts in host memory on this server. Specify exactly one model or all=true. Weights stay on disk and the next inference can refill the cache.",
+            json!({"model":text("Exact local model ID."),"all":{"type":"boolean","description":"Explicitly release all local expert caches."}}),
+            &[],
+            false,
+        ),
+        tool(
             "oxinfer_download_plan",
             r#"Preview a local download without fetching weights or starting a job. May read hub metadata. Returns files with size, have and cache state, total, cached_bytes, missing and free in bytes, plus fits. Unknown sizes make totals lower bounds. A changed file has a different recorded checksum even when missing is zero. Only matches confirms the record agrees with the listing. Presets plan the base model. Try {"model":"Qwen/Qwen3-0.6B"}. Use oxinfer_model_place for cluster disks and caches."#,
             json!({"model":source}),
@@ -320,6 +334,8 @@ pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value>
         "oxinfer_cache_status" | "oxinfer_cache_list" | "oxinfer_download_plan" | "oxinfer_download_status" => None,
         #[cfg(feature = "hf")]
         "oxinfer_cache_verify" | "oxinfer_gguf_variants" => None,
+        "oxinfer_clear_prompt_cache" => Some("/v1/caches/prompts/clear"),
+        "oxinfer_free_expert_cache" => Some("/v1/caches/experts/free"),
         "oxinfer_download_start" => Some("/v1/cluster/downloads"),
         "oxinfer_download_cancel" => Some("/v1/cluster/downloads/cancel"),
         "oxinfer_model_route" => Some("/v1/cluster/models/route"),

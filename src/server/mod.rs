@@ -1738,6 +1738,12 @@ impl Api {
         if path == "/v1/mcp" {
             return mcp::route(self, req, access);
         }
+        if matches!(path.as_str(), "/v1/caches" | "/v1/caches/prompts/clear" | "/v1/caches/experts/free") {
+            if access != keys::Access::Admin || !self.admin_for(req) || req.cluster.is_some() {
+                return Err(ApiError::new(403, "local cache management requires administrator access").code("forbidden"));
+            }
+            return status::cache_route(self, req, &path);
+        }
         if path == "/v1/metrics" {
             if access != keys::Access::Admin || !self.admin_for(req) {
                 return Err(ApiError::new(403, "metrics require administrator access").code("forbidden"));

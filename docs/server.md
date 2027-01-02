@@ -46,6 +46,9 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | `POST /mcp` (also `/v1/mcp`) | all | [Model Context Protocol](mcp.md) over Streamable HTTP, with model discovery, inference tools and administrator controls |
 | `POST /v1/files`, `GET` or `DELETE /v1/files/{id}`, `PUT` or `GET /v1/files/{id}/content` | all | [Temporary files](files.md) with signed transfers and reusable file IDs across cluster members |
 | `GET /v1/jobs`, `GET` or `DELETE /v1/jobs/{id}`, `POST /v1/jobs/{id}/cancel` | media | List, poll, delete or cancel [background media jobs](#background-media-jobs). [HTTPS callbacks](#https-job-callbacks) also work for video generation and background Responses. |
+| `GET /v1/caches` | admin | [Local prompt, session and expert cache statistics](#local-cache-management) |
+| `POST /v1/caches/prompts/clear` | admin | Delete saved prompt snapshots by model or for the whole server |
+| `POST /v1/caches/experts/free` | admin | Release cached experts from host memory |
 | `GET /metrics` | admin | [Prometheus metrics](#prometheus-metrics) from this server, including batching and expert caches |
 | `GET /health` (also `/v1/health`, no key needed) | | `{"status": "ok", "degraded", "warnings"}`: `degraded` is true when the process runs slower than its hardware allows, and `warnings` says why (the GPU's matrix-unit kernels failed to compile, so everything runs on the slower kernels; a kernel's pipeline failed; the GPU backend failed to start and the CPU took over). The same pair is in `GET /api/web/activity`, each warning is printed to the server log as a `[WARNING: ...]` line when it happens, `gpu::warnings()` returns them in the library and `oxi_warnings()` in C |
 | `GET /v1/models`, `/v1/models/{id}` | all | The whitelist with `kind` and `loaded`. Detected image, video and audio pipelines and specialized models report [supported operations](mcp.md#discover-models-and-permissions) in `capabilities` even under a public alias. After a chat model first loads, `capabilities` includes `text` and, where supported, `image-input`, `tools` and `thinking`. See `modalities` for text and image input and `context_length` for the effective token limit when known |
@@ -2644,6 +2647,26 @@ them as `Api::status` (the same JSON), `Api::requests`, `Api::cancel`, `Api::unl
 `Api::clear_prompt_cache` and `Api::free_caches`, and `Engine::clear_prompt_cache` for one
 engine; the C API as `oxi_server_status`, `oxi_server_cancel`, `oxi_server_unload_model`,
 `oxi_server_clear_prompt_cache`, `oxi_server_free_caches` and `oxi_engine_clear_prompt_cache`.
+
+### Local cache management
+
+`GET /v1/caches` returns the receiving server's `models`, `session_cache`
+and `disk` totals. See [cache counters](mcp.md#inspect-local-caches) for
+field meanings. The response omits prompt contents and filesystem paths.
+
+Send a JSON object with exactly one field to either POST endpoint.
+Use `{"model":"my-local-model"}` for a local ID or `{"all":true}` for
+every local model. All three endpoints require administrator access,
+work with the web UI disabled and act on the receiving server only.
+
+- `/v1/caches/prompts/clear` removes saved snapshots and clears idle
+  engines' prompt caches. It returns `entries` and `bytes` removed.
+  A model must have loaded here since startup to select its snapshots.
+  Other aliases of the same model can share those snapshots.
+  Busy sessions can save new snapshots later.
+- `/v1/caches/experts/free` releases host memory used by streamed and
+  LookAtMyQuant expert caches. It returns `bytes` freed. Models stay
+  loaded and subsequent requests can refill the caches.
 
 ### Prometheus metrics
 

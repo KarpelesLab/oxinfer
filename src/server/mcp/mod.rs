@@ -139,7 +139,7 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str], rea
     json!({"name":name,"description":description,
         "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},
         "annotations":{"readOnlyHint":read_only,"destructiveHint": matches!(name,
-            "oxinfer_delete_profile_adapter"|"oxinfer_model_load"|"oxinfer_model_unload"|"oxinfer_download_cancel"|
+            "oxinfer_clear_prompt_cache"|"oxinfer_free_expert_cache"|"oxinfer_delete_profile_adapter"|"oxinfer_model_load"|"oxinfer_model_unload"|"oxinfer_download_cancel"|
             "oxinfer_delete_file"|"oxinfer_cancel_media_job"|"oxinfer_delete_media_job"|"oxinfer_cancel_video"|"oxinfer_delete_video"|"oxinfer_cancel_response"|"oxinfer_delete_response")}})
 }
 

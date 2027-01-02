@@ -646,6 +646,12 @@ It reads the receiving server only. It does not load models or change cache
 contents. Filter by exact local `model` ID or `loaded`, and use `offset` and
 `limit` to page through IDs in order.
 
+After confirming the scope with the operator, call `oxinfer_clear_prompt_cache`
+to remove prompt snapshots or `oxinfer_free_expert_cache` to release
+host memory used by cached experts. Both take exactly `{"model":"local-id"}`
+or `{"all":true}`. Aliases can share snapshots. See
+[local cache management](server.md#local-cache-management) for details.
+
 For live monitoring, pass `{"loaded":true,"include_disk":false}` to skip
 file scans. Compare two readings during the same model load. Counters can
 reset on unload, and a null section means the counters are unavailable.

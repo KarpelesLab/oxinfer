@@ -258,6 +258,18 @@ fn local_cache_counters_without_gui() {
     for secret in ["private-", "secret prompt", fp.as_str()] {
         assert!(!report.to_string().contains(secret));
     }
+    let mut get = ApiRequest::new("GET", "/v1/caches", None, Vec::new());
+    get.authorization = req.authorization.clone();
+    let http = send(&api, &get, 200);
+    assert_eq!(http["models"][1], report["models"][0]);
+    assert_eq!(http["disk"], report["disk"]);
+    let free = rpc(
+        &api,
+        "tools/call",
+        json!({"name":"oxinfer_free_expert_cache","arguments":{"model":"z"}}),
+        "boot",
+    );
+    assert!(free["result"]["structuredContent"]["bytes"].is_u64(), "{free}");
     assert!(api.unload("z").unwrap());
     std::fs::remove_file(pc.join("one.oxsnap")).unwrap();
     let last = read(json!({"model":"z"}));
@@ -267,6 +279,33 @@ fn local_cache_counters_without_gui() {
     assert!(last["models"][0]["stream"].is_null());
     assert!(last["models"][0]["prompt_usage"].is_null());
     assert!(last["models"][0]["checkpoint_bytes"].is_null());
+    let clear = |args: &str, expected| {
+        let mut r = ApiRequest::post_json("/v1/caches/prompts/clear", args);
+        r.authorization = req.authorization.clone();
+        send(&api, &r, expected)
+    };
+    for bad in [
+        "{}",
+        r#"{"all":false}"#,
+        r#"{"model":""}"#,
+        r#"{"model":"z","all":true}"#,
+        r#"{"all":true,"all":true}"#,
+        r#"{"models":"z"}"#,
+    ] {
+        clear(bad, 400);
+    }
+    clear(r#"{"model":"unknown"}"#, 404);
+    assert_eq!(read(json!({}))["disk"]["entries"], 2);
+    let cleared = rpc(
+        &api,
+        "tools/call",
+        json!({"name":"oxinfer_clear_prompt_cache","arguments":{"model":"z"}}),
+        "boot",
+    );
+    assert_eq!(cleared["result"]["structuredContent"]["entries"], 1, "{cleared}");
+    assert!(pc.join("other.oxsnap").is_file());
+    assert!(!pc.join("two.oxsnap").exists());
+    assert_eq!(clear(r#"{"all":true}"#, 200)["entries"], 1);
 }
 
 #[test]
@@ -325,6 +364,15 @@ fn permissions_and_inference_follow_the_api() {
     for key in ["", "invalid"] {
         send(&api, &request("tools/list", json!({}), key), 401);
     }
+    for (method, path) in [
+        ("GET", "/v1/caches"),
+        ("POST", "/v1/caches/prompts/clear"),
+        ("POST", "/v1/caches/experts/free"),
+    ] {
+        let mut r = ApiRequest::post_json(path, r#"{"all":true}"#).with_authorization(&format!("Bearer {user}"));
+        r.method = method.into();
+        send(&api, &r, 403);
+    }
     let tools = |key: &str| {
         let v = rpc(&api, "tools/list", json!({}), key);
         let mut names = std::collections::HashSet::new();
@@ -352,6 +400,8 @@ fn permissions_and_inference_follow_the_api() {
     for name in [
         "oxinfer_model_load",
         "oxinfer_download_start",
+        "oxinfer_clear_prompt_cache",
+        "oxinfer_free_expert_cache",
         "oxinfer_cache_status",
         "oxinfer_cache_list",
         #[cfg(feature = "hf")]
