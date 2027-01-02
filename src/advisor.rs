@@ -266,10 +266,14 @@ pub enum Cap {
     SourceSeparation,
     /// Timestamp speech regions and split recordings into transcribable clips.
     VoiceActivityDetection,
+    /// Identify the language spoken in a recording.
+    LanguageDetection,
+    /// Answer a free-form question about a recording.
+    AudioQuestionAnswering,
 }
 
 impl Cap {
-    pub const ALL: [Cap; 35] = [
+    pub const ALL: [Cap; 37] = [
         Cap::Text,
         Cap::ImageInput,
         Cap::VideoInput,
@@ -305,6 +309,8 @@ impl Cap {
         Cap::TextToAudio,
         Cap::SourceSeparation,
         Cap::VoiceActivityDetection,
+        Cap::LanguageDetection,
+        Cap::AudioQuestionAnswering,
     ];
     pub fn as_str(self) -> &'static str {
         match self {
@@ -343,6 +349,8 @@ impl Cap {
             Cap::TextToAudio => "text-to-audio",
             Cap::SourceSeparation => "source-separation",
             Cap::VoiceActivityDetection => "voice-activity-detection",
+            Cap::LanguageDetection => "language-detection",
+            Cap::AudioQuestionAnswering => "audio-question-answering",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -495,7 +503,9 @@ const QWEN4: &[Cap] = &[Text, ImageInput, Thinking, Tools];
 const AGENT: &[Cap] = &[Text, Thinking, Tools];
 const EMBED: &[Cap] = &[Embeddings, Rerank];
 pub(crate) const ZONOS_SMALL: &[Cap] = &[TextToSpeech, VoiceCloning, AudioInput, SpeechToText, Translation, Text, TextToAudio];
-const STT: &[Cap] = &[AudioInput, SpeechToText, Translation];
+pub(crate) const WHISPER: &[Cap] = &[AudioInput, SpeechToText, Translation, LanguageDetection];
+pub(crate) const WHISPER_ASR: &[Cap] = &[AudioInput, SpeechToText, LanguageDetection];
+pub(crate) const SPEECH_LM: &[Cap] = &[AudioInput, SpeechToText, Translation, AudioQuestionAnswering];
 const GIGAAM_ASR: &[Cap] = gigaam_caps(crate::gigaam::Kind::Asr);
 
 pub(crate) const fn gigaam_caps(kind: crate::gigaam::Kind) -> &'static [Cap] {
@@ -1400,14 +1410,14 @@ pub const CATALOG: &[Model] = &[
     Model::new("BAAI/bge-m3", Kind::Embedding, 0.6, 2.3, EMBED).note("dense, sparse and ColBERT"),
     Model::new("NovaSearch/stella_en_1.5B_v5", Kind::Embedding, 1.5, 6.2, EMBED).note("a head per output size (--dim)"),
     Model::new("Alibaba-NLP/gte-Qwen2-1.5B-instruct", Kind::Embedding, 1.5, 7.1, EMBED),
-    Model::new("openai/whisper-tiny", Kind::Speech, 0.039, 0.15, STT),
-    Model::new("openai/whisper-base", Kind::Speech, 0.074, 0.29, STT),
-    Model::new("openai/whisper-small", Kind::Speech, 0.24, 0.97, STT),
+    Model::new("openai/whisper-tiny", Kind::Speech, 0.039, 0.15, WHISPER),
+    Model::new("openai/whisper-base", Kind::Speech, 0.074, 0.29, WHISPER),
+    Model::new("openai/whisper-small", Kind::Speech, 0.24, 0.97, WHISPER),
     Model::new("distil-whisper/distil-large-v3", Kind::Speech, 0.756, 1.5, &[AudioInput, SpeechToText]).note("English"),
-    Model::new("openai/whisper-medium", Kind::Speech, 0.769, 3.1, STT),
-    Model::new("openai/whisper-large-v3-turbo", Kind::Speech, 0.809, 1.6, &[AudioInput, SpeechToText]),
-    Model::new("openai/whisper-large-v3", Kind::Speech, 1.55, 3.1, STT),
-    Model::new("nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B", Kind::Speech, 34.0, 67.5, STT)
+    Model::new("openai/whisper-medium", Kind::Speech, 0.769, 3.1, WHISPER),
+    Model::new("openai/whisper-large-v3-turbo", Kind::Speech, 0.809,1.6,WHISPER_ASR),
+    Model::new("openai/whisper-large-v3", Kind::Speech, 1.55, 3.1, WHISPER),
+    Model::new("nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B", Kind::Speech, 34.0,67.5,SPEECH_LM)
         .note("a speech LM (audio encoders in front of Nemotron-H); one segment per file, no timestamps"),
     Model::new("CohereLabs/cohere-transcribe-2.0", Kind::Speech, 2.0, 4.3, &[AudioInput, SpeechToText])
         .note("14 languages, word timestamps, verbatim or clean transcripts"),

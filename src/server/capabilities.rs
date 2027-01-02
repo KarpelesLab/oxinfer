@@ -23,7 +23,7 @@ pub(super) struct Tasks {
 /// Keep this small enough for the cached task list and cluster adverts.
 #[derive(Clone, Copy)]
 pub(super) enum Transcription {
-    Whisper,
+    Whisper { multilingual: bool },
     Nemotron,
     ZonosSmall,
     Cohere { words: bool, clean: bool, verbatim: bool },
@@ -49,9 +49,13 @@ impl Transcription {
         let ty = path.and_then(|p| crate::config::model_type(p).ok());
         match ty.as_deref() {
             Some(crate::nemotron::SPEECHLM) => Some(Self::Nemotron),
-            Some("whisper") => Some(Self::Whisper),
+            Some("whisper") => Some(Self::Whisper {
+                multilingual: caps.contains(&LanguageDetection),
+            }),
             Some(crate::cohere_asr::MODEL_TYPE) => Some(Self::cohere()),
-            _ if repo.starts_with("openai/whisper-") || repo.starts_with("distil-whisper/") => Some(Self::Whisper),
+            _ if repo.starts_with("openai/whisper-") || repo.starts_with("distil-whisper/") => Some(Self::Whisper {
+                multilingual: caps.contains(&LanguageDetection),
+            }),
             _ if repo == "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B" => Some(Self::Nemotron),
             _ if repo == "CohereLabs/cohere-transcribe-2.0" => Some(Self::cohere()),
             _ => None,
@@ -81,7 +85,9 @@ impl Transcription {
         } else if t.speech_lm().is_some() {
             Self::Nemotron
         } else {
-            Self::Whisper
+            Self::Whisper {
+                multilingual: t.special().multilingual,
+            }
         }
     }
 
@@ -89,7 +95,9 @@ impl Transcription {
     pub(super) fn advertised(v: &Value) -> Option<Self> {
         let mode = |m: &str| v["modes"].as_array().is_some_and(|a| a.iter().any(|x| x == m));
         Some(match v["family"].as_str()? {
-            "whisper" => Self::Whisper,
+            "whisper" => Self::Whisper {
+                multilingual: v["language_detection"] == true,
+            },
             "nemotron-transcribe" => Self::Nemotron,
             "zonos3_small" => Self::ZonosSmall,
             "cohere-transcribe" => Self::Cohere {
@@ -107,8 +115,8 @@ impl Transcription {
 
     pub(super) fn describe(self) -> Value {
         match self {
-            Self::Whisper => json!({"family":"whisper","word_timestamps":true}),
-            Self::Nemotron => json!({"family":"nemotron-transcribe","word_timestamps":false}),
+            Self::Whisper { multilingual } => json!({"family":"whisper","word_timestamps":true,"language_detection":multilingual}),
+            Self::Nemotron => json!({"family":"nemotron-transcribe","word_timestamps":false,"audio_question_answering":true}),
             Self::ZonosSmall => json!({"family":"zonos3_small","word_timestamps":false}),
             Self::Cohere { words, clean, verbatim } => {
                 let modes: Vec<_> = [verbatim.then_some("verbatim"), clean.then_some("clean")]
@@ -131,7 +139,7 @@ impl Transcription {
     }
 }
 
-fn whisper_translation(path: &Path) -> bool {
+fn whisper_caps(path: &Path) -> Caps {
     let read = |file| {
         crate::fsx::read(&path.join(file))
             .ok()
@@ -143,20 +151,19 @@ fn whisper_translation(path: &Path) -> bool {
     let get = |k: &str| generation.get(k).filter(|v| !v.is_null()).unwrap_or(&cfg[k]);
     // Whisper's Special::load also sees the tokenizer. Until load, respect
     // explicit restrictions and rely on the advertised multilingual vocabulary.
-    get("is_multilingual")
+    let multilingual = get("is_multilingual")
         .as_bool()
         .unwrap_or_else(|| cfg["vocab_size"].as_u64().is_some_and(|n| n >= 51865))
-        && get("lang_to_id").as_object().is_none_or(|languages| !languages.is_empty())
-        && get("task_to_id")
-            .as_object()
-            .is_none_or(|tasks| tasks.get("translate").is_some_and(Value::is_u64))
-}
-
-fn transcription(translate: bool) -> Caps {
-    if translate {
-        &[AudioInput, SpeechToText, Translation]
-    } else {
+        && get("lang_to_id").as_object().is_none_or(|languages| !languages.is_empty());
+    let translate = get("task_to_id")
+        .as_object()
+        .is_none_or(|tasks| tasks.get("translate").is_some_and(Value::is_u64));
+    if !multilingual {
         &[AudioInput, SpeechToText]
+    } else if translate {
+        advisor::WHISPER
+    } else {
+        advisor::WHISPER_ASR
     }
 }
 
@@ -196,74 +203,75 @@ impl Tasks {
                 }
             }
         })?;
-        let caps: Caps =
-            match kind {
-                Kind::Chat if clef() => &[Decisions],
-                Kind::Chat if decision() => {
-                    if *mmproj != crate::pixtral::Mmproj::None && known().is_some_and(|m| m.can(ImageInput)) {
-                        &[Text, Decisions, ImageInput]
-                    } else {
-                        &[Text, Decisions]
-                    }
+        let caps: Caps = match kind {
+            Kind::Chat if clef() => &[Decisions],
+            Kind::Chat if decision() => {
+                if *mmproj != crate::pixtral::Mmproj::None && known().is_some_and(|m| m.can(ImageInput)) {
+                    &[Text, Decisions, ImageInput]
+                } else {
+                    &[Text, Decisions]
                 }
-                Kind::Chat if path.is_some_and(crate::minicpmo::is_model) => {
-                    let p = path?;
-                    let vision = crate::minicpmo::vision_path(p, mmproj).is_some();
-                    let audio = *mmproj != crate::pixtral::Mmproj::None && crate::minicpmo::audio_path(p).is_some();
-                    match (vision, audio) {
-                        (true, true) => &[Text, ImageInput, VideoInput, AudioInput],
-                        (true, false) => &[Text, ImageInput, VideoInput],
-                        (false, true) => &[Text, AudioInput],
-                        (false, false) => &[Text],
-                    }
+            }
+            Kind::Chat if path.is_some_and(crate::minicpmo::is_model) => {
+                let p = path?;
+                let vision = crate::minicpmo::vision_path(p, mmproj).is_some();
+                let audio = *mmproj != crate::pixtral::Mmproj::None && crate::minicpmo::audio_path(p).is_some();
+                match (vision, audio) {
+                    (true, true) => &[Text, ImageInput, VideoInput, AudioInput],
+                    (true, false) => &[Text, ImageInput, VideoInput],
+                    (false, true) => &[Text, AudioInput],
+                    (false, false) => &[Text],
                 }
-                Kind::Chat if path.is_some_and(|p| p.is_dir() && crate::lfm3_omni::is_omni(p)) => {
-                    &[Text, AudioInput, SpeechToSpeech, TextToSpeech]
+            }
+            Kind::Chat if path.is_some_and(|p| p.is_dir() && crate::lfm3_omni::is_omni(p)) => {
+                &[Text, AudioInput, SpeechToSpeech, TextToSpeech]
+            }
+            Kind::Chat | Kind::Video | Kind::Image => return None,
+            Kind::Embedding => &[Embeddings, Rerank],
+            Kind::Rerank => &[Rerank],
+            Kind::Transcription => {
+                if let Some(p) = path.filter(|p| crate::gguf::is_gguf(p) || crate::gigaam::is_gigaam(p)) {
+                    advisor::gigaam_caps(crate::gigaam::peek_kind(p).ok()?)
+                } else if let Some(name) = cdn_name(source) {
+                    advisor::gigaam_caps(cdn_kind(name)?)
+                } else if let Some(m) = known().filter(|m| m.kind == advisor::Kind::Speech) {
+                    m.caps
+                } else if path.is_some_and(crate::nemotron_asr::is_speech_lm) {
+                    advisor::SPEECH_LM
+                } else if let Some(p) = path.filter(|p| crate::whisper::is_whisper(p)) {
+                    whisper_caps(p)
+                } else {
+                    &[AudioInput, SpeechToText]
                 }
-                Kind::Chat | Kind::Video | Kind::Image => return None,
-                Kind::Embedding => &[Embeddings, Rerank],
-                Kind::Rerank => &[Rerank],
-                Kind::Transcription => {
-                    if let Some(p) = path.filter(|p| crate::gguf::is_gguf(p) || crate::gigaam::is_gigaam(p)) {
-                        advisor::gigaam_caps(crate::gigaam::peek_kind(p).ok()?)
-                    } else if let Some(name) = cdn_name(source) {
-                        advisor::gigaam_caps(cdn_kind(name)?)
-                    } else if let Some(m) = known().filter(|m| m.kind == advisor::Kind::Speech) {
-                        m.caps
-                    } else {
-                        transcription(path.is_some_and(|p| {
-                            crate::nemotron_asr::is_speech_lm(p) || (crate::whisper::is_whisper(p) && whisper_translation(p))
-                        }))
-                    }
-                }
-                Kind::Speech
-                    if path.is_some_and(crate::haru::is_haru)
-                        || known().is_some_and(|m| m.kind == advisor::Kind::Tts && m.can(SpeechToSpeech)) =>
-                {
-                    &[AudioInput, SpeechToSpeech, VoiceCloning]
-                }
-                Kind::Speech => {
-                    // An optional speaker encoder is installed beside the ZONOS3 backbone.
-                    let reference = if let Some(p) = path.filter(|p| crate::zonos::is_zonos(p)) {
-                        zonos_encoder(p).then_some(false)
-                    } else if path.is_some_and(|p| crate::arktts::is_arktts(p) || crate::fish::is_drama(p)) {
-                        Some(true)
-                    } else {
-                        known()
-                            .filter(|m| m.kind == advisor::Kind::Tts && m.can(VoiceCloning))
-                            .map(|m| !crate::zonos::is_zonos(Path::new(m.repo)))
-                    };
-                    return Some(Self::speaker(reference));
-                }
-                Kind::Isolation => &[AudioInput, VoiceIsolation],
-                Kind::Separation => &[AudioInput, SourceSeparation],
-                Kind::Vad => &[AudioInput, VoiceActivityDetection],
-                Kind::Depth if cfg!(feature = "media") => &[ImageInput, VideoInput, DepthEstimation],
-                Kind::Depth => &[ImageInput, DepthEstimation],
-                Kind::Segmentation => &[ImageInput, Segmentation],
-                Kind::Ocr => &[ImageInput, Ocr],
-                Kind::ComputerUse => return None, // Only an operator-configured runtime can serve it.
-            };
+            }
+            Kind::Speech
+                if path.is_some_and(crate::haru::is_haru)
+                    || known().is_some_and(|m| m.kind == advisor::Kind::Tts && m.can(SpeechToSpeech)) =>
+            {
+                &[AudioInput, SpeechToSpeech, VoiceCloning]
+            }
+            Kind::Speech => {
+                // An optional speaker encoder is installed beside the ZONOS3 backbone.
+                let reference = if let Some(p) = path.filter(|p| crate::zonos::is_zonos(p)) {
+                    zonos_encoder(p).then_some(false)
+                } else if path.is_some_and(|p| crate::arktts::is_arktts(p) || crate::fish::is_drama(p)) {
+                    Some(true)
+                } else {
+                    known()
+                        .filter(|m| m.kind == advisor::Kind::Tts && m.can(VoiceCloning))
+                        .map(|m| !crate::zonos::is_zonos(Path::new(m.repo)))
+                };
+                return Some(Self::speaker(reference));
+            }
+            Kind::Isolation => &[AudioInput, VoiceIsolation],
+            Kind::Separation => &[AudioInput, SourceSeparation],
+            Kind::Vad => &[AudioInput, VoiceActivityDetection],
+            Kind::Depth if cfg!(feature = "media") => &[ImageInput, VideoInput, DepthEstimation],
+            Kind::Depth => &[ImageInput, DepthEstimation],
+            Kind::Segmentation => &[ImageInput, Segmentation],
+            Kind::Ocr => &[ImageInput, Ocr],
+            Kind::ComputerUse => return None, // Only an operator-configured runtime can serve it.
+        };
         Some(Self {
             kind,
             caps,
@@ -423,13 +431,17 @@ impl Tasks {
     pub fn transcriber(source: &str, t: &crate::whisper::Transcriber) -> Self {
         let caps = if let Some(g) = t.gigaam() {
             advisor::gigaam_caps(g.model.kind)
-        } else {
+        } else if t.speech_lm().is_some() {
+            advisor::SPEECH_LM
+        } else if t.info().family == "whisper" && t.special().multilingual {
             // A turbo or distilled checkpoint can still have the translate token.
-            let whisper = t.info().family == "whisper"
-                && t.special().multilingual
-                && t.special().translate.is_some()
-                && advisor::lookup(source).is_none_or(|m| m.can(Translation));
-            transcription(t.speech_lm().is_some() || whisper)
+            if t.special().translate.is_some() && advisor::lookup(source).is_none_or(|m| m.can(Translation)) {
+                advisor::WHISPER
+            } else {
+                advisor::WHISPER_ASR
+            }
+        } else {
+            &[AudioInput, SpeechToText]
         };
         Self {
             kind: Kind::Transcription,

@@ -966,7 +966,7 @@ pub(crate) fn kind_of(path: &str) -> Option<&'static str> {
         "/v1/perturbations" => "perturbation",
         "/v1/systemone" | "/v1/decide" => "decision",
         "/v1/images/generations" | "/v1/images/edits" => "image",
-        "/v1/audio/transcriptions" | "/v1/audio/translations" => "transcription",
+        "/v1/audio/transcriptions" | "/v1/audio/translations" | "/v1/audio/languages" | "/v1/audio/answers" => "transcription",
         "/v1/audio/speech" => "speech",
         "/v1/audio/isolations" => "isolation",
         "/v1/audio/segments" => "vad",

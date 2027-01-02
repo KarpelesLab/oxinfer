@@ -20,7 +20,10 @@ pub(in crate::server) fn limits(api: &Api, req: &ApiRequest) -> Value {
 }
 
 pub(in crate::server) fn document(path: &str) -> bool {
-    matches!(path, "/v1/audio/transcriptions" | "/v1/audio/translations" | "/v1/ocr")
+    matches!(
+        path,
+        "/v1/audio/transcriptions" | "/v1/audio/translations" | "/v1/audio/languages" | "/v1/audio/answers" | "/v1/ocr"
+    )
 }
 
 /// Routes which can produce a bounded reference response. Video generation

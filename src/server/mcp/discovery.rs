@@ -368,8 +368,19 @@ fn actions(kind: Option<&str>, caps: &[advisor::Cap], world: Option<&str>, fermi
                 json!(["oxinfer_embeddings"])
             }
         }
-        Some("transcription") if can(Translation) => json!(["oxinfer_transcribe", "oxinfer_translate"]),
-        Some("transcription") => json!(["oxinfer_transcribe"]),
+        Some("transcription") => {
+            let mut names = vec!["oxinfer_transcribe"];
+            for (cap, action) in [
+                (Translation, "oxinfer_translate"),
+                (LanguageDetection, "oxinfer_detect_language"),
+                (AudioQuestionAnswering, "oxinfer_answer_audio"),
+            ] {
+                if can(cap) {
+                    names.push(action);
+                }
+            }
+            json!(names)
+        }
         Some("speech") if can(SpeechToText) => {
             let mut names = vec!["oxinfer_speech", "oxinfer_transcribe"];
             if can(Translation) {
@@ -912,7 +923,10 @@ mod tests {
         assert_eq!(find("Zyphra/ZONOS3-Mini"), json!(["oxinfer_speech"]));
         assert_eq!(find("ai-sage/GigaAM-v4"), json!(["oxinfer_transcribe", "oxinfer_embeddings"]));
         assert!(find("LiquidAI/LFM3-Omni-2B").as_array().unwrap().contains(&json!("oxinfer_speech")));
-        assert_eq!(find("openai/whisper-large-v3-turbo"), json!(["oxinfer_transcribe"]));
+        assert_eq!(
+            find("openai/whisper-large-v3-turbo"),
+            json!(["oxinfer_transcribe", "oxinfer_detect_language"])
+        );
         assert_eq!(find(crate::neutrino::REPO), json!([]));
         assert_eq!(find(crate::joi::REPO), json!([]));
         assert_eq!(find(crate::skycua::REPO), json!([]));

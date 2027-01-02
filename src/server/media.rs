@@ -3,6 +3,7 @@
 
 mod control;
 mod loras;
+pub(super) mod recognition;
 mod sd;
 pub(super) use loras::{SdModel, check_registrations, lora_ids, requested_loras, valid_lora_id};
 pub(super) use sd::SIZE_KEYS;
@@ -1430,43 +1431,7 @@ pub(super) fn transcriptions(api: &Arc<Api>, req: &ApiRequest, translate: bool) 
             ApiError::bad("target_language is supported by ZONOS3-Small. Omit it to translate into English").param("target_language"),
         );
     }
-    let number = |k: &'static str| -> ApiResult<Option<f32>> {
-        text(k)
-            .map(|v| {
-                v.parse::<f32>()
-                    .map_err(|_| ApiError::bad(format!("{k} must be a number")).param(k))
-            })
-            .transpose()
-    };
-    let count = |k: &'static str| -> ApiResult<Option<usize>> {
-        text(k)
-            .map(|v| {
-                v.parse::<usize>()
-                    .map_err(|_| ApiError::bad(format!("{k} must be a positive integer")).param(k))
-            })
-            .transpose()
-    };
-    let mut o = crate::whisper::TranscribeOptions {
-        beam_size: count("beam_size")?,
-        patience: number("patience")?,
-        length_penalty: number("length_penalty")?,
-        best_of: count("best_of")?,
-        language: text("language"),
-        initial_prompt: text("prompt"),
-        task: translate.then_some(crate::whisper::Task::Translate),
-        timestamps: format != "json" && format != "text",
-        word_timestamps: words,
-        transcript_mode: text("transcript_mode"),
-        ..Default::default()
-    };
-    if let Some(t) = text("temperature") {
-        let t: f32 = t
-            .parse()
-            .map_err(|_| ApiError::bad("temperature must be a number").param("temperature"))?;
-        if t > 0.0 {
-            o.temperatures = vec![t];
-        }
-    }
+    let o = recognition::options(&parts, translate, &format, words)?;
     api.models.check(&model, Kind::Transcription)?;
     let stream = matches!(text("stream").as_deref(), Some("true" | "1"));
     if stream {
@@ -1495,6 +1460,7 @@ pub(super) fn transcriptions(api: &Arc<Api>, req: &ApiRequest, translate: bool) 
     let refs: Vec<&[f32]> = pcms.iter().map(|p| &p[..]).collect();
     let mut lease = api.models.acquire(&model, Kind::Transcription)?;
     let Loaded::Transcription(t) = lease.model() else { unreachable!() };
+    recognition::validate(t, &o)?;
     // GigaAM's emotion classifier: its probabilities (the SSL encoders: /v1/embeddings).
     if let Some(g) = t.gigaam().filter(|g| g.model.kind != crate::gigaam::Kind::Asr) {
         let out = gigaam_emotions(&g.model, &refs, &format);
@@ -1751,6 +1717,7 @@ fn stream_transcription(
     let err = |e: anyhow::Error| ApiError::new(500, format!("{e:#}"));
     let mut lease = api.models.acquire(model, Kind::Transcription)?;
     let Loaded::Transcription(t) = lease.model() else { unreachable!() };
+    recognition::validate(t, o)?;
     let mut send = |v: Value| sink(format!("data: {v}\n\n").as_bytes());
     if let Some(g) = t.gigaam().filter(|g| g.model.zapformer().is_some()) {
         let head = g
@@ -1808,25 +1775,33 @@ fn stream_transcription(
 
 /// An uploaded audio file as 16 kHz mono samples.
 fn decode_audio(file: &Part) -> ApiResult<Vec<f32>> {
-    let ext = extension(&file.data, file.content_type.as_deref(), file.filename.as_deref());
+    const RATE: usize = crate::whisper::mel::SAMPLE_RATE;
+    // Detector clips are already mono WAV at the encoder's native rate.
+    // Keep the direct path identical to the WAV reader without media support.
+    if let Ok(a) = crate::tts::read_wav(&file.data) {
+        if a.samples.is_empty() || a.samples.iter().any(|v| !v.is_finite()) || a.sample_rate == 0 {
+            return Err(ApiError::bad("expected finite audio samples with a positive sample rate").param("file"));
+        }
+        if a.sample_rate as usize == RATE {
+            return Ok(a.samples);
+        }
+        if (a.samples.len() as u64 * RATE as u64).div_ceil(a.sample_rate as u64) > super::files::MAX_BYTES as u64 / 4 {
+            return Err(ApiError::new(413, "decoded waveform exceeds 256 MiB").param("file"));
+        }
+        // The media decoder has its own resampler. Keep its numerical
+        // behavior for files requiring rate conversion.
+        #[cfg(not(feature = "media"))]
+        return Ok(crate::audio::resample(&a.samples, a.sample_rate as usize, RATE));
+    }
     #[cfg(feature = "media")]
     {
+        let ext = extension(&file.data, file.content_type.as_deref(), file.filename.as_deref());
         let mut temp = TempFiles::default();
         let p = temp.write(&file.data, &ext)?;
-        crate::whisper::Transcriber::load_audio(&p).map_err(|e| ApiError::bad(format!("decode audio: {e:#}")))
+        crate::whisper::Transcriber::load_audio(&p).map_err(|_| ApiError::bad("cannot decode the audio file").param("file"))
     }
     #[cfg(not(feature = "media"))]
-    {
-        if ext != "wav" {
-            return Err(ApiError::bad("built without the `media` feature: only WAV audio can be decoded"));
-        }
-        let a = crate::tts::read_wav(&file.data).map_err(|e| ApiError::bad(format!("decode audio: {e:#}")))?;
-        Ok(crate::audio::resample(
-            &a.samples,
-            a.sample_rate as usize,
-            crate::whisper::mel::SAMPLE_RATE,
-        ))
-    }
+    Err(ApiError::bad("built without the media feature: expected WAV audio").param("file"))
 }
 
 fn subtitles(segments: &[crate::whisper::Segment], vtt: bool) -> String {

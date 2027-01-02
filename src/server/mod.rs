@@ -1866,6 +1866,8 @@ impl Api {
                 | "/v1/images/edits"
                 | "/v1/audio/transcriptions"
                 | "/v1/audio/translations"
+                | "/v1/audio/languages"
+                | "/v1/audio/answers"
                 | "/v1/audio/speech"
                 | "/v1/audio/isolations"
                 | "/v1/audio/separations"
@@ -2533,6 +2535,8 @@ impl Api {
             "/v1/images/generations" if post => media::image_generations(self, &json_body(req)?, inference),
             "/v1/images/edits" if post => media::image_edits(self, inference),
             "/v1/audio/transcriptions" if post => media::transcriptions(self, req, false),
+            "/v1/audio/languages" if post => media::recognition::run(self, req, false),
+            "/v1/audio/answers" if post => media::recognition::run(self, req, true),
             "/v1/audio/translations" if post => media::transcriptions(self, req, true),
             "/v1/audio/speech" if post => media::speech(self, &json_body(req)?),
             "/v1/audio/voices" if get => speech::voices(self, req),
@@ -2566,6 +2570,8 @@ impl Api {
             | "/v1/images/edits"
             | "/v1/audio/transcriptions"
             | "/v1/audio/translations"
+            | "/v1/audio/languages"
+            | "/v1/audio/answers"
             | "/v1/audio/speech"
             | "/v1/audio/voices"
             | "/v1/audio/isolations"

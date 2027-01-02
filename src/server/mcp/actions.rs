@@ -234,10 +234,35 @@ pub(super) fn tools(has_files: bool, profiles: bool) -> Vec<Value> {
         image,
         &["image"],
     );
+    inference(
+        "detect_language",
+        "Rank the languages spoken in the first 30 seconds of each recording, using multilingual Whisper. Probabilities are for the full language set. Use the top language as language in oxinfer_transcribe.",
+        json!({"file":files,"top_k":{"type":"integer","minimum":1,"maximum":100,"default":5}}),
+        &["file"],
+    );
+    inference(
+        "answer_audio",
+        "Ask Nemotron 3.5 Transcribe a question about one or more recordings. Returns one text answer per file with token usage and timings. Use oxinfer_transcribe for ordinary transcription.",
+        json!({"file":files,"prompt":text,"system":text,"think":{"type":"boolean","default":false},
+         "temperature":{"type":"number","minimum":0,"maximum":2},"seed":int,
+         "max_new_tokens":{"type":"integer","minimum":1,"maximum":4096},
+         "prefill_chunk":{"type":"integer","minimum":1,"maximum":1024,"default":256}}),
+        &["file", "prompt"],
+    );
     let mut audio = json!({"file":files,"language":text,"prompt":text,"instructions":text,"temperature":number,"top_k":int,"top_p":number,"max_tokens":int,"seed":int,"response_format":{"enum":["json","text","verbose_json","srt","vtt"]},
-        "beam_size":{"type":"integer","minimum":1,"description":"Whisper beam count at temperature 0."},
-        "patience":{"type":"number","exclusiveMinimum":0,"description":"Whisper only. Requires beam_size."},
-        "best_of":{"type":"integer","minimum":1,"description":"Whisper sample count above temperature 0."},
+        "temperatures":{"type":"array","items":{"type":"number","minimum":0,"maximum":2},"minItems":1,"maxItems":10,"description":"Whisper retry schedule, exclusive with temperature."},
+        "compression_ratio_threshold":{"type":"number","exclusiveMinimum":0,"description":"Whisper repetition retry threshold."},
+        "logprob_threshold":{"type":"number","maximum":0,"description":"Whisper retry below this mean token log probability."},
+        "no_speech_threshold":{"type":"number","minimum":0,"maximum":1,"description":"Whisper silence probability cutoff. Also set logprob_threshold."},
+        "condition_on_prev_tokens":{"type":"boolean","description":"Whisper carry-over between windows."},
+        "prefix":{"type":"string","description":"Whisper first-window text prefix."},
+        "suppress_tokens":{"type":"array","items":{"type":"integer","minimum":0},"maxItems":4096,"description":"Whisper or Cohere token IDs. [] clears default suppression."},
+        "suppress_blank":{"type":"boolean","default":true,"description":"Whisper first-token blank suppression."},
+        "max_new_tokens":{"type":"integer","minimum":1,"maximum":4096,"description":"Up to 448 per Whisper window or 4096 for Nemotron and Cohere."},
+        "batch_size":{"type":"integer","minimum":1,"maximum":32,"default":8,"description":"Number of active Whisper inputs."},
+        "beam_size":{"type":"integer","minimum":1,"maximum":32,"description":"Whisper beam count at temperature 0."},
+        "patience":{"type":"number","exclusiveMinimum":0,"maximum":64,"description":"Whisper only. Requires beam_size."},
+        "best_of":{"type":"integer","minimum":1,"maximum":32,"description":"Whisper sample count above temperature 0."},
         "length_penalty":{"type":"number","minimum":0,"maximum":1,"description":"Whisper hypothesis ranking."},
         "timestamp_granularities":{"type":"array","items":{"enum":["word","segment"]}}});
     audio["transcript_mode"] = json!({"enum":["e2e","raw","verbatim","clean"],"description":"Use a value from transcription.modes for Cohere or a dual-head GigaAM."});
@@ -476,6 +501,8 @@ pub(super) const INFERENCE_ROUTES: &[(&str, &str)] = &[
     ("perturbations", "/v1/perturbations"),
     ("generate_image", "/v1/images/generations"),
     ("edit_image", "/v1/images/edits"),
+    ("detect_language", "/v1/audio/languages"),
+    ("answer_audio", "/v1/audio/answers"),
     ("transcribe", "/v1/audio/transcriptions"),
     ("translate", "/v1/audio/translations"),
     ("speech", "/v1/audio/speech"),
@@ -567,7 +594,7 @@ fn inference(ctx: &Context<'_>, name: &str, mut path: &str, args: &Value) -> Res
     let reference = data["file_mode"] == "reference";
     let res = if name == "chat" && (data.get("profile").is_some() || data.get("profile_session").is_some()) {
         super::profiles::chat(ctx, path, data)?
-    } else if matches!(name, "edit_image" | "transcribe" | "translate") {
+    } else if matches!(name, "edit_image" | "transcribe" | "translate" | "detect_language" | "answer_audio") {
         let boundary = ctx.api.new_id("oxinfer_mcp_");
         let bytes = form(&data, &boundary, name == "edit_image")?;
         let ct = format!("multipart/form-data; boundary={boundary}");
@@ -637,7 +664,10 @@ fn form(data: &Value, boundary: &str, edit: bool) -> Result<Vec<u8>, String> {
                 match part {
                     Value::String(s) => s.as_bytes().to_vec(),
                     // Preserve adapter arrays and SDXL integer pairs as one JSON field.
-                    Value::Array(_) if edit && (key == "loras" || super::super::media::SIZE_KEYS.contains(&key.as_str())) => {
+                    Value::Array(_)
+                        if matches!(key.as_str(), "temperatures" | "suppress_tokens")
+                            || edit && (key == "loras" || super::super::media::SIZE_KEYS.contains(&key.as_str())) =>
+                    {
                         part.to_string().into_bytes()
                     }
                     Value::Array(items) => items

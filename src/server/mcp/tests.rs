@@ -742,15 +742,15 @@ fn served_and_cached_operations_follow_the_checkpoint() {
         ),
         (
             "multi",
-            json!(["audio-input", "speech-to-text", "translation"]),
-            json!(["oxinfer_transcribe", "oxinfer_translate"]),
+            json!(["audio-input", "speech-to-text", "translation", "language-detection"]),
+            json!(["oxinfer_transcribe", "oxinfer_translate", "oxinfer_detect_language"]),
         ),
         ("english", json!(["audio-input", "speech-to-text"]), json!(["oxinfer_transcribe"])),
         ("asr", json!(["audio-input", "speech-to-text"]), json!(["oxinfer_transcribe"])),
         (
             "speech-lm",
-            json!(["audio-input", "speech-to-text", "translation"]),
-            json!(["oxinfer_transcribe", "oxinfer_translate"]),
+            json!(["audio-input", "speech-to-text", "translation", "audio-question-answering"]),
+            json!(["oxinfer_transcribe", "oxinfer_translate", "oxinfer_answer_audio"]),
         ),
         (
             "speak",
@@ -930,8 +930,11 @@ fn uncached_alias_operations_need_no_load_or_download() {
     assert_eq!(row("words")["actions"], row("emo")["actions"]);
     assert_eq!(row("judge")["actions"], json!(["oxinfer_systemone"]));
     assert_eq!(row("chat")["actions"][0], "oxinfer_chat");
-    assert_eq!(row("multi")["actions"], json!(["oxinfer_transcribe", "oxinfer_translate"]));
-    assert_eq!(row("fast")["actions"], json!(["oxinfer_transcribe"]));
+    assert_eq!(
+        row("multi")["actions"],
+        json!(["oxinfer_transcribe", "oxinfer_translate", "oxinfer_detect_language"])
+    );
+    assert_eq!(row("fast")["actions"], json!(["oxinfer_transcribe", "oxinfer_detect_language"]));
     assert_eq!(
         row("voice")["capabilities"],
         json!(["text-to-speech", "audio-input", "voice-cloning"])
@@ -1502,6 +1505,9 @@ fn zonos_small_shares_one_local_speech_model_across_mcp_and_http() {
         "oxinfer_speech",
         "oxinfer_isolate_audio",
         "oxinfer_separate_audio",
+        "oxinfer_detect_speech",
+        "oxinfer_detect_language",
+        "oxinfer_answer_audio",
         "oxinfer_transcribe",
         "oxinfer_translate",
         "oxinfer_ocr",
@@ -1944,4 +1950,75 @@ fn isolator_options_and_stored_tracks_match_inline() {
     assert_eq!(info["sample_rate"], 1600);
     assert!(info["lookahead_choices"].is_array() && info["default_lookahead"].is_number());
     assert!(info.get("path").is_none());
+}
+
+#[test]
+fn whisper_control_and_language_routes() {
+    let dir = TestDir::new("mcp-whisper-controls");
+    let root = dir.join("tiny");
+    std::fs::create_dir(&root).unwrap();
+    crate::whisper::tiny::write(&root, 2).unwrap();
+    let api = server(&dir, &format!("api_key=boot;model=w={},device=cpu;threads=2", root.display()));
+    let user = api.add_key(None, crate::server::KeyRole::User).unwrap();
+    let call = |name: &str, args: Value| rpc(&api, "tools/call", json!({"name":name,"arguments":args}), &user)["result"].clone();
+    let b = crate::b64::encode(&crate::tts::wav_bytes(&vec![0.0; 16000], 16000));
+    let post = |op: &str, mut args: Value, status| {
+        args["model"] = json!("w");
+        if args.get("file").is_none() {
+            args["file"] = json!(b);
+        }
+        send(
+            &api,
+            &ApiRequest::post_json(&format!("/v1/audio/{op}"), &args.to_string()).with_authorization(&format!("Bearer {user}")),
+            status,
+        )
+    };
+    let rows = call("oxinfer_models", json!({"capability":"language-detection"}));
+    assert_eq!(
+        rows["structuredContent"]["models"][0]["transcription"]["language_detection"], true,
+        "{rows}"
+    );
+    post("languages", json!({"top_k":101}), 400);
+    post("answers", json!({}), 400);
+    post("answers", json!({"prompt":"Which bird?"}), 400);
+    let result = post("languages", json!({"file":[b,format!("data:audio/wav;base64,{b}")]}), 200);
+    let choices = result[0]["languages"].as_array().unwrap();
+    assert_eq!(choices.len(), 2);
+    assert_eq!(result[1]["languages"], result[0]["languages"]);
+    let p = |i: usize| choices[i]["probability"].as_f64().unwrap();
+    assert!(p(0) >= p(1) && (p(0) + p(1) - 1.).abs() < 1e-6);
+    let rank = call("oxinfer_detect_language", json!({"model":"w","file":b,"top_k":1}));
+    assert_eq!(rank["structuredContent"]["languages"], json!([choices[0]]));
+    let events = api.callbacks.capture();
+    let submitted = call(
+        "oxinfer_detect_language",
+        json!({"model":"w","file":b,"async":true,"callback_url":"https://events.example/lang"}),
+    );
+    let id = &submitted["structuredContent"]["id"];
+    assert!(id.is_string(), "{submitted}");
+    assert_eq!(events.next()["event"], "job.completed");
+    assert_eq!(
+        call("oxinfer_media_job", json!({"id":id}))["structuredContent"]["result"]["language"],
+        result[0]["language"]
+    );
+    for bad in [
+        json!({"temperatures":[]}),
+        json!({"temperatures":[0,0.5],"temperature":0}),
+        json!({"no_speech_threshold":0.6}),
+        json!({"batch_size":33}),
+        json!({"compression_ratio_threshold":"NaN"}),
+        json!({"suppress_tokens":[-1]}),
+        json!({"max_new_tokens":449}),
+        json!({"suppress_blank":"bogus"}),
+        json!({"seed":-1}),
+    ] {
+        post("transcriptions", bad, 400);
+    }
+    let args = json!({"model":"w","file":b,"temperatures":[0.0,0.5],"suppress_tokens":[],"suppress_blank":false,
+        "compression_ratio_threshold":2.4,"logprob_threshold":-1.0,"no_speech_threshold":0.99,"seed":123456789,
+        "batch_size":1,"max_new_tokens":4,"condition_on_prev_tokens":true,"response_format":"verbose_json"});
+    let direct = post("transcriptions", args.clone(), 200);
+    let mcp = call("oxinfer_transcribe", args);
+    assert_eq!(mcp["structuredContent"]["text"], direct["text"], "{mcp}");
+    assert_eq!(mcp["structuredContent"]["segments"], direct["segments"]);
 }

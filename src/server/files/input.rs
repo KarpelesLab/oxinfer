@@ -406,12 +406,32 @@ fn audio_form(body: Value) -> ApiResult<Vec<media::Part<'static>>> {
         let files = matches!(key.as_str(), "file" | "file_id");
         let name = if files { "file" } else { key.as_str() };
         let values = match v {
-            Value::Array(a) => a,
+            Value::Array(a) if files || key.starts_with("timestamp_granularities") => a,
             v => vec![v],
         };
         for v in values {
+            let mut filename = None;
             let data = if files {
-                id(&v)?.ok_or_else(invalid)?.as_bytes().to_vec()
+                if let Some(reference) = id(&v)? {
+                    reference.as_bytes().to_vec()
+                } else if key == "file" {
+                    let value = v.as_str().ok_or_else(invalid)?;
+                    let (mime, b64) = match value.strip_prefix("data:") {
+                        Some(url) => {
+                            let (mime, base) = url.split_once(";base64,").ok_or_else(invalid)?;
+                            (Some(mime), base)
+                        }
+                        None => (None, value),
+                    };
+                    let bytes = crate::b64::decode(b64)
+                        .filter(|v| !v.is_empty())
+                        .ok_or_else(|| ApiError::bad("file must contain a ready file ID or base64 audio").param("file"))?;
+                    let ext = media::extension(&bytes, mime, None);
+                    filename = Some(format!("upload.{ext}"));
+                    bytes
+                } else {
+                    return Err(invalid());
+                }
             } else if let Value::String(s) = v {
                 s.into_bytes()
             } else {
@@ -419,7 +439,7 @@ fn audio_form(body: Value) -> ApiResult<Vec<media::Part<'static>>> {
             };
             parts.push(media::Part {
                 name: name.into(),
-                filename: None,
+                filename,
                 content_type: None,
                 data: Cow::Owned(data),
             });
@@ -437,9 +457,13 @@ fn fields(path: &str) -> Option<&'static [&'static str]> {
         | "/v1/messages/count_tokens"
         | "/v1/embeddings" => &[],
         "/v1/images/generations" | "/v1/images/edits" => IMAGE_FIELDS,
-        "/v1/audio/transcriptions" | "/v1/audio/translations" | "/v1/audio/isolations" | "/v1/audio/separations" | "/v1/audio/segments" => {
-            &["file"]
-        }
+        "/v1/audio/transcriptions"
+        | "/v1/audio/translations"
+        | "/v1/audio/languages"
+        | "/v1/audio/answers"
+        | "/v1/audio/isolations"
+        | "/v1/audio/separations"
+        | "/v1/audio/segments" => &["file"],
         "/v1/audio/speech" => &["voice_reference"],
         "/v1/images/world" => &["image", "foreground_masks", "sky_mask", "depth_map"],
         "/v1/images/depth" | "/v1/images/segment" | "/v1/ocr" => &["image", "file"],
@@ -517,11 +541,21 @@ pub(super) fn prepare(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult
     // Don't parse or copy ordinary inference traffic just to look for IDs.
     let may_contain = |needle: &[u8]| memchr::memmem::find(&req.body, needle).is_some();
     let multipart = req.content_type.as_deref().is_some_and(|ct| ct.starts_with("multipart/"));
+    let audio = matches!(
+        path,
+        "/v1/audio/transcriptions" | "/v1/audio/translations" | "/v1/audio/languages" | "/v1/audio/answers"
+    );
     let job_fields = jobs::supported(path)
         && req.method.eq_ignore_ascii_case("POST")
         && (multipart || may_contain(b"async") || may_contain(b"callback_") || may_contain(b"\\u"));
     if !req.body.is_empty()
-        && (multipart || job_fields || may_contain(b"file-") || may_contain(b"file_mode") || may_contain(b"file_id") || may_contain(b"\\u"))
+        && (audio
+            || multipart
+            || job_fields
+            || may_contain(b"file-")
+            || may_contain(b"file_mode")
+            || may_contain(b"file_id")
+            || may_contain(b"\\u"))
     {
         let mut resolver = Resolver {
             api,
@@ -566,9 +600,7 @@ pub(super) fn prepare(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult
             if let Some(v) = &field {
                 mode(&mut setting, v.as_str().unwrap_or_default())?;
             }
-            if matches!(path, "/v1/audio/transcriptions" | "/v1/audio/translations")
-                && (body.get("file_id").is_some() || body.get("file").is_some())
-            {
+            if audio && (body.get("file_id").is_some() || body.get("file").is_some()) {
                 replacement = Some(resolver.form(audio_form(body)?, fields)?);
             } else {
                 resolver.json(&mut body, path, fields)?;
