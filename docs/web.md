@@ -315,10 +315,12 @@ Choose or drop one or more files and press **Upload files**. The page reserves e
 `POST /v1/files`, then sends the bytes directly to the signed upload URL with
 `PUT`. On an uploaded file or a saved result, choose **Open with…**, pick a
 tool and model, then press **Open**. Only compatible inputs are offered.
-For example, open a generated image as a control image, a first video frame
-or a 3D panorama. Review the settings before running the model. The request
-uses the file ID and goes to your current server even when another cluster
-member holds the file or runs the model.
+You can also choose **Open with…** directly on a generated image, video,
+speech clip or isolated track. For example, open a generated image as a first
+video frame or send a finished clip to Transcribe. Review the settings before
+running the model. An inline result stays in this tab until submission.
+A temporary file travels by ID through the current server even when another
+cluster member holds the file or runs the model.
 
 The list and mode last until this tab reloads or the API key changes. Copy an ID
 to reuse it later with **Find by file ID**, including a file created through the

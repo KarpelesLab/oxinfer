@@ -1,4 +1,5 @@
 <script setup>
+import OpenWith from './OpenWith.vue';
 import SettingsPanel from './SettingsPanel.vue';
 // Text to speech on the native backend (/v1/audio/speech): text in, a WAV file out, played here
 // and saved on demand. Each clip stays in the list until the page is closed.
@@ -177,7 +178,7 @@ async function speak() {
     if (signal.aborted) return;
     const secs = (performance.now() - t0) / 1e3;
     clips.value.unshift(...results.map((audio, i) => ({
-      url: mediaUrl(audio), autoplay: i === 0 && visible, text: inputs[i], model: model.value, voice: names[i] || speaker, secs, multiple,
+      file: audio, url: mediaUrl(audio), autoplay: i === 0 && visible, text: inputs[i], model: model.value, voice: names[i] || speaker, secs, multiple,
     })));
   } catch (e) {
     if (!signal.aborted) error.value = e.message;
@@ -306,6 +307,7 @@ onUnmounted(() => {
               {{ c.model }} · {{ c.voice }} · {{ c.secs.toFixed(1) }} s {{ c.multiple ? 'for batch' : 'to make' }} ·
               <a :href="c.url" :download="name(c, i)">Download WAV</a>
             </p>
+            <OpenWith :file="c.file" :name="name(c, i)" from="speech" />
           </li>
         </ul>
       </div>

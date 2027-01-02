@@ -1,4 +1,5 @@
 <script setup>
+import OpenWith from './OpenWith.vue';
 import SettingsPanel from './SettingsPanel.vue';
 // Text-to-image with Stable Diffusion (SD 1.5 with the LCM-LoRA by default) in the same module as
 // the chat, and image editing: InstructPix2Pix instruction edits ("make it snowy"; with the same
@@ -927,6 +928,7 @@ onMounted(async () => {
             <span v-if="result.model && result.model !== nativeModel" class="hint">Made with {{ result.model }}</span>
             <button type="button" class="link" :disabled="busy" @click="dismissResult">Dismiss result</button>
             <a v-if="result.url" class="link" :href="result.url" @click="checkDownload($event, result.url)" :download="`oxinfer-${result.seed ?? 'image'}.png`">Save as PNG</a>
+            <OpenWith v-if="result.url" :file="resultFile(result, result.url)" :png="result.url" name="oxinfer.png" from="image" :disabled="busy" />
             <button v-if="result.url && features.edit" class="link" type="button" :disabled="busy" @click="useInput(result.url)">Use as input</button>
           </template>
         </div>

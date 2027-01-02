@@ -1,4 +1,5 @@
 <script setup>
+import OpenWith from './OpenWith.vue';
 import SettingsPanel from './SettingsPanel.vue';
 import FileSource from './FileSource.vue';
 import { mediaUrl, releaseUrl } from '../lib/files.js';
@@ -44,7 +45,7 @@ watch(result, (r, _, cleanup) => {
   const clips = r ? ['voice', 'background'].map((key) => ({
     label: key === 'voice' ? 'Voice' : 'Background',
     name: base + '-' + key + '.wav',
-    url: mediaUrl(r[key]),
+    file: r[key], url: mediaUrl(r[key]),
   })) : [];
   tracks.value = clips;
   cleanup(() => clips.forEach((c) => releaseUrl(c.url)));
@@ -150,6 +151,7 @@ function pauseOthers(event) {
           <section v-for="clip in tracks" :key="clip.url">
             <h3>{{ clip.label }}</h3>
             <audio :src="clip.url" :aria-label="clip.label" controls @play="pauseOthers" />
+            <OpenWith :file="clip.file" :name="clip.name" from="isolation" />
             <a :href="clip.url" :download="clip.name" class="link">Download {{ clip.label.toLowerCase() }} WAV</a>
           </section>
         </template>

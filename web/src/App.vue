@@ -247,6 +247,7 @@ const chatModelInfo = computed(() => modelsOf('chat').find((m) => m.id === chatM
 // API key in the page URL, history state or persistent storage.
 const openingFile = shallowRef(null);
 provide('openingFile', openingFile);
+provide('openFile', openFile);
 const openingText = shallowRef(null);
 provide('openingText', openingText);
 provide('openText', (target, text) => {
@@ -450,7 +451,7 @@ onMounted(async () => {
       <SegmentView v-else-if="mode === 'segment'" @manage="setMode('models')" />
       <EmbedView v-else-if="mode === 'embed' || mode === 'rerank'" :key="mode" :rerank="mode === 'rerank'" @manage="setMode('models')" />
       <TextTools v-else-if="mode === 'text'" @manage="setMode('models')" />
-      <FilesView v-else-if="mode === 'files'" @open="openFile" />
+      <FilesView v-else-if="mode === 'files'" />
       <ConnectView v-else-if="mode === 'connect'" :initial-model="connectId" @manage="setMode('models')" />
       <StatusView v-else-if="mode === 'status'" />
       <ClusterView v-else-if="mode === 'cluster'" />

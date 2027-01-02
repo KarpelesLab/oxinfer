@@ -5,14 +5,17 @@ import { store, fmtBytes } from '../lib/native.js';
 import { expired, linkExpired } from '../lib/files.js';
 const props = defineProps({ target: String, accept: String, label: { type: String, default: 'Use temporary file' } });
 const emit = defineEmits(['pick']);
-const files = computed(() => store.api?.files?.items.filter((f) =>
-  !expired(f) && (!props.accept || props.accept.split(',').some((type) =>
-    type.startsWith('.') ? f.name.toLowerCase().endsWith(type) : f.type === type || f.type.startsWith(type + '/')))) || []);
+function accepts(f) {
+  return !props.accept || props.accept.split(',').some((type) =>
+    type.startsWith('.') ? f.name.toLowerCase().endsWith(type) : f.type === type || f.type.startsWith(type + '/'));
+}
+const files = computed(() => store.api?.files?.items.filter(f => !expired(f) && accepts(f)) || []);
 const opening = inject('openingFile', null);
 const expandSettings = inject('expandSettings', null);
 function receive() {
   const incoming = opening?.value;
-  if (!incoming || incoming.target !== props.target ||
+  if (!incoming || incoming.target !== props.target) return;
+  if (incoming.file instanceof File ? !accepts(incoming.file) :
     !files.value.some(f => f.file_id === incoming.file.file_id)) return;
   opening.value = null;
   expandSettings?.();

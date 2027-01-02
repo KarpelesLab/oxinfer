@@ -93,6 +93,7 @@ async function smoke(page, url) {
     if (pathname === '/v1/videos' && req.method() === 'GET') return send({ data: latestVideo ? [latestVideo] : [] });
     if (pathname.endsWith('/events')) return route.fulfill(sse([]));
     if (pathname === '/v1/videos/' + video + '/content') {
+      if (!supported) errors.push('opened a previous video without a selection');
       if (searchParams.get('file_mode') !== 'reference') errors.push('video mode');
       return send(file('movie', 'video/mp4'));
     }
@@ -136,7 +137,8 @@ async function smoke(page, url) {
         const edit = body instanceof FormData;
         const rows = Array.from({ length: Number(edit ? body.get('n') || 1 : body.n) }, (_, i) => ({
           loras: edit ? JSON.parse(body.get('loras')) : body.loras,
-          type: 'image_generation.completed', ...file((edit ? 'edit' : 'image') + i), image_index: i, seed: i + 5,
+          type: 'image_generation.completed', image_index: i, seed: i + 5,
+          ...(supported ? file((edit ? 'edit' : 'image') + i) : { b64_json: png.toString('base64') }),
         }));
         return route.fulfill(sse(rows.reverse()));
       }
@@ -513,8 +515,15 @@ async function smoke(page, url) {
   assert.equal(requests['/v1/audio/speech'].generate, true);
   assert.equal(requests['/v1/audio/speech'].voice_reference, undefined);
   assert.equal(requests['/v1/audio/speech'].instructions, undefined);
-  await go('Audio', 'Voice chat');
-  await select('Reuse recording', 'file-clip1');
+  const openResult = async (result, destination) => {
+    await result.getByRole('button', { name: 'Open with…' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Open with' });
+    await dialog.getByLabel('Tool and model').selectOption(destination);
+    await dialog.getByRole('button', { name: 'Open', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+  };
+  await openResult(page.locator('.clips .clip').first(), 'voice:haru');
+  assert.equal(uploads.length, 2);
   await select('Reuse voice reference', 'file-2');
   await button('Send').click();
   await page.getByText('Welcome!', { exact: true }).waitFor();
@@ -645,6 +654,12 @@ async function smoke(page, url) {
   assert.equal(await label('Seed').inputValue(), '1234');
   await button('Delete').click();
   await button('Keep').click();
+  const previousTranscript = requests['/v1/audio/transcriptions'];
+  await openResult(page.locator('.player-box'), 'transcription:small');
+  await page.locator('audio[src*="file-movie"]').waitFor();
+  assert.equal(requests['/v1/audio/transcriptions'], previousTranscript);
+  assert(!page.url().includes('file-movie'));
+  await go('Create', 'Video');
   await label('Seed').fill('');
   await select('Video model', 'h3');
   await page.getByText('Frames and motion guidance').click();
@@ -709,7 +724,25 @@ async function smoke(page, url) {
   assert.equal(inline.domain, 'desktop');
   assert.equal(inline.mode, 'skycua_dual');
   assert.equal(inline.max_new_tokens, undefined);
+  await go('Create', 'Image');
+  await select('Image model', 'janus');
+  await label('Image description').fill('Lake');
+  await button('Generate').click();
+  await link('Save as PNG').waitFor();
   await page.setViewportSize({ width: 320, height: 800 });
+  await button('Open with…').click();
+  const picker = page.getByRole('dialog', { name: 'Open with' });
+  await picker.getByLabel('Tool and model').selectOption('computer-use:sky');
+  assert.equal(await picker.evaluate(e => e.scrollWidth - e.clientWidth), 0);
+  await page.keyboard.press('Escape');
+  await picker.waitFor({ state: 'hidden' });
+  await openResult(page.locator('main'), 'computer-use:sky');
+  assert.equal(requests['/v1/cua/act'], inline);
+  await label('Task').fill('Read the screen');
+  await Promise.all([page.waitForResponse('**/v1/cua/act'), button('Propose actions').click()]);
+  assert.equal(requests['/v1/cua/act'].image, inline.image);
+  assert.equal(uploads.length, 2);
+  await actions.waitFor();
   assert.equal(await page.locator('.pane').evaluate((e) => e.scrollWidth - e.clientWidth), 0);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
   assert.deepEqual(errors, []);

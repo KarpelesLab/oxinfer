@@ -1,4 +1,5 @@
 <script setup>
+import OpenWith from './OpenWith.vue';
 import SettingsPanel from './SettingsPanel.vue';
 // Video jobs on the native backend. Use the pipeline advertised for the
 // selected ID so aliases and remote models get the same controls.
@@ -126,7 +127,8 @@ async function refreshJobs() {
     if (signal.aborted) return;
     const live = new Map(jobs.value.map((j) => [j.id, j]));
     jobs.value = r.data.map((j) => currentJob(live.get(j.id), j));
-    if (!job.value) selected.value = jobs.value[0]?.id || '';
+    // Do not download older clips just because the page was opened.
+    if (!job.value) selected.value = jobs.value.find(running)?.id || '';
     const ids = new Set(jobs.value.map(j => j.id));
     for (const id of replays.value.keys()) if (!ids.has(id)) replays.value.delete(id);
   } catch (e) {
@@ -215,7 +217,7 @@ async function remove(j) {
     replays.value.delete(j.id);
     deleting.value = '';
     jobs.value = jobs.value.filter((x) => x.id !== j.id);
-    if (selected.value === j.id) selected.value = jobs.value[0]?.id || '';
+    if (selected.value === j.id) selected.value = jobs.value.find(running)?.id || '';
   } catch (e) {
     error.value = e.message;
   }
@@ -245,7 +247,7 @@ async function openPlayer(j) {
     const blob = await content(j.id, audioOnly ? 'audio' : 'video', signal);
     if (signal.aborted) return;
     const ext = audioOnly ? 'wav' : (EXT[blob.type] || 'mp4');
-    player.value = { id: j.id, file: blob.file_id ? blob : null, url: mediaUrl(blob), ext, audioOnly, bytes: blob.size, busy: false };
+    player.value = { id: j.id, file: blob, url: mediaUrl(blob), ext, audioOnly, bytes: blob.size, busy: false };
   } catch (e) {
     if (!signal.aborted) error.value = `The video could not be opened (${e.message}).`;
   } finally {
@@ -400,12 +402,14 @@ onUnmounted(() => {
                 <a :href="player.url" :download="'oxinfer-video.' + player.ext">Download {{ player.ext.toUpperCase() }}</a>
                 <template v-if="!player.audioOnly && job.variants?.audio"> · <button type="button" class="link" :disabled="player.busy" @click="downloadAudio">{{ player.busy ? 'Fetching WAV…' : 'Download WAV' }}</button></template>
               </p>
+              <OpenWith :file="player.file" :name="'oxinfer-video.' + player.ext" from="video" />
             </div>
           </template>
         </div>
 
         <template v-if="jobs.length">
           <h2>Videos</h2>
+          <p v-if="!job" class="hint">Select a job to see its settings or preview a finished clip.</p>
           <ul class="plain list">
             <li v-for="j in jobs" :key="j.id" :class="{ on: j.id === selected }">
               <button type="button" class="link" @click="selected = j.id">{{ j.prompt?.length > 70 ? `${j.prompt.slice(0, 70)}…` : j.prompt || j.model }}</button>

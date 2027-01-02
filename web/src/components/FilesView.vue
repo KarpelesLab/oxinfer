@@ -1,11 +1,10 @@
 <script setup>
+import OpenWith from './OpenWith.vue';
 import { writeClipboard } from '../lib/clipboard.js';
 import { computed, onBeforeUnmount, ref } from 'vue';
-import { store, fmtBytes, allModels } from '../lib/native.js';
+import { store, fmtBytes } from '../lib/native.js';
 import { expired, linkExpired } from '../lib/files.js';
-import { fileTools } from '../lib/fileTools.js';
 
-const emit = defineEmits(['open']);
 const files = store.api.files;
 const pending = ref([]);
 const id = ref('');
@@ -13,12 +12,7 @@ const busy = ref('');
 const error = ref('');
 const copied = ref('');
 const deleting = ref('');
-const choosing = ref('');
-const destination = ref('');
 const dragging = ref(false);
-const chosen = computed(() => files.items.find(f => f.file_id === choosing.value));
-const tools = computed(() => chosen.value ? fileTools(allModels(), chosen.value.type, store.info?.features) : []);
-const route = computed(() => tools.value.find(t => t.key === destination.value));
 const now = ref(Date.now());
 const timer = setInterval(() => { now.value = Date.now(); }, 5000);
 const rows = computed(() => files.items.map((file) => ({
@@ -54,19 +48,6 @@ function upload() {
 function drop(event) {
   dragging.value = false;
   if (!busy.value && event.dataTransfer.files.length) pending.value.push(...event.dataTransfer.files);
-}
-
-function open() {
-  const file = chosen.value;
-  const key = destination.value;
-  if (!route.value || !file || expired(file)) return;
-  return perform(async (signal) => {
-    busy.value = 'Opening file…';
-    const item = linkExpired(file) ? await files.lookup(file.file_id, signal) : file;
-    if (signal.aborted) return;
-    if (expired(item) || route.value?.key !== key) throw new Error('This file or model is no longer available.');
-    emit('open', { file: item, route: route.value });
-  });
 }
 
 function lookup(value) {
@@ -153,7 +134,7 @@ onBeforeUnmount(() => { clearInterval(timer); controller?.abort(); });
           </div>
           <div v-else class="row-actions wrap">
             <template v-if="!file.expired">
-              <button class="link" :disabled="!!busy" :aria-expanded="choosing === file.file_id" @click="choosing = choosing === file.file_id ? '' : file.file_id; destination = ''">Open with…</button>
+              <OpenWith :file="file" :disabled="!!busy" />
               <button class="link" @click="copy(file)">{{ copied === file.file_id ? 'ID copied' : 'Copy ID' }}</button>
               <span v-if="linkExpired(file, now)" class="hint">Refresh the link to download.</span>
               <a v-else :href="file.download_url" :download="file.name" referrerpolicy="no-referrer">Download</a>
@@ -161,21 +142,6 @@ onBeforeUnmount(() => { clearInterval(timer); controller?.abort(); });
             </template>
             <button class="link" :disabled="!!busy" @click="file.expired ? remove(file) : deleting = file.file_id">{{ file.expired ? 'Dismiss' : 'Delete' }}</button>
           </div>
-          <form v-if="choosing === file.file_id && !file.expired" class="stack chooser" @submit.prevent="open">
-            <template v-if="tools.length">
-              <label class="block">Tool and model
-                <select class="field" v-model="destination" :disabled="!!busy">
-                  <option value="">Choose a destination…</option>
-                  <option v-for="tool in tools" :key="tool.key" :value="tool.key" :disabled="!!store.running[tool.kind]">
-                    {{ tool.label }} · {{ tool.model.id }}{{ tool.model.remote ? ' (cluster)' : '' }}{{ store.running[tool.kind] ? ' · busy' : '' }}
-                  </option>
-                </select>
-              </label>
-              <p class="hint">Review the input and settings before you run the model.</p>
-              <button class="primary" :disabled="!!busy || !route || !!store.running[route.kind]">Open</button>
-            </template>
-            <p v-else class="hint">No available model accepts this file type.</p>
-          </form>
         </article>
       </div>
     </section>
@@ -189,8 +155,6 @@ article { border-top: 1px solid var(--line); padding-top: 1rem; }
 h3 { margin: 0; }
 code { user-select: all; }
 .row-actions { margin-top: 0.75rem; }
-.chooser { max-width: 38rem; margin-top: .8rem; }
-.chooser button { justify-self: start; }
 .drop { border: 1px dashed var(--line); border-radius: .6rem; padding: .75rem; margin-bottom: .75rem; }
 .drop .hint { margin-top: 0; }
 .dragging { border-color: var(--verdigris-deep); background: var(--surface); }
