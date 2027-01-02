@@ -299,7 +299,9 @@ fn remote_video_jobs_cancel_and_download_each_variant() {
     wait_for("the video model is known at the gateway and both keys work on the worker", || {
         gateway.api.peers.has_downloaded("h3") && role_on(&worker, &alice) == Some("user") && role_on(&worker, &bob) == Some("user")
     });
-    let spec = json!({"model":"h3","prompt":"a red fox","size":"64x64","frames":22,"steps":4,"seed":"9007199254740993"}).to_string();
+    let gateway_events = gateway.api.callbacks.capture();
+    let worker_events = worker.api.callbacks.capture();
+    let spec = json!({"callback_url":"https://hooks.example/ready", "model":"h3","prompt":"a red fox","size":"64x64","frames":22,"steps":4,"seed":"9007199254740993"}).to_string();
     let submit = |url: &str| {
         let bytes = call(&gateway, "POST", url, Some(&alice), spec.as_bytes(), 200);
         let v: Value = serde_json::from_slice(&bytes).unwrap();
@@ -329,6 +331,10 @@ fn remote_video_jobs_cancel_and_download_each_variant() {
     call(&gateway, "POST", &cancel, Some(&alice), &[], 200);
     drop(lease);
     assert_eq!(events(&first)["status"], "cancelled");
+    let cancelled = worker_events.next();
+    assert_eq!(cancelled["event"], "video.cancelled");
+    assert_eq!(cancelled["status_url"], first);
+    assert!(cancelled.get("content_url").is_none());
 
     let path = submit("/v1/videos");
     let done = events(&path);
@@ -336,6 +342,13 @@ fn remote_video_jobs_cancel_and_download_each_variant() {
     assert_eq!(done["seed"], 9007199254740993u64);
     assert_eq!(done["seed_str"], "9007199254740993");
     assert_eq!(done["node_id"], worker.id());
+    let complete = worker_events.next();
+    assert_eq!(complete["event"], "video.completed");
+    assert_eq!(complete["id"], done["id"]);
+    assert_eq!(complete["content_url"], format!("{path}/content"));
+    assert!(complete.get("prompt").is_none());
+    assert!(!done.to_string().contains("hooks.example"));
+    assert!(gateway_events.empty() && worker_events.empty());
     for n in [&gateway, &worker] {
         let list: Value = serde_json::from_slice(&call(n, "GET", "/v1/videos?limit=1", Some(&alice), &[], 200)).unwrap();
         assert_eq!(list["first_id"], path.trim_start_matches("/v1/videos/"));

@@ -214,6 +214,11 @@ fn roots() -> RootCertStore {
 }
 
 impl Https {
+    /// Strict Web PKI verification for a receiver outside the peer trust store.
+    pub(super) fn verified(tcp: TcpStream, host: &str) -> std::io::Result<Self> {
+        Self::handshake(tcp, host, true).map(|(stream, _, _)| stream)
+    }
+
     /// The handshake on `tcp` with the server named `host`; `verify`: its certificate must be
     /// one a public authority vouches for, for that name (false: any certificate, which the
     /// caller then compares with the one it expects before it sends anything). The SHA-256 of

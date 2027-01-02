@@ -442,6 +442,70 @@ model may also be ComfyUI's single-file transformer with the `vae` option (its i
 `device` (`cpu`: the transformer and VAE decoder stay on the CPU with a GPU there) and
 `attention` (`f32`, `split`, `half`) and `inputs` (`half`, `split`) are as for the video model ([video.md](video.md#minimax-h3-image-on-metal)).
 
+### HTTPS job callbacks
+
+Add `callback_url` to a video job (`POST /v1/videos` or
+`/v1/videos/generations`, JSON or multipart) or to a [background
+Response](#background-responses) (`POST /v1/responses` with
+`"background": true`). The normal job ID comes back immediately. The
+worker sends one HTTPS POST when the job reaches a terminal state. Keep
+the ID so you can also check the result if your receiver is offline.
+
+```sh
+curl -sS "$OXINFER/v1/videos" -H "Authorization: Bearer $OXINFER_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"h3","prompt":"Snow falling on a forest","seconds":5,
+       "callback_url":"https://hooks.example.org/oxinfer/ready"}'
+```
+
+The receiver gets `Content-Type: application/json`. A successful video
+includes a path for downloading the clip.
+
+```json
+{
+  "event": "video.completed",
+  "id": "video_...",
+  "object": "video",
+  "status": "completed",
+  "created_at": 1798848000,
+  "status_url": "/v1/videos/video_...",
+  "content_url": "/v1/videos/video_.../content"
+}
+```
+
+`object` is `video` or `response`. Terminal states are `completed`,
+`failed` and `cancelled`. A Response can also be `incomplete`, for
+example at its token limit. `created_at` is the event time in Unix seconds.
+The event contains no prompt, generated content, error details or API
+credentials. Resolve paths against your original oxinfer server and use
+the submitting key to GET the job or its content. A deleted job may
+already be gone. In a cluster the video worker sends the event. Enable
+the receiver on each eligible worker and use the gateway for retrieval.
+
+For authenticated events, supply a separate random `callback_secret` of
+16–256 UTF-8 bytes in the same submission over a secure connection.
+Use a dedicated secret for this purpose. The header
+`X-Oxinfer-Signature: sha256=…` contains the hexadecimal HMAC-SHA256
+of the **exact request body bytes** with that secret. Compare it in
+constant time, check the timestamp and deduplicate by job ID. For an
+unsigned callback, verify the status on oxinfer before acting.
+
+Use an ASCII HTTPS URL up to 2,048 bytes with no credentials or fragment.
+By default only public destinations are eligible. The worker checks
+the actual address at delivery, verifies the TLS certificate against
+public roots, and never follows redirects. Operators can restrict the
+server to exact origins with, for example,
+`OXINFER_CALLBACK_ORIGINS=https://hooks.example.org,https://jobs.lan:8443`.
+An explicit origin can resolve to a private address and still needs a
+trusted certificate. An empty list disables callbacks. Any caller
+permitted to submit a job can request callbacks to those origins.
+
+Return a 2xx status promptly. Delivery is best effort with a single
+attempt, no persistent queue and no automatic retries. It never changes
+the job outcome. Each server accepts up to 128 pending callbacks, including
+jobs still running. When full, a submission requesting a callback returns
+HTTP 429 before starting the job. Jobs without callbacks remain available.
+
 ### Video generation
 
 The [cluster](cluster.md#temporary-files-between-members) can send a
@@ -694,6 +758,9 @@ client.responses.delete(reply.id)
   history. Forwarded requests cannot use the store.
 
 #### Background responses
+
+Use an optional [HTTPS callback](#https-job-callbacks) to get a notification
+when a job finishes.
 
 With [response storage](#stored-responses) enabled, send
 `"background": true` to `POST /v1/responses`. This implies `store: true`.

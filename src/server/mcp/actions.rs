@@ -24,6 +24,9 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
     let mut inference = |name: &str, desc: &str, mut props: Value, required: &[&str]| {
         props["model"] = json!({"type":"string","minLength":1,"description":"Served model ID."});
         props["params"] = json!({"type":"object","description":"Additional native API body fields. Omit streaming options. Do not repeat fields supplied above."});
+        if matches!(name, "responses" | "generate_video") {
+            props["callback_url"] = json!({"type":"string","format":"uri","maxLength":2048,"pattern":"^https://","description":"Optional HTTPS endpoint for one POST with job id, terminal status and relative result paths. Only use a receiver the user requests. For Responses set background=true. No prompts, media or API keys are sent."});
+        }
         if matches!(name, "chat" | "messages" | "responses" | "count_tokens") {
             props["pan_and_scan"] = json!({"type":"boolean","description":"Include detail crops for large MiniCPM-o images or elongated Gemma 3 images. Off by default. Chat and Responses also accept per-message settings."});
             props["max_soft_tokens"] = json!({"type":"integer","minimum":0,"maximum":65536,"description":"Image token budget per photo, model specific. Zero uses the model default."});

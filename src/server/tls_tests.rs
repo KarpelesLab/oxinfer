@@ -1212,3 +1212,50 @@ fn a_connection_from_this_machine_manages() {
         s.stop().unwrap();
     }
 }
+
+/// A single connection with a test root. Exercise the callback POST on a
+/// real socket while keeping production trust and name checks intact.
+#[test]
+fn signed_callback_reaches_an_https_receiver() {
+    let dir = TempDir::new("callback");
+    let opts = options(&format!("tls_dir={}", dir.0.display()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tls = Tls::new(&opts, vec![Bound { addr, public: addr.port() }]).unwrap();
+    tls.fingerprint().unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_pem(&std::fs::read_to_string(dir.0.join("self.crt")).unwrap()).unwrap();
+    let config = Config::builder()
+        .rng(Arc::new(purecrypto::rng::OsRng))
+        .tls_only()
+        .roots(roots)
+        .server_name("127.0.0.1")
+        .build();
+    let shared = Shared::new(
+        tls,
+        SessionConfig::new(Arc::new(|r: &Request| {
+            assert_eq!(r.method().as_str(), "POST");
+            assert_eq!(r.path(), "/ready");
+            let body: Value = serde_json::from_slice(r.body()).unwrap();
+            assert_eq!(body["event"], "response.completed");
+            assert_eq!(body["id"], "resp_one");
+            Response::new(status(200)).body(Vec::new())
+        })),
+    );
+    let origin = format!("https://{addr}");
+    let service = crate::server::callback::Service::for_test(origin.clone());
+    let rx = service.capture();
+    let mut fields = serde_json::json!({"callback_url":format!("{origin}/ready"), "callback_secret":"test-secret-example"});
+    service
+        .take(&mut fields)
+        .unwrap()
+        .unwrap()
+        .finish("response", "resp_one", "completed");
+    let tcp = dial(addr).unwrap();
+    let server = std::thread::spawn(move || {
+        let _ = connection(listener.accept().unwrap().0, &shared, IO_TIMEOUT);
+    });
+    let (stream, _, _) = Https::with_config(tcp, &config).unwrap();
+    rx.deliver(stream);
+    server.join().unwrap();
+}

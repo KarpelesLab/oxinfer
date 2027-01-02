@@ -45,6 +45,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "hf")]
 pub mod acme;
 mod activity;
+mod callback;
 mod capabilities;
 pub mod cluster;
 pub mod fdlimit;
@@ -1255,6 +1256,7 @@ pub struct Api {
     files: files::Store,
     /// The video jobs (`/v1/videos`).
     videos: video::Videos,
+    callbacks: callback::Service,
     /// The listener is a loopback address.
     loopback: bool,
     /// The requests in flight ([`Api::requests`]).
@@ -1390,6 +1392,7 @@ impl Api {
             opts,
             ids: AtomicU64::new(0),
             videos: video::Videos::default(),
+            callbacks: callback::Service::default(),
             activity: Arc::new(activity::Activity::new()),
             snap_index: Default::default(),
             cache_maintenance: Default::default(),

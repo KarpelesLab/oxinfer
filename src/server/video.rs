@@ -517,6 +517,7 @@ pub(super) fn create(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
 
 pub(super) fn create_local(api: &Arc<Api>, req: &ApiRequest, owner: [u8; 32]) -> ApiResult<Output> {
     let mut r = Request::parse(api, req)?;
+    let callback = api.callbacks.take(&mut r.fields)?;
     api.models.check(&r.model, Kind::Video)?;
     let joi = api.joi(&r.model);
     if joi.is_some() {
@@ -622,7 +623,10 @@ pub(super) fn create_local(api: &Arc<Api>, req: &ApiRequest, owner: [u8; 32]) ->
             if log {
                 eprintln!("[video {}: {}]", j.id, j.model);
             }
-            let r = super::keys::no_fetch_if(no_fetch, || run(&api2, &j, r));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::keys::no_fetch_if(no_fetch, || run(&api2, &j, r))
+            }))
+            .unwrap_or_else(|panic| Err(super::panic_error(panic)));
             let cancelled = j.cancel.load(Ordering::Relaxed);
             j.set(|s| {
                 s.finished = Some(Instant::now());
@@ -645,6 +649,10 @@ pub(super) fn create_local(api: &Arc<Api>, req: &ApiRequest, owner: [u8; 32]) ->
                     }
                 }
             });
+            if let Some(ticket) = callback {
+                let status = lock(&j.st).status;
+                ticket.finish("video", &j.id, status);
+            }
             if log {
                 match &r {
                     Ok(()) => eprintln!("[video {}: done]", j.id),
@@ -652,7 +660,10 @@ pub(super) fn create_local(api: &Arc<Api>, req: &ApiRequest, owner: [u8; 32]) ->
                 }
             }
         })
-        .map_err(|e| ApiError::internal(e.into()))?;
+        .map_err(|e| {
+            lock(&api.videos.jobs).retain(|j| !Arc::ptr_eq(j, &job));
+            ApiError::internal(e.into())
+        })?;
     Ok(Output::Full(ApiResponse::json(200, &created)))
 }
 

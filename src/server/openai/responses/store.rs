@@ -3,7 +3,7 @@
 //! A child owns its full history, so eviction can't break a later continuation.
 
 use super::*;
-use crate::server::{ApiRequest, activity, keys};
+use crate::server::{ApiRequest, activity, callback, keys};
 use purecrypto::rng::{OsRng, RngCore};
 use std::collections::VecDeque;
 use std::sync::{
@@ -20,9 +20,15 @@ struct Entry {
     response: Box<[u8]>,
     /// Only set while a background job may still publish a result.
     task: Option<Arc<activity::Task>>,
+    callback: Mutex<Option<Box<callback::Ticket>>>,
 }
 
 impl Entry {
+    fn notify(&self, status: &str) {
+        if let Some(ticket) = self.callback.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            ticket.finish("response", &self.id, status);
+        }
+    }
     fn size(&self) -> usize {
         // Guarantee room for a short terminal error even if other jobs
         // have filled the store while the model was running.
@@ -85,12 +91,12 @@ impl Store {
     /// Atomically insert, or publish only if the same active job is
     /// still present. Cancellation and completion race to one final result.
     /// Deletion is final. Never evict an active entry to admit a new one.
-    fn put(&self, entry: Entry, limit: usize, replace: Option<&Arc<Entry>>) -> ApiResult<Arc<Entry>> {
+    fn put(&self, entry: Entry, limit: usize, replace: Option<(&Arc<Entry>, &str)>) -> ApiResult<Arc<Entry>> {
         let size = entry.size();
         let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut freed = 0;
         let mut old = None;
-        if let Some(job) = replace {
+        if let Some((job, _)) = replace {
             let i = entries
                 .queue
                 .iter()
@@ -125,6 +131,12 @@ impl Store {
         let entry = Arc::new(entry);
         entries.bytes += size;
         entries.queue.push_back(entry.clone());
+        drop(entries);
+        // Only the writer that actually installed the terminal result
+        // reaches this point. A concurrent cancellation can win instead.
+        if let Some((active, status)) = replace {
+            active.notify(status);
+        }
         Ok(entry)
     }
 
@@ -202,6 +214,7 @@ pub(in crate::server) fn route(api: &Api, req: &ApiRequest, id: &str) -> ApiResu
     } else if delete {
         if let Some(task) = &entry.task {
             task.cancel();
+            entry.notify("cancelled");
         }
         ApiResponse::json(200, &json!({"id":id,"object":"response.deleted","deleted":true}))
     } else {
@@ -436,6 +449,7 @@ pub(super) fn save(api: &Api, pending: Option<Pending>, id: &str, response: &Val
                 input: input.into(),
                 response,
                 task: None,
+                callback: Default::default(),
                 id: id.to_owned(),
             },
             api.opts.response_store,
@@ -458,9 +472,10 @@ impl Entry {
                     .map_err(|e| ApiError::internal(e.into()))?
                     .into_boxed_slice(),
                 task: None,
+                callback: Default::default(),
             },
             api.opts.response_store,
-            Some(self),
+            Some((self, response["status"].as_str().unwrap_or("failed"))),
         )
     }
 
@@ -493,6 +508,7 @@ pub(super) fn start(
     id: String,
     req: ChatRequest,
     mut response: Value,
+    callback: Option<callback::Ticket>,
 ) -> ApiResult<Output> {
     let slot = api.responses.slot()?;
     let mut reg = api.activity.start(
@@ -510,6 +526,7 @@ pub(super) fn start(
             owner: pending.owner,
             input: pending.input.into(),
             task: Some(reg.task.clone()),
+            callback: Mutex::new(callback.map(Box::new)),
             response: serde_json::to_vec(&response)
                 .map_err(|e| ApiError::internal(e.into()))?
                 .into_boxed_slice(),
@@ -571,6 +588,7 @@ mod tests {
             owner: [1; 32],
             input: vec![0; len].into(),
             task: None,
+            callback: Default::default(),
             response: vec![1; 5].into_boxed_slice(),
         };
         let lookup = |id| store.find(&[1; 32], id, false).is_ok();
@@ -609,10 +627,23 @@ mod tests {
             input: format!("[{}]", " ".repeat(n)).into_bytes().into(),
             response: br#"{"background":true,"status":"in_progress","output":[]}"#.as_slice().into(),
             task,
+            callback: Default::default(),
+        };
+        let callbacks = api.callbacks.capture();
+        let notify = |mut job: Entry| {
+            let ticket = api
+                .callbacks
+                .take(&mut json!({"callback_url":"https://hooks.example/status"}))
+                .unwrap()
+                .unwrap();
+            job.callback = Mutex::new(Some(Box::new(ticket)));
+            job
         };
         let reg = || api.activity.start("chat", "/v1/responses", None, None, None, None);
         let pending = reg();
-        let que = store.insert(entry("resp_1", 100, Some(pending.task.clone())), 1500).unwrap();
+        let que = store
+            .insert(notify(entry("resp_1", 100, Some(pending.task.clone()))), 1500)
+            .unwrap();
         store.insert(entry("resp_2", 80, None), 1500).unwrap();
         // Cannot fit even by evicting all completed items. Neither entry is lost.
         let full = store.insert(entry("resp_3", 800, None), 1500).err().unwrap();
@@ -631,19 +662,35 @@ mod tests {
         assert_eq!(que.publish(&api, &completed).unwrap().json().unwrap()["status"], "cancelled");
         assert_eq!(prepare(&api, &request, &mut next(), false).err().unwrap().status, 409);
         let deleted = reg();
-        let job = store.insert(entry("resp_5", 10, Some(deleted.task.clone())), 4096).unwrap();
+        let job = store.insert(notify(entry("resp_5", 10, Some(deleted.task.clone()))), 4096).unwrap();
         request.method = "DELETE".into();
         route(&api, &request, "resp_5").unwrap();
         assert!(deleted.task.cancelled());
         assert_eq!(job.publish(&api, &completed).err().unwrap().status, 404);
         assert!(store.find(&owner, "resp_5", false).is_err());
         let large = reg();
-        let job = store.insert(entry("resp_6", 0, Some(large.task.clone())), 4096).unwrap();
+        let job = store.insert(notify(entry("resp_6", 0, Some(large.task.clone()))), 4096).unwrap();
         let err = job.publish(&api, &json!({"output":"a".repeat(1<<20)})).err().unwrap();
         job.failed(&api, &err, false);
         let result = store.find(&owner, "resp_6", false).unwrap().json().unwrap();
         assert_eq!(result["status"], "failed");
         assert_eq!(result["error"]["code"], "response_too_large");
+        let last = reg();
+        let job = store.insert(notify(entry("resp_7", 0, Some(last.task.clone()))), 4096).unwrap();
+        job.publish(&api, &completed).unwrap();
+        for (id, status) in [
+            ("resp_1", "cancelled"),
+            ("resp_5", "cancelled"),
+            ("resp_6", "failed"),
+            ("resp_7", "completed"),
+        ] {
+            let event = callbacks.next();
+            assert_eq!(event["id"], id);
+            assert_eq!(event["status"], status);
+            assert_eq!(event["status_url"], format!("/v1/responses/{id}"));
+            assert!(event.get("error").is_none());
+        }
+        assert!(callbacks.empty());
     }
 
     #[test]

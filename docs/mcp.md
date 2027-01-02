@@ -504,6 +504,12 @@ are returned even if the server cannot retain the image.
 
 ### Video jobs
 
+When the user supplies a receiver, pass its HTTPS address as `callback_url`
+to `oxinfer_generate_video` or to `oxinfer_responses` with `background: true`.
+The [callback](server.md#https-job-callbacks) sends the terminal status,
+job ID and relative result paths. Keep credentials out of tool arguments.
+Keep the ID in case a notification is missed.
+
 For video, call `oxinfer_video_jobs` with `action` set to `list`, `get` or
 `content`. The latter two take `id`. Retrieve completed content with
 `variant` set to `video`, `audio` or `thumbnail` where available.

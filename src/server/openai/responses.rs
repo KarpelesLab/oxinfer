@@ -316,6 +316,10 @@ pub(in crate::server) fn input_tokens(api: &Api, client: &ApiRequest, mut body: 
 
 pub(in crate::server) fn create(api: &Arc<Api>, client: &ApiRequest, mut body: Value) -> ApiResult<Output> {
     let background = boolean(&body, "background")?.unwrap_or(false);
+    let callback = api.callbacks.take(&mut body)?;
+    if callback.is_some() && !background {
+        return Err(ApiError::bad("callback_url requires background=true").param("callback_url"));
+    }
     if background {
         if boolean(&body, "store")? == Some(false) {
             return Err(ApiError::bad("background responses require storage").param("store"));
@@ -333,7 +337,15 @@ pub(in crate::server) fn create(api: &Arc<Api>, client: &ApiRequest, mut body: V
     let id = store::response_id(api, &pending);
     let mut response = envelope(&body, &req, &id)?;
     if background {
-        return store::start(api, client, pending.expect("background requested storage"), id, req, response);
+        return store::start(
+            api,
+            client,
+            pending.expect("background requested storage"),
+            id,
+            req,
+            response,
+            callback,
+        );
     }
     if req.params.stream {
         let api = api.clone();
