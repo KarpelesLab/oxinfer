@@ -184,6 +184,23 @@ replies, reasoning and timing, omitting the attachment and its file
 reference. Check the contents before sharing. Copy an answer or open it
 as a draft in Chat or Speak without resubmitting it.
 
+### Embeddings and document ranking
+
+Under **Tools → Embed** or **Rerank**, type one passage per line or select a
+text, JSON or JSON Lines file up to 8 MiB. Loading a file fills the form.
+The browser waits for you to submit. In JSON, supply strings or objects with
+a `text` field. By default only the text is sent. **Include documents in
+ranking JSON** in Rerank sends full records and returns the matching originals,
+including metadata. The server scores the text.
+
+In **Embed**, JSON inputs also accept arrays of unsigned token IDs.
+**Embeddings only** accepts up to 2,048 inputs without adding a query.
+**Pack vectors as float32** requests base64 dense vectors and, if selected,
+ColBERT vectors in the JSON response. **Save dense float32** writes a binary
+matrix of little-endian float32 values, one vector per row in input order.
+Similarity searches put the query first. The filename includes the row count
+and dimensions.
+
 ### Token IDs and raw prompts
 
 Open **Tools → Text tools** and pick a language model. **Count only** checks how

@@ -4,7 +4,7 @@ import SettingsPanel from './SettingsPanel.vue';
 // Embeddings compare vectors. A reranker reads the query and each document together.
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { allModels, modelsOf, saveBlob, store } from '../lib/native.js';
-import { cosine, documentLimit, validCount } from '../lib/embeddings.js';
+import { cosine, denseVectors, documentLimit, documentText, packDense, readDocuments, validCount } from '../lib/embeddings.js';
 import AudioEmbeddings from './AudioEmbeddings.vue';
 import ModelPicker from './ModelPicker.vue';
 
@@ -12,7 +12,14 @@ const props = defineProps({ rerank: Boolean });
 const emit = defineEmits(['manage']);
 const audio = computed({ get: () => !props.rerank && store.embedAudio, set: (v) => (store.embedAudio = v) });
 const kind = computed(() => audio.value ? 'audio_embedding' : props.rerank ? 'rerank' : 'embedding');
-const limit = documentLimit(props.rerank);
+const vectorsOnly = ref(false);
+const compact = ref(false);
+const returnDocs = ref(false);
+const format = ref('lines');
+const limit = computed(() => documentLimit(props.rerank) + (vectorsOnly.value ? 1 : 0));
+const page = ref(0);
+const pageSize = 25;
+const visible = computed(() => result.value?.ranked.slice(page.value * pageSize, (page.value + 1) * pageSize) || []);
 const maxLength = ref('');
 const queryPrompt = ref('');
 const docPrompt = ref('');
@@ -54,6 +61,7 @@ function reset() {
   working.value?.abort();
   working.value = null;
   result.value = null;
+  page.value = 0;
   error.value = '';
 }
 watch([model, audio], () => {
@@ -62,8 +70,37 @@ watch([model, audio], () => {
   reset();
 });
 onBeforeUnmount(reset);
-const texts = computed(() => docs.value.split('\n').map((s) => s.trim()).filter(Boolean));
-const ready = computed(() => model.value && !working.value && query.value.trim() && texts.value.length && texts.value.length <= limit
+const parsed = computed(() => {
+  try { return { docs: readDocuments(docs.value, format.value, props.rerank) }; }
+  catch (e) { return { docs: [], error: e.message }; }
+});
+const texts = computed(() => parsed.value.docs.map(documentText));
+const reading = ref(false);
+watch([docs, query, format, vectorsOnly, returnDocs, compact], reset);
+async function loadFile(event) {
+  const file = event.target.files?.[0];
+  event.target.value = '';
+  if (!file || reading.value) return;
+  reset();
+  if (file.size > 8 * 1024 * 1024) {
+    error.value = 'Choose a document file of 8 MiB or less.';
+    return;
+  }
+  reading.value = true;
+  try {
+    docs.value = await file.text();
+    format.value = /\.jsonl$/i.test(file.name) ? 'jsonl' : /\.json$/i.test(file.name) ? 'json' : 'lines';
+  } catch {
+    error.value = 'Could not read this file as text.';
+  } finally {
+    reading.value = false;
+  }
+}
+function preview(input) {
+  return Array.isArray(input) ? input.length + ' token IDs · ' + input.slice(0, 8).join(' ') + (input.length > 8 ? ' …' : '') : input;
+}
+const ready = computed(() => model.value && !working.value && !reading.value && (vectorsOnly.value || query.value.trim())
+  && texts.value.length && texts.value.length <= limit.value
   && (!props.rerank || validCount(topN.value))
   && (props.rerank && !embeddingRank.value ? validCount(maxLength.value) : validCount(dimensions.value))
   && (!embeddingRank.value || validWeights.value));
@@ -71,6 +108,8 @@ const ready = computed(() => model.value && !working.value && query.value.trim()
 async function run() {
   if (!ready.value) return;
   const documents = texts.value;
+  const originals = parsed.value.docs;
+  const only = vectorsOnly.value;
   const similarity = !props.rerank || embeddingRank.value;
   const hybrid = embeddingRank.value && (weights.value.sparse > 0 || weights.value.colbert > 0);
   reset();
@@ -78,12 +117,16 @@ async function run() {
   const { signal } = working.value;
   const t0 = performance.now();
   try {
-    let response, ranked, dims;
+    let response, ranked, dims, vectors;
     const body = { model: model.value };
     if (similarity && dimensions.value !== '') body.dimensions = dimensions.value;
     if (props.rerank) {
       body.query = query.value.trim();
-      body.documents = documents;
+      body.documents = returnDocs.value ? originals : documents;
+      if (returnDocs.value) {
+        body.rank_fields = ['text'];
+        body.return_documents = true;
+      }
       if (embeddingRank.value) {
         body.weights = { ...weights.value };
         if (queryPrompt.value.trim()) body.query_prompt_name = queryPrompt.value.trim();
@@ -96,20 +139,30 @@ async function run() {
       response = await store.api.post('v1/rerank', body, { signal });
       ranked = response.results.map(({ index, relevance_score }) => ({ index, text: documents[index], score: relevance_score }));
     } else {
-      body.input = [query.value.trim(), ...documents];
+      body.input = only ? documents : [query.value.trim(), ...documents];
+      if (compact.value) body.encoding_format = 'base64';
       if (promptName.value.trim()) body.prompt_name = promptName.value.trim();
       if (include.value.length) body.include = [...include.value];
       response = await store.api.post('v1/embeddings', body, { signal });
-      const vecs = [...response.data].sort((a, b) => a.index - b.index).map((d) => d.embedding);
-      dims = vecs[0].length;
-      ranked = documents.map((text, index) => ({ index, text, score: cosine(vecs[0], vecs[index + 1]) })).sort((a, b) => b.score - a.score);
+      vectors = denseVectors(response, body.input.length);
+      dims = vectors[0].length;
+      ranked = documents.map((text, index) => ({ index, text: preview(text), score: only ? null : cosine(vectors[0], vectors[index + 1]) }));
+      if (!only) ranked.sort((a, b) => b.score - a.score);
     }
-    if (!signal.aborted) result.value = { response, ranked, dims, similarity, hybrid, count: documents.length, secs: (performance.now() - t0) / 1e3, tokens: response.usage?.total_tokens };
+    if (!signal.aborted) result.value = {
+      response, ranked, dims, vectors, similarity, hybrid, only, count: documents.length,
+      secs: (performance.now() - t0) / 1e3, tokens: response.usage?.total_tokens,
+    };
   } catch (e) {
     if (!signal.aborted) error.value = e.message;
   } finally {
     if (!signal.aborted) working.value = null;
   }
+}
+
+function saveDense() {
+  const { vectors, dims } = result.value;
+  saveBlob(new Blob([packDense(vectors)], { type: 'application/octet-stream' }), `embeddings-${vectors.length}x${dims}.f32`);
 }
 
 function save() {
@@ -154,6 +207,8 @@ const hi = computed(() => Math.max(1, ...(result.value?.ranked.map((r) => r.scor
             <p v-if="!validCount(maxLength)" class="error" role="alert">Use a positive whole number.</p>
             <p v-else class="hint">Pairs above the limit fail the request.</p>
           </template>
+          <label class="inline"><input type="checkbox" v-model="returnDocs" /> Include documents in ranking JSON</label>
+          <p v-if="returnDocs && format !== 'lines'" class="hint">Sends complete records, including metadata, for the server to return with each hit. Only the text field is scored.</p>
           <label class="inline">Top results <input v-model="topN" class="num" type="number" min="1" placeholder="all" /></label>
           <p v-if="!validCount(topN)" class="error" role="alert">Use a positive whole number.</p>
           <p v-else class="hint">Every document is scored. Leave the limit blank to show them all.</p>
@@ -162,6 +217,8 @@ const hi = computed(() => Math.max(1, ...(result.value?.ranked.map((r) => r.scor
           <label class="block">Prompt name
             <input v-model="promptName" class="field" type="text" placeholder="query, document, … (if the model has them)" spellcheck="false" />
           </label>
+          <label class="inline"><input type="checkbox" v-model="compact" /> Pack vectors as float32</label>
+          <p v-if="compact" class="hint">Dense and ColBERT vectors travel as base64 in the response and JSON download. The page reads dense vectors for similarity.</p>
           <details class="more">
             <summary>Extra outputs for BGE-M3</summary>
             <label class="inline"><input v-model="include" type="checkbox" value="sparse" /> Sparse weights</label>
@@ -180,14 +237,31 @@ const hi = computed(() => Math.max(1, ...(result.value?.ranked.map((r) => r.scor
     <AudioEmbeddings v-if="audio" :model="model" />
     <section v-else class="pane" :aria-label="rerank ? 'Reranking' : 'Embeddings'">
       <div class="stack">
-        <h2>{{ rerank ? 'Rerank documents' : 'Search' }}</h2>
-        <label class="block">Query <input v-model="query" class="field wide" type="text" @keydown.enter.prevent="run" /></label>
-        <label class="block">Texts to rank, one per line
-          <textarea v-model="docs" class="field wide" rows="7" spellcheck="false"></textarea>
+        <h2>{{ rerank ? 'Rerank documents' : vectorsOnly ? 'Embed documents' : 'Search' }}</h2>
+        <label v-if="!rerank" class="inline"><input type="checkbox" v-model="vectorsOnly" /> Embeddings only</label>
+        <label v-if="!vectorsOnly" class="block">Query <input v-model="query" class="field wide" type="text" @keydown.enter.prevent="run" /></label>
+        <div class="row-actions wrap">
+          <label class="block">Input format
+            <select class="field" v-model="format" :disabled="reading">
+              <option value="lines">One text per line</option>
+              <option value="json">JSON array</option>
+              <option value="jsonl">JSON Lines</option>
+            </select>
+          </label>
+          <label class="block">Read document file
+            <input type="file" accept=".txt,.json,.jsonl" :disabled="reading || !!working" @change="loadFile" />
+          </label>
+        </div>
+        <label class="block">{{ format === 'lines' ? 'Texts, one per line' : 'Documents' }}
+          <textarea v-model="docs" :disabled="reading" class="field wide" rows="7" spellcheck="false"></textarea>
         </label>
+        <p v-if="format !== 'lines'" class="hint">Use strings or objects with a text field.<template v-if="!rerank"> Each input can also be an array of token IDs.</template>
+          <template v-if="!returnDocs"> Extra fields stay in this tab.</template>
+        </p>
+        <p v-if="parsed.error" class="error" role="alert">{{ parsed.error }}</p>
         <div>
           <button type="button" class="primary" :disabled="!ready" @click="run">
-            {{ rerank ? (working ? 'Scoring…' : 'Rank by relevance') : (working ? 'Embedding…' : 'Rank by similarity') }}
+            {{ rerank ? (working ? 'Scoring…' : 'Rank by relevance') : (working ? 'Embedding…' : vectorsOnly ? 'Embed documents' : 'Rank by similarity') }}
           </button>
           <button v-if="working" type="button" class="link" @click="reset">Cancel</button>
         </div>
@@ -196,18 +270,32 @@ const hi = computed(() => Math.max(1, ...(result.value?.ranked.map((r) => r.scor
         <p v-if="error" class="error" role="alert">{{ error }}</p>
 
         <section v-if="result" aria-labelledby="emb-out-h">
-          <h2 id="emb-out-h">{{ rerank ? 'Most relevant first' : 'Closest first' }}</h2>
+          <h2 id="emb-out-h">{{ rerank ? 'Most relevant first' : result.only ? 'Embeddings' : 'Closest first' }}</h2>
           <p class="hint" role="status">
             <template v-if="rerank">Showing {{ result.ranked.length }} of {{ result.count }} documents</template>
-            <template v-else>{{ result.dims }} dimensions, {{ result.count + 1 }} texts</template>{{ result.tokens ? `, ${result.tokens} tokens` : '' }}
-            in {{ result.secs.toFixed(2) }} s. {{ result.hybrid ? 'Weighted relevance scores can exceed 1.' : result.similarity ? 'Cosine similarity to the query.' : 'Scores range from 0 to 1.' }}
+            <template v-else>{{ result.dims }} dimensions, {{ result.count + (result.only ? 0 : 1) }} inputs</template>{{ result.tokens ? `, ${result.tokens} tokens` : '' }}
+            in {{ result.secs.toFixed(2) }} s. {{ result.only ? 'In input order.' : result.hybrid ? 'Weighted relevance scores can exceed 1.' : result.similarity ? 'Cosine similarity to the query.' : 'Scores range from 0 to 1.' }}
           </p>
-          <button type="button" class="link" @click="save">{{ rerank ? 'Save ranking JSON' : 'Save embeddings JSON' }}</button>
+          <div class="row-actions wrap">
+            <button type="button" class="link" @click="save">{{ rerank ? 'Save ranking JSON' : 'Save embeddings JSON' }}</button>
+            <button v-if="result.vectors" type="button" class="link" @click="saveDense">Save dense float32</button>
+          </div>
+          <p v-if="result.vectors" class="hint">Float32 stores {{ result.vectors.length }} rows × {{ result.dims }} dimensions in little-endian order. {{ result.only ? 'One row per input.' : 'Query first, then documents in input order.' }}</p>
+          <div v-if="result.ranked.length > pageSize" class="row-actions wrap">
+            <button type="button" class="link" :disabled="!page" @click="page--">Previous</button>
+            <span>{{ page * pageSize + 1 }}–{{ page * pageSize + visible.length }} of {{ result.ranked.length }}</span>
+            <button type="button" class="link" :disabled="(page + 1) * pageSize >= result.ranked.length" @click="page++">Next</button>
+          </div>
           <ol class="plain ranked">
-            <li v-for="r in result.ranked" :key="r.index">
-              <span class="score">{{ r.score.toFixed(3) }}</span>
-              <span class="meter" aria-hidden="true"><span :style="{ width: `${(((r.score - lo) / (hi - lo)) * 100).toFixed(1)}%` }"></span></span>
-              <span class="text">{{ r.text }}</span>
+            <li v-for="r in visible" :key="r.index" :class="{ only: result.only }">
+              <template v-if="!result.only">
+                <span class="score">{{ r.score.toFixed(3) }}</span>
+                <span class="meter" aria-hidden="true"><span :style="{ width: `${(((r.score - lo) / (hi - lo)) * 100).toFixed(1)}%` }"></span></span>
+              </template>
+              <div class="text">
+                <span class="hint">#{{ r.index + 1 }} · </span>{{ r.text.length > 300 ? r.text.slice(0, 300) + '…' : r.text }}
+                <details v-if="r.text.length > 300" class="more"><summary>Full document</summary><p>{{ r.text }}</p></details>
+              </div>
             </li>
           </ol>
         </section>
@@ -218,6 +306,9 @@ const hi = computed(() => Math.max(1, ...(result.value?.ranked.map((r) => r.scor
 
 <style scoped>
 .modes { margin-bottom: 1rem; }
+.stack, .block { grid-template-columns: minmax(0, 1fr); }
+input[type=file] { min-width: 0; max-width: 100%; }
+.ranked li.only { grid-template-columns: 1fr; }
 .wide {
   max-width: 68ch;
 }
@@ -233,6 +324,7 @@ const hi = computed(() => Math.max(1, ...(result.value?.ranked.map((r) => r.scor
 .text {
   overflow-wrap: anywhere;
 }
+.text p { white-space: pre-wrap; }
 .score {
   font-variant-numeric: tabular-nums;
   font-size: 0.9rem;
