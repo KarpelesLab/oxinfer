@@ -2290,7 +2290,7 @@ impl MetalBackend {
 }
 
 /// A weight matrix as the matvec kernels address it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct MvWeight {
     pub fmt: MvFmt,
     pub n_out: usize,

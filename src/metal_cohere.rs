@@ -678,7 +678,8 @@ struct DMv {
 
 /// The decoder's matvecs and norms, made once per decoder.
 struct DecPrep {
-    /// The address of the first layer's first norm weight they were made from.
+    /// A decoder may reuse the prepared buffers only for the same shapes and weights.
+    shape: [usize; 6],
     key: usize,
     /// Per layer: q, k, v, o, cross q, cross o, the gate (of the gate / up pair), down.
     mv: Vec<[DMv; 8]>,
@@ -689,6 +690,24 @@ struct DecPrep {
     /// ffn_norm; the final norm.
     norms: Vec<[usize; 6]>,
     norm: usize,
+}
+
+impl DecPrep {
+    fn shape(m: &Decoder) -> [usize; 6] {
+        [m.d, m.heads, m.kv_heads, m.head_dim, m.inter, m.vocab]
+    }
+
+    fn live(&self, m: &Decoder) -> bool {
+        let same = |w: &MvWeight, l: &Lin| l.bias.is_none() && MvWeight::new(&l.w, l.dev, l.n_out, l.n_in).as_ref() == Some(w);
+        Self::shape(m) == self.shape
+            && m.norm.as_ptr() as usize == self.key
+            && self.mv.len() == m.layers.len()
+            && same(&self.head.w, &m.head)
+            && self.mv.iter().zip(&self.up).zip(&m.layers).all(|((mv, up), l)| {
+                let layers = [&l.q, &l.k, &l.v, &l.o, &l.cq, &l.co, &l.ffn.gate, &l.ffn.down];
+                same(up, &l.ffn.up) && mv.iter().zip(layers).all(|(p, l)| same(&p.w, l))
+            })
+    }
 }
 
 pub(crate) struct MetalCohereDec {
@@ -802,8 +821,7 @@ impl MetalCohereDec {
 
     /// The matvecs' kernels and the norms' weights (once per decoder).
     fn prepare(&mut self, m: &Decoder) -> bool {
-        let key = m.layers.first().map_or(0, |l| l.self_norm.as_ptr() as usize);
-        if self.prep.as_ref().is_some_and(|p| p.key == key) {
+        if self.prep.as_ref().is_some_and(|p| p.live(m)) {
             return true;
         }
         let be = self.be;
@@ -879,7 +897,8 @@ impl MetalCohereDec {
         // SAFETY: sized above; the device is idle.
         unsafe { std::ptr::copy_nonoverlapping(consts.as_ptr(), self.host(D::Consts), consts.len()) };
         self.prep = Some(DecPrep {
-            key,
+            key: m.norm.as_ptr() as usize,
+            shape: DecPrep::shape(m),
             mv,
             up,
             head,
@@ -950,6 +969,7 @@ impl DecSession for MetalCohereDec {
     fn start(&mut self, m: &Decoder, cross: &[Vec<(Vec<f32>, Vec<f32>)>], ns: &[usize], max_len: usize) -> bool {
         let d = m.d;
         if cross.len() != ns.len() || !self.begin(m, ns, max_len, 1) {
+            self.pos.clear();
             return false;
         }
         if !cross
@@ -979,6 +999,7 @@ impl DecSession for MetalCohereDec {
     }
 
     fn start_encoded(&mut self, m: &Decoder, cross: &Cross, states: &[&[f32]], ns: &[usize], max_len: usize) -> bool {
+        self.pos.clear();
         let be = self.be;
         let Some(mma) = be.mma() else { return false };
         let (d, hd, enc) = (m.d, m.head_dim, cross.bridge.n_in);
@@ -1069,7 +1090,9 @@ impl DecSession for MetalCohereDec {
         let t = slots.len();
         let half = hd / 2;
         let s = self.pos.len();
-        if t == 0
+        let Some(pr) = self.prep.as_ref() else { return false };
+        if !pr.live(m)
+            || t == 0
             || t > DEC_ROWS
             || x.len() != t * d
             || cos.len() != t * half
@@ -1077,7 +1100,6 @@ impl DecSession for MetalCohereDec {
             || slots.iter().any(|&j| j >= s || self.pos[j] >= self.max_len)
             || (1..t).any(|i| slots[..i].contains(&slots[i]))
             || logits.as_ref().is_some_and(|l| l.len() < t * v)
-            || self.prep.is_none()
         {
             return false;
         }

@@ -365,18 +365,41 @@ fn cuda_backend() -> Option<&'static dyn crate::gpu::Backend> {
 #[test]
 fn cuda_device_decoder_keeps_each_slots_history() {
     let Some(be) = cuda_backend() else { return };
+    device_decoder_keeps_each_slots_history(be, &[128, 160]);
+}
+
+#[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+#[test]
+fn metal_device_decoder_keeps_each_slots_history() {
+    let Some(be) = device_backend().filter(|_| !crate::gpu::exact()) else {
+        return;
+    };
+    // One thread per head dimension. The emulated threadgroup cap can exclude wider heads.
+    let widths = [32, 128, 160, 256];
+    let cap = crate::metal::guard::cap().unwrap_or(256);
+    device_decoder_keeps_each_slots_history(be, &widths[..widths.partition_point(|&w| w <= cap)]);
+}
+
+#[cfg(all(
+    feature = "gpu",
+    any(
+        not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")),
+        all(any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")
+    )
+))]
+fn device_decoder_keeps_each_slots_history(be: &'static dyn crate::gpu::Backend, widths: &[usize]) {
     if std::env::var("OXINFER_COHERE_DEC_DEVICE").is_ok_and(|v| v == "0") {
         return;
     }
     // Real width heads, uneven cross lengths, both sides of an eight-row
     // weight sweep, and a wider head requiring two value reductions.
-    let dir = TinyDir(crate::testdir::path("cohere-tiny-cuda-dec"));
-    for hd in [128, 160] {
+    let dir = TinyDir(crate::testdir::path("cohere-tiny-device-dec"));
+    for &hd in widths {
         tiny::write_sized(&dir.0, (32, 2, 48, 3, 5), (hd * 2, 2, 1, hd, 384, 2)).unwrap();
         let m = CohereAsr::load(&dir.0, Quant::Bf16, Quant::Bf16, true).unwrap();
         let dec = &m.decoder;
         let dd = dec.device().unwrap();
-        let mut sess = be.cohere_dec_session().expect("CUDA decoder session");
+        let mut sess = be.cohere_dec_session().expect("device decoder session");
         let ns = [1, 2, 17, 41, 3, 5, 32, 33, 9, 10, 12, 15, 16, 4, 11, 337];
         let (cross, mut states): (Vec<_>, Vec<_>) = crate::gpu::on_cpu(|| {
             ns.iter()
@@ -424,6 +447,10 @@ fn cuda_device_decoder_keeps_each_slots_history() {
         assert!(!sess.step(&dd, &[15], &row, &cos, &sin, None));
         assert!(sess.start(&dd, &cross[..1], &ns[..1], 1));
         assert!(sess.step(&dd, &[0], &row, &cos, &sin, Some(&mut [0.; tiny::VOCAB])));
+        // A rejected start cannot leave the preceding group's cache usable.
+        assert!(sess.start(&dd, &cross[..1], &ns[..1], 1));
+        assert!(!sess.start(&dd, &cross, &ns[..1], 1));
+        assert!(!sess.step(&dd, &[0], &row, &cos, &sin, None));
     }
 }
 
@@ -482,6 +509,7 @@ fn device_decoder_projects_chunk_cross_keys(be: &'static dyn crate::gpu::Backend
     assert!(sess.start(&dd, &host, &ns, 8));
     assert!(sess.step(&dd, &slots, &x, &cos, &sin, Some(&mut reference)));
     assert!(!sess.start_encoded(&dd, &cross, &refs[..2], &ns, 8));
+    assert!(!sess.step(&dd, &slots, &x, &cos, &sin, None));
     assert!(!sess.start_encoded(&dd, &cross, &refs, &[2, 339, 17], 8));
     assert!(sess.start_encoded(&dd, &cross, &refs, &ns, 8));
     assert!(sess.step(&dd, &slots, &x, &cos, &sin, Some(&mut out)));
