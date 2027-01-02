@@ -21,8 +21,9 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
     let id = text("ID clients will use. Omit when referring to a listed model by ID.");
     let job = text("Job ID returned as job.id by oxinfer_download_start or oxinfer_cache_verify.");
     let options = json!({
-        "type":"object", "additionalProperties":{"type":["string","number","boolean"]},
-        "description":"Per-model options, e.g. {\"device\":\"cpu\",\"quant\":\"q8\"}. For Stable Diffusion use lora.ID to register a per-request adapter file or lora for a fixed merge. Optional lora_warm=ink:0.8+flat|ink premerges two registered stacks at load. Use lora_cache=2 or more for two stacks and allow enough lora_cache_mb. clip_cache=1..16 retains prompt tokens and embeddings across callers per encoder (default empty only, 0 off). Omit to keep a listed model's options."
+        "oneOf":[{"type":"object", "additionalProperties":{"type":["string","number","boolean"]}},
+                 {"type":"array","items":{"type":"string","pattern":"^[^=]+=.*$"}}],
+        "description":"Per-model options. For repeated keys or ordered LoRA stacks use a list of KEY=VALUE strings, e.g. [\"device=cpu\",\"lora=/a.safetensors\",\"lora=/b.safetensors\"]. Chat supports lookup, mtp, draft, prompt_cache, prompt_cache_gb, stream, resident_mb and expert_cache_mb where supported by the checkpoint. An object also works, e.g. {\"device\":\"cpu\",\"quant\":\"q8\"}. For Stable Diffusion use lora.ID to register a per-request adapter file or lora for a fixed merge. Optional lora_warm=ink:0.8+flat|ink premerges two registered stacks at load. Use lora_cache=2 or more for two stacks and allow enough lora_cache_mb. clip_cache=1..16 retains prompt tokens and embeddings across callers per encoder (default empty only, 0 off). Omit to keep a listed model's options."
     });
     vec![
         tool(
@@ -152,7 +153,17 @@ fn validate(args: &Value) -> Result<(), String> {
         return Err("total must be a nonnegative integer in bytes".into());
     }
     if let Some(v) = args.get("options") {
-        let options = v.as_object().ok_or("options must be an object")?;
+        if let Some(list) = v.as_array() {
+            if !list.iter().all(|kv| {
+                kv.as_str()
+                    .and_then(|s| s.split_once('='))
+                    .is_some_and(|(k, _)| !k.trim().is_empty())
+            }) {
+                return Err("ordered model options must be KEY=VALUE strings".into());
+            }
+            return Ok(());
+        }
+        let options = v.as_object().ok_or("options must be an object or a list of KEY=VALUE strings")?;
         for (key, value) in options {
             if key.trim().is_empty() || !matches!(value, Value::String(_) | Value::Bool(_) | Value::Number(_)) {
                 return Err("model options need nonempty names and string, number or boolean values".into());
@@ -385,6 +396,10 @@ mod tests {
         }
         assert!(validate(&json!({"model":"listed","total":-1})).is_err());
         assert!(validate(&json!({"model":"listed","options":{"device":["cpu"]}})).is_err());
+        for bad in [json!(["device"]), json!([" =cpu"]), json!([{"device":"cpu"}])] {
+            assert!(validate(&json!({"model":"listed","options":bad})).is_err());
+        }
+        assert!(validate(&json!({"model":"listed","options":["device=cpu","lora=a","lora=b","system=a=b,c"]})).is_ok());
         assert!(validate(&json!({"model":"listed","options":{"device":"cpu","think":false,"parallel":2}})).is_ok());
     }
 

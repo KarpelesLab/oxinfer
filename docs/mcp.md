@@ -596,6 +596,10 @@ into the planner to include projectors, draft models and other sidecars.
    `{"model":"Qwen/Qwen3.5-0.8B","id":"qwen","options":{"quant":"q8"},"member":"self"}`.
    To register a Stable Diffusion adapter on the machine that holds both
    files, use `{"model":"/models/sdxl","id":"paint","options":{"lora.ink":"/models/ink.safetensors"},"member":"self"}`.
+   Both placement and loading also take an ordered list of `KEY=VALUE` strings.
+   Use it for repeated keys, for example
+   `"options":["lora.ink=/models/ink.safetensors","lora.wash=/models/wash.safetensors","lora_cache=2","lora_warm=ink","lora_warm=ink+wash"]`.
+   Each string is a single option even if its value contains a comma or equals sign.
    Recheck `oxinfer_models` for the alias, load state and `lora_ids`.
 5. To free memory, call `oxinfer_model_unload` with `id` and `member`.
    **Omitting the member targets the whole cluster.** The listing and
