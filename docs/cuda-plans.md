@@ -1860,3 +1860,54 @@ tokens/s with compression enabled, while native BF16 reached 134.6 / 135.9.
 Both compressed runs matched the native hidden rows, logits and greedy
 traces. See [DFloat11 under memory pressure](dfloat11.md#when-compression-avoids-a-split)
 for a comparison on a discrete GPU.
+
+## Dense BF16 batches on GB10
+
+A warp can now apply a native BF16 matrix to as many as 32
+sessions at once. Each block stages 256 columns of inputs in shared
+memory. The warp reads one weight chunk per output row and reuses it
+for each session. A butterfly sums several outputs together, keeping
+the order of additions used by one-token steps.
+
+Dense Qwen-family plans on GB10 use up to 32 sessions when most gate
+projections can use these tiles. Widths that leave a partial input
+tile keep the standard kernels. The BF16 module loads on the first
+multi-token plan that needs it.
+
+The table gives aggregate decode tokens/s on one DGX Spark with native
+Qwen3.5 weights. Both runs used two warmup steps and 137-token prompts
+from different offsets in the same corpus. The second run reversed
+the build and session-count order. The 0.8B model ran 84 timed steps
+per batch size and the 9B model ran 36.
+
+| Qwen3.5 | Sessions | Earlier kernels | Tiled kernels |
+|---|---:|---:|---:|
+| 0.8B | 2 | 255.6 / 258.7 | 266.4 / 267.4 |
+| 0.8B | 4 | 456.2 / 458.2 | 495.1 / 493.3 |
+| 0.8B | 8 | 747.2 / 750.3 | 871.8 / 868.4 |
+| 0.8B | 9 | 500.3 / 505.2 | 939.3 / 931.8 |
+| 0.8B | 16 | 744.2 / 748.8 | 1360.5 / 1343.9 |
+| 0.8B | 17 | 592.3 / 593.2 | 1294.5 / 1287.0 |
+| 0.8B | 24 | 742.3 / 751.3 | 1614.5 / 1613.1 |
+| 0.8B | 32 | 744.3 / 748.9 | 1909.2 / 1898.8 |
+| 9B | 2 | 28.6 / 29.4 | 30.1 / 30.0 |
+| 9B | 4 | 53.7 / 55.9 | 58.3 / 58.9 |
+| 9B | 8 | 99.9 / 101.5 | 112.5 / 112.6 |
+| 9B | 9 | 60.0 / 62.0 | 121.4 / 123.4 |
+| 9B | 16 | 98.6 / 101.7 | 200.2 / 205.4 |
+| 9B | 17 | 72.9 / 76.0 | 191.1 / 196.1 |
+| 9B | 24 | 97.3 / 101.8 | 237.8 / 262.6 |
+| 9B | 32 | 97.5 / 101.5 | 323.1 / 329.3 |
+
+```sh
+cargo build --profile ci --example rows_bench
+export OXINFER_ROWS_CORPUS=tools/bench/corpus.txt
+target/ci/examples/rows_bench "$MODEL" 84 2,4,8,9,16,17,24,32
+ROWS_CHECK=1 target/ci/examples/rows_bench "$MODEL" 8 2,3,4,5,8,9,16,17,24,31,32
+```
+
+The check compared the batched logits with independent one-token
+steps at 11 batch sizes. With eight timed steps on 0.8B and four
+on 9B, it covered 1,510 token positions
+on 0.8B and 906 on 9B, including warmups. Maximum logit
+difference and mean KL divergence were zero.
