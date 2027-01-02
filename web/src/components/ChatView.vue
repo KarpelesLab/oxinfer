@@ -1,4 +1,5 @@
 <script setup>
+import ImageTokens, { imageTokenIssue } from './ImageTokens.vue';
 import SettingsPanel from './SettingsPanel.vue';
 import FileSource from './FileSource.vue';
 import { mediaUrl, releaseUrl } from '../lib/files.js';
@@ -106,7 +107,10 @@ const composer = ref(null);
 const dragDepth = ref(0);
 const attachmentError = ref('');
 const canAttach = computed(() => props.native && props.session?.supports?.images && mediaKinds.value.length);
+const imageTokens = ref('');
+const canBudget = computed(() => props.native && fullSampling.value && attachments.value.some(a => a.kind === 'image'));
 const mismatch = computed(() => {
+  if (canBudget.value && imageTokenIssue(imageTokens.value)) return imageTokenIssue(imageTokens.value);
   const invalid = attachments.value.find(a => !mediaKinds.value.includes(a.kind));
   if (invalid) return `Remove ${invalid.name} or choose a model that takes ${invalid.kind}.`;
   if (props.audioChat && attachments.value.length > 1) return 'Attach at most one recording to the question.';
@@ -149,6 +153,7 @@ watch(
     editedSystem.value = false;
     systemText.value = props.system;
     detail.value = false;
+    imageTokens.value = '';
     caption.value = false;
     attachmentError.value = '';
     dragDepth.value = 0;
@@ -288,6 +293,7 @@ async function submit(text, index = null) {
   if (!text && !media.length) return;
   const captioning = original?.caption ?? caption.value;
   const useDetail = original?.detail ?? (canCrop.value && detail.value && media.some(m => m.kind === 'image'));
+  const tokenLimit = original ? original.imageTokens : (canBudget.value && imageTokens.value || undefined);
   const from = original?.from ?? session.checkpoint?.();
   let options;
   try {
@@ -309,7 +315,7 @@ async function submit(text, index = null) {
   error.value = '';
   stage.value = '';
   generating.value = true;
-  messages.value.push({ role: 'user', text, media, from, caption: captioning, detail: useDetail });
+  messages.value.push({ role: 'user', text, media, from, caption: captioning, detail: useDetail, imageTokens: tokenLimit });
   messages.value.push({ role: 'model', text: '', thinking: '' });
   let reply = messages.value[messages.value.length - 1];
   await scrollDown();
@@ -318,7 +324,7 @@ async function submit(text, index = null) {
   try {
     const st = await session.send(
       text,
-      { ...replySettings(options), from, images: media, detail: useDetail },
+      { ...replySettings(options), from, images: media, detail: useDetail, imageTokens: tokenLimit },
       {
         onText(t, thinking) {
           if (!current()) return;
@@ -644,6 +650,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
                   <video v-else :src="a.url" controls muted></video>
                 </template>
               </div>
+              <p v-if="m.imageTokens" class="hint">{{ m.imageTokens }} tokens per image requested</p>
               <form v-if="edit?.index === i" class="edit-turn" @submit.prevent="submit(edit.text.trim(), i)">
                 <textarea v-model="edit.text" class="field" rows="4" aria-label="Edit message" @keydown.esc.prevent="edit = null"></textarea>
                 <p class="hint">Sending replaces the reply and later turns. You can switch back until you continue.</p>
@@ -692,6 +699,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
             {{ a.kind }}: {{ a.name }}
             <button type="button" class="link" :aria-label="`Remove ${a.name}`" @click="removeAttachment(i)">×</button>
           </span>
+          <ImageTokens v-if="canBudget" v-model="imageTokens" />
           <label v-if="canCrop && attachments.some((a) => a.kind === 'image')" title="Include detail crops for large MiniCPM-o images or elongated Gemma 3 images. This uses more tokens.">
             <input v-model="detail" type="checkbox" /> Include detail crops
           </label>

@@ -100,7 +100,7 @@ export class HttpChat {
     this.supports = { images: true, tools: true, think: true, stages: true };
   }
 
-  userMessage(text, media, detail = false) {
+  userMessage(text, media, detail = false, imageTokens) {
     if (!media?.length) return { role: 'user', content: text };
     const parts = [];
     for (const m of media) {
@@ -116,7 +116,8 @@ export class HttpChat {
       }
     }
     if (text) parts.push({ type: 'text', text });
-    return { role: 'user', content: parts, ...(detail ? { pan_and_scan: true } : {}) };
+    return { role: 'user', content: parts, ...(detail ? { pan_and_scan: true } : {}),
+      ...(imageTokens ? { max_soft_tokens: imageTokens } : {}) };
   }
 
   // Use the same history, generation prompt, thinking options and tools
@@ -187,7 +188,7 @@ export class HttpChat {
           media.push(value.startsWith('file-') ? { kind: a.kind, fileId: value } : { kind: a.kind, url: value });
         }
       }
-      turn.push(this.userMessage(text, media, s.detail));
+      turn.push(this.userMessage(text, media, s.detail, s.imageTokens));
       for (let round = 0; !this.stopped; round++) {
         content = '';
         reasoning = '';

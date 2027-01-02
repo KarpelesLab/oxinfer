@@ -266,6 +266,7 @@ async function smoke(page, url) {
   await label('Message').fill('New text');
   assert.equal(await button('Count tokens').count(), 0, 'the history includes media');
   assert.equal(chat.model, 'janus');
+  assert.equal(await label('Tokens per image').count(), 0);
   assert.deepEqual(chat.messages.at(-1).content[0], { type: 'image_url', file_id: 'file-1' });
   assert.equal(chat.top_k, 7);
   assert.equal(chat.tools, undefined);
@@ -393,6 +394,18 @@ async function smoke(page, url) {
   assert.equal(requests['/v1/chat/completions'], revised);
   assert.ok(!page.url().includes('sign'));
   await link('Chat').click();
+  await select('Attach temporary file', 'file-1');
+  await label('Tokens per image').fill('65537');
+  assert(await button('Send').isDisabled());
+  await label('Tokens per image').fill('280');
+  await button('Send').click();
+  await button('Stop').waitFor({ state: 'hidden' });
+  const visionTurn = requests['/v1/chat/completions'];
+  assert.equal(visionTurn.max_soft_tokens, undefined);
+  assert.equal(visionTurn.messages.at(-1).max_soft_tokens, 280);
+  await button('Retry').click();
+  await button('Stop').waitFor({ state: 'hidden' });
+  assert.equal(requests['/v1/chat/completions'].messages.at(-1).max_soft_tokens, 280);
   await label('Message').fill('');
 
   await go('Create', 'Image');
@@ -604,10 +617,12 @@ async function smoke(page, url) {
   await select('Use temporary file', 'file-1');
   await label('Options, one per line').fill(Array.from({ length: 18 }, (_, i) => 'Option ' + i).join('\n'));
   await page.getByLabel('Strategy for more than').selectOption('tournament');
+  await label('Tokens per image').fill('140');
   await button('Run decisions').click();
   await page.getByText('90% confidence', { exact: false }).waitFor();
   assert.equal(requests['/v1/decide'].state[0].image, 'file-1');
   assert.equal(requests['/v1/decide'].strategy, 'tournament');
+  assert.equal(requests['/v1/decide'].attachments.max_soft_tokens, 140);
   await go('Tools', 'Computer use');
   await select('Reuse screenshot', 'file-1');
   await label('Task').fill('Open the menu');

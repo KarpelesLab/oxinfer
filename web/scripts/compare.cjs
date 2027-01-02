@@ -72,6 +72,7 @@ async function check(page, url) {
   await label('Seed').fill('123');
   await label('Let both models think first').check();
   await label('Shared attachment').setInputFiles({ ...png, buffer: Buffer.alloc(1024 * 1024) });
+  await label('Tokens per image').fill('512');
   await label('Model B').selectOption('voice');
   assert.equal(await label('Let both models think first').count(), 0);
   assert.equal(await submit.isDisabled(), true);
@@ -98,6 +99,7 @@ async function check(page, url) {
   assert.equal(uploads.length, 1);
   assert.equal(requests.length, 2);
   assert.equal(requests[0].messages[1].content[0].file_id, 'file-pic');
+  assert.equal(requests[0].messages[1].max_soft_tokens, 512);
   assert.equal(requests[0].reasoning_effort, 'medium');
   assert.equal(requests[0].seed, 123);
   assert.equal(requests[0].tools, undefined);
@@ -127,6 +129,7 @@ async function check(page, url) {
   release();
   fail = '';
   await label('Run both at once').uncheck();
+  assert.equal(await label('Tokens per image').count(), 0);
   await label('Model B').selectOption('voice');
   block(a);
   const next = sent(a);

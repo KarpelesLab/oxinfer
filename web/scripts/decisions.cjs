@@ -60,8 +60,18 @@ async function smoke(page, url) {
   await files.setInputFiles(['image/png', 'video/mp4'].map((mimeType) => ({
     name: 'sample.' + mimeType.split('/')[1], mimeType, buffer: Buffer.from('test'),
   })));
+  await page.getByText('Record limits').click();
+  await page.getByLabel('State tokens').fill('-1');
+  await run.click();
+  assert.match(await alert.innerText(), /nonnegative whole/);
+  await page.getByLabel('State tokens').fill('256');
+  await page.getByLabel('Tokens per record').fill('4096');
+  await page.getByLabel('Tokens per image').fill('70');
   await run.click();
   await page.locator('#answers-h').waitFor();
+  assert.equal(requests[1].max_state_tokens, 256);
+  assert.equal(requests[1].max_length, 4096);
+  assert.equal(requests[1].max_soft_tokens, 70);
   assert.deepEqual(requests[1].state, { ticket: 7 });
   assert.deepEqual(requests[1].images, ['data:image/png;base64,dGVzdA==']);
   assert.deepEqual(requests[1].videos, ['data:video/mp4;base64,dGVzdA==']);

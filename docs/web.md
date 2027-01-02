@@ -248,6 +248,14 @@ to the selected model's tokenizer. It can load the model. It shows the prompt
 length and, when the context limit is known, the remaining reply budget.
 You can apply that limit before sending. Editing the draft clears the count.
 
+For an attached image in Chat, Compare replies or Decisions, **Tokens per
+image** requests a visual token budget where the model supports one. Fewer
+tokens can speed up prompt processing at the cost of fine detail. Leave it
+blank or use 0 for the model default. Gemma 4 accepts 70, 140, 280, 560 or
+1120. In Chat the limit belongs to the message and stays with it across edits
+and retries. In Decisions, **Record limits** also lets you bound the number
+of state tokens and total record length for Clef.
+
 Use **Retry** to rerun the latest prompt or **Edit** to resend an earlier message
 with its original media. After a successful change, **Show original** and
 **Show revision** switch between versions locally, including any later turns

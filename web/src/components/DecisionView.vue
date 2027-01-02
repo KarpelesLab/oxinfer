@@ -1,4 +1,5 @@
 <script setup>
+import ImageTokens, { imageTokenIssue } from './ImageTokens.vue';
 // Clef-2 evaluates several questions per record. Jeff, JEV and GEV return one distribution.
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { modelsOf, store } from '../lib/native.js';
@@ -19,6 +20,10 @@ const options = computed(() => decision.value.options.split('\n').map((s) => s.t
 const record = ref('Our checkout started returning errors and orders are blocked.');
 const asJson = ref(false);
 const files = ref([]);
+const imageTokens = ref('');
+const recordTokens = ref('');
+const stateTokens = ref('');
+const hasImage = computed(() => !choiceOnly.value && files.value.some(f => f.type.startsWith('image/')));
 let nextKey = 0;
 function question(type = 'choice', id = '', instructions = '', criteria = '') {
   return { key: ++nextKey, type, id, instructions, criteria };
@@ -44,7 +49,7 @@ function reset() {
 watch(single, () => { files.value = files.value.filter((f) => !f.type.startsWith('video/')); });
 watch(choiceOnly, (only) => { if (only) files.value = []; });
 // Polling can replace every model object while a decision is in flight.
-watch([model, selected, single, choiceOnly, decision, record, asJson, files, questions], reset, { deep: true });
+watch([model, selected, single, choiceOnly, decision, record, asJson, files, questions, imageTokens, recordTokens, stateTokens], reset, { deep: true });
 onBeforeUnmount(reset);
 
 function buildRequest() {
@@ -58,6 +63,8 @@ function buildRequest() {
   } else if (!state.trim() && !files.value.length) {
     throw new Error(choiceOnly.value ? 'Enter a record.' : 'Enter a record or attach an image or video.');
   }
+  if (hasImage.value && imageTokenIssue(imageTokens.value)) throw new Error(imageTokenIssue(imageTokens.value));
+  const budget = hasImage.value && imageTokens.value ? { max_soft_tokens: imageTokens.value } : null;
   if (single.value) {
     const { question, strategy } = decision.value;
     const kind = choiceOnly.value ? 'choice' : decision.value.kind;
@@ -66,6 +73,7 @@ function buildRequest() {
     }
     if (!question.trim()) throw new Error('Enter a question.');
     const body = { model: model.value, state, kind, question: question.trim() };
+    if (budget) body.attachments = budget;
     if (kind === 'choice') {
       const min = choiceOnly.value ? 1 : 2;
       if (options.value.length < min || options.value.length > limit.value) {
@@ -98,7 +106,16 @@ function buildRequest() {
     }
     entries.set(id, item);
   }
-  return { model: model.value, state, questions: Object.fromEntries(entries) };
+  const body = { model: model.value, state, questions: Object.fromEntries(entries), ...budget };
+  if (recordTokens.value !== '') {
+    if (!Number.isSafeInteger(recordTokens.value) || recordTokens.value < 1) throw new Error('Choose a positive whole number of tokens per record.');
+    body.max_length = recordTokens.value;
+  }
+  if (stateTokens.value !== '') {
+    if (!Number.isSafeInteger(stateTokens.value) || stateTokens.value < 0) throw new Error('Choose a nonnegative whole number of state tokens.');
+    body.max_state_tokens = stateTokens.value;
+  }
+  return body;
 }
 
 function attach(event) {
@@ -165,6 +182,13 @@ function probabilities(answer) {
             <button class="link" :aria-label="`Remove ${file.name}`" @click="files.splice(i, 1)">Remove</button>
           </li>
         </ul>
+        <ImageTokens v-if="hasImage" v-model="imageTokens" />
+        <details v-if="!single" class="more">
+          <summary>Record limits</summary>
+          <label class="inline">Tokens per record <input type="number" class="num" v-model="recordTokens" min="1" placeholder="16384" /></label>
+          <label class="inline">State tokens <input type="number" class="num" v-model="stateTokens" min="0" placeholder="auto" /></label>
+          <p class="hint">Clef truncates the state to fit the questions and answers. Set state tokens to 0 to score without the record text.</p>
+        </details>
         <button v-if="working" class="quiet" @click="reset">Cancel</button>
         <button v-else class="primary" :disabled="!selected" @click="run">Run decisions</button>
         <p v-if="working" class="status" role="status">Scoring…</p>

@@ -1,4 +1,5 @@
 <script setup>
+import ImageTokens, { imageTokenIssue } from './ImageTokens.vue';
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { HttpChat } from '../lib/chat.js';
 import { modelLine, modelsOf, saveBlob, store, whereLine } from '../lib/native.js';
@@ -45,6 +46,8 @@ const both = cap => pair.value.every(m => m?.capabilities?.includes(cap) && m.ru
 const canThink = computed(() => both('thinking'));
 const media = computed(() => ['image', 'video', 'audio'].filter(k => both(k + '-input')));
 const kind = computed(() => attachment.value?.type.split('/')[0]);
+const imageTokens = ref('');
+const canBudget = computed(() => kind.value === 'image' && pair.value.every(m => m?.kind === 'chat' && m.runtime !== 'fermion'));
 function tokenLimit(m) {
   if (m?.kind === 'speech') return 16383;
   if (m?.kind === 'image') return m.capabilities?.includes('image-edit') ? 8191 : 4095;
@@ -54,6 +57,7 @@ const limit = computed(() => Math.min(...pair.value.map(tokenLimit)));
 const problem = computed(() => {
   if (!pair.value.every(Boolean) || ids.value[0] === ids.value[1]) return 'Choose two different available chat models.';
   if (attachment.value && !media.value.includes(kind.value)) return 'Remove the attachment or choose two models that both accept it.';
+  if (canBudget.value && imageTokenIssue(imageTokens.value)) return imageTokenIssue(imageTokens.value);
   if (!Number.isInteger(maxTokens.value) || maxTokens.value < 1 || maxTokens.value > limit.value) return 'Leave room for the prompt in both models’ contexts.';
   if (!Number.isFinite(temperature.value) || temperature.value < 0 || temperature.value > 2) return 'Use a temperature from 0 to 2.';
   if (seed.value !== '' && (!Number.isSafeInteger(seed.value) || seed.value < 0)) return 'Use a nonnegative safe integer for the seed.';
@@ -115,6 +119,7 @@ async function run() {
     prompt: prompt.value.trim(), system: system.value.trim(), temperature: temperature.value, maxTokens: maxTokens.value,
     seed: seed.value === '' ? undefined : seed.value, think: think.value && canThink.value,
     together: together.value, attachment: file?.type,
+    imageTokens: canBudget.value && imageTokens.value || undefined,
   };
   // Hold the original request with the answers. Subsequent edits should
   // never relabel a result. Keep file IDs, bytes and links out of exports.
@@ -182,6 +187,7 @@ function save() {
         <label class="block">Prompt<textarea class="field" rows="3" v-model="prompt" placeholder="Ask both models…" /></label>
         <div v-if="media.length || attachment">
           <MediaInput v-model="attachment" target="compare" :accept="media.join(',') || 'image,video,audio'" label="Shared attachment" />
+          <ImageTokens v-if="canBudget" v-model="imageTokens" />
           <span v-if="media.length" class="hint">Both models accept {{ media.join(', ') }}.</span>
         </div>
         <details class="more">
