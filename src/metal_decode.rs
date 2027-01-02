@@ -1153,6 +1153,7 @@ pub(crate) fn format_kernels_src(format: &str) -> Option<String> {
 /// fast verification matmuls, the flash prefill attention, the state-space kernels.
 pub(crate) fn shader_tail() -> String {
     let mut s = String::new();
+    s.push_str(sampling::SRC);
     // The sources appended after these (the matrix-unit GEMMs) keep the default (fast) math.
     s.push_str("#pragma clang fp reassociate(on)\n");
     // Fast verification matmuls (`fv_<fmt>_<tokens>`).
@@ -5216,6 +5217,9 @@ struct ChainDev {
     /// Arena float offsets of the two token slots and of the argmax's partials.
     tok: usize,
     part: usize,
+    /// When sampling fits, arena word offsets of the repetition bit set and
+    /// two penalized logit rows (the host may need the previous row).
+    sampling: Option<(usize, usize)>,
     /// The logits: arena float offset, count.
     logits: (usize, usize),
     /// Second and third copies of the recurrent states: a chain's passes go round the host's
@@ -5228,6 +5232,118 @@ struct ChainDev {
     /// them, pass k's in copy k % 2 ([`MetalPlan::greedy_capture`]: the host reads pass k's
     /// while pass k + 1, which writes the plan's own capture rows, may already run).
     cap: Option<usize>,
+}
+
+/// A sampled chain's two kernels. They use the same reductions as Inkling-2,
+/// with the logits left as the model produced them (no extra softcap).
+#[derive(Clone, Copy)]
+struct ChainSample<'a> {
+    ds: &'a crate::sampler::DeviceSampling,
+    pick: sampling::SampPick,
+    reduce: Id,
+    choose: Id,
+    seen: u32,
+    rows: usize,
+}
+
+impl<'a> ChainSample<'a> {
+    fn new(be: &MetalBackend, ch: &ChainDev, ds: &'a crate::sampler::DeviceSampling) -> Option<Self> {
+        let vocab = ch.logits.1;
+        let (seen, rows) = ch.sampling?;
+        let pick = sampling::SampPick {
+            uni: ch.tok + 2,
+            fl: ch.tok + 4,
+            ..sampling::SampPick::new(ds, vocab)
+        };
+        if !ds.temperature.is_finite()
+            || !ds.repetition_penalty.is_finite()
+            || ds.repetition_penalty <= 0.0
+            || !pick.inv_t.is_finite()
+            || !ds.top_p.is_finite()
+            || !ds.min_p.is_finite()
+        {
+            return None;
+        }
+        let name = if pick.inv_t == 0.0 {
+            "ink_amax"
+        } else if pick.cut.is_some() {
+            "ink_fsamp"
+        } else {
+            "ink_samp"
+        };
+        let reduce = be.named_pipeline("ink_softcap")?;
+        let choose = be.named_pipeline(name)?;
+        if be.max_threads(reduce) < 256 || (pick.inv_t > 0.0 && be.max_threads(choose) < 1024) {
+            return None;
+        }
+        let seen = if ds.penalized() { seen as u32 } else { u32::MAX };
+        Some(Self {
+            ds,
+            pick,
+            reduce,
+            choose,
+            seen,
+            rows,
+        })
+    }
+
+    /// SAFETY: no pass is using the plan's arena.
+    unsafe fn reset_seen(self, base: *mut u8, vocab: usize, ds: &crate::sampler::DeviceSampling) {
+        if ds.penalized() {
+            // SAFETY: `ChainDev::sampling` reserves this many u32s in the arena.
+            let words = unsafe { std::slice::from_raw_parts_mut((base as *mut u32).add(self.seen as usize), vocab.div_ceil(32)) };
+            sampling::fill_seen(words, ds);
+        }
+    }
+
+    fn encode(self, e: &FastEnc, arena: Id, ch: &ChainDev, k: usize, host: bool) {
+        let (x, vocab) = ch.logits;
+        let slot = k % 2;
+        let out = self.rows + slot * vocab;
+        let pick = sampling::SampPick {
+            uni: self.pick.uni + slot,
+            fl: self.pick.fl + slot,
+            ..self.pick
+        };
+        let p = sampling::CapP {
+            v: vocab as u32,
+            u: vocab as u32,
+            x: x as u32,
+            out: out as u32,
+            am: if host { 0 } else { ch.part as u32 },
+            inv_t: pick.inv_t,
+            seen: self.seen,
+            pen: pick.pen,
+            ..Default::default()
+        };
+        e.pipe(self.reduce);
+        e.buf(arena, 0, 0);
+        e.bytes(&p, 1);
+        e.dispatch((vocab.div_ceil(256), 1), 256);
+        if host {
+            return;
+        }
+        e.barrier();
+        e.pipe(self.choose);
+        e.buf(arena, 0, 0);
+        e.bytes(&pick.params(vocab, ch.part, ch.tok + slot, out, self.seen, 2048), 1);
+        e.dispatch((1, 1), e.fit(1024, 32));
+    }
+
+    /// SAFETY: pass k has completed. The other pass in flight uses the other slot.
+    unsafe fn fallback(self, base: *mut u8, vocab: usize, k: usize, host: bool) -> Option<u32> {
+        let slot = k % 2;
+        if self.pick.cut.is_none() || (!host && unsafe { *(base as *const u32).add(self.pick.fl + slot) == 0 }) {
+            return None;
+        }
+        // SAFETY: both paths leave the same uniform and all `vocab`
+        // penalized logits available in this slot.
+        unsafe {
+            let a = base as *const f32;
+            let row = std::slice::from_raw_parts(a.add(self.rows + slot * vocab), vocab);
+            Some(self.ds.pick(row, *a.add(self.pick.uni + slot)))
+        }
+    }
 }
 
 /// Positions of KV room a chain makes ahead of its passes (more as it grows).
@@ -8329,7 +8445,17 @@ impl MetalBackend {
                 let tok = total / 4;
                 total += 256;
                 let part = total / 4;
-                total += (2 * vocab.div_ceil(1024) * 4).next_multiple_of(256);
+                // A draw scans up to 1024 partials of 256 logits each. The
+                // two uniform and overflow slots fit beside the two token IDs.
+                let sample = (1..=1024 * 256).contains(&vocab) && crate::sampler::device_sampling_enabled();
+                let block = if sample { 256 } else { 1024 };
+                total += (2 * vocab.div_ceil(block) * 4).next_multiple_of(256);
+                let sampling = sample.then(|| {
+                    let seen = total / 4;
+                    let rows = seen + vocab.div_ceil(32);
+                    total = ((rows + 2 * vocab) * 4).next_multiple_of(256);
+                    (seen, rows)
+                });
                 let cap = g.capture.map(|(_, n)| {
                     let o = total;
                     total += (2 * n * 4).next_multiple_of(256);
@@ -8355,6 +8481,7 @@ impl MetalBackend {
                     emb,
                     tok,
                     part,
+                    sampling,
                     logits: (byte(lv) / 4, vocab),
                     alt,
                     alt2,
@@ -12393,11 +12520,21 @@ impl MetalPlan<'_> {
 
 impl DecodePlan for MetalPlan<'_> {
     fn greedy(&self, slot: &mut Slot, g: crate::gpu::decode::Greedy) -> Option<usize> {
-        self.greedy_impl(slot, g, None)
+        self.chain_impl(slot, g, None, None)
     }
 
     fn greedy_capture(&self, slot: &mut Slot, g: crate::gpu::decode::Greedy, capture: &mut Vec<f32>) -> Option<usize> {
-        self.greedy_impl(slot, g, Some(capture))
+        self.chain_impl(slot, g, Some(capture), None)
+    }
+
+    fn sampled(
+        &self,
+        slot: &mut Slot,
+        g: crate::gpu::decode::Greedy,
+        samp: &crate::sampler::DeviceSampling,
+        draw: &mut dyn FnMut(usize) -> f32,
+    ) -> Option<usize> {
+        self.chain_impl(slot, g, None, Some((samp, draw)))
     }
 
     fn step_rows(&self, rows: &mut [crate::gpu::decode::Row], hidden: &mut [f32], logits: Option<&mut [f32]>) -> bool {
@@ -12879,18 +13016,23 @@ impl MetalPlan<'_> {
 }
 
 impl MetalPlan<'_> {
-    /// [`DecodePlan::greedy`]. Pass k (at position `pos + k`) starts with the input rows of the
-    /// token in slot (k + 1) % 2 (`dec_embed`; `first` for pass 0) and ends with the argmax of
-    /// its logits into slot k % 2 (`dec_amax_part` / `dec_amax_fin`), in two command buffers as a
-    /// step (the first small, so the GPU starts while the rest is encoded). Pass k + 1 is queued
-    /// before the host reads pass k's token, after which it appends pass k's keys and values to
-    /// the host caches (the device copies hold them already) and asks `on`. The recurrent states
-    /// alternate between the host's copy (read by even passes) and the plan's second one (read by
-    /// odd passes), so that a pass queued past a stop leaves the kept passes' states untouched;
-    /// they end in the host's copy.
-    fn greedy_impl(&self, slot: &mut Slot, g: crate::gpu::decode::Greedy, mut capture: Option<&mut Vec<f32>>) -> Option<usize> {
+    /// One or two passes in flight. Pass k embeds the previous token (initially
+    /// `first`) and writes its own choice into slot k % 2. The host reads that
+    /// slot and commits the pass's KV rows while pass k + 1 runs. Three copies of
+    /// recurrent states keep the committed state intact through a discarded pass.
+    fn chain_impl(
+        &self,
+        slot: &mut Slot,
+        g: crate::gpu::decode::Greedy,
+        mut capture: Option<&mut Vec<f32>>,
+        samp: Option<(&crate::sampler::DeviceSampling, &mut dyn FnMut(usize) -> f32)>,
+    ) -> Option<usize> {
         use crate::generate::Chain;
         let ch = self.chain.as_ref()?;
+        let (sample, mut draw) = match samp {
+            Some((ds, draw)) => (Some(ChainSample::new(self.be, ch, ds)?), Some(draw)),
+            None => (None, None),
+        };
         // Captured values: the plan's capture rows, copied at the end of each pass to the
         // pass's copy (`ChainDev::cap`).
         let cap = match (&capture, ch.cap, self.capture) {
@@ -12951,7 +13093,14 @@ impl MetalPlan<'_> {
         let retain: Msg0 = be.o.msg_send();
         let s_retain = be.o.sel(c"retain");
         let (vocab, lx) = (ch.logits.1, ch.logits.0);
-        let submit = |k: usize, kvb: &[KvB]| -> Vec<Id> {
+        if let Some(s) = sample {
+            // SAFETY: the plan is locked and no pass has been submitted yet.
+            unsafe { s.reset_seen(base, vocab, s.ds) };
+        }
+        // A cut may need the host's choice after the next pass has already
+        // marked two more tokens seen. Keep only the committed history for replay.
+        let mut seen = sample.filter(|s| s.pick.cut.is_some() && s.ds.penalized()).map(|s| s.ds.clone());
+        let submit = |k: usize, kvb: &[KvB], host: bool| -> Vec<Id> {
             let pos = pos0 + k;
             let cs = rope_cs(pos);
             // Pass k reads copy k % 3 of the recurrent states and writes the next.
@@ -12996,15 +13145,19 @@ impl MetalPlan<'_> {
                             e.bytes(&(n as u32), 2);
                             e.dispatch_flat(n, 1, 256);
                         }
-                        e.pipe(ch.amax_part);
-                        e.buf(arena, 0, 0);
-                        e.bytes(&ap, 1);
-                        e.dispatch((vocab.div_ceil(1024), 1), e.fit_pow2(256, 32));
-                        e.barrier();
-                        e.pipe(ch.amax_fin);
-                        e.buf(arena, 0, 0);
-                        e.bytes(&ap, 1);
-                        e.dispatch((1, 1), e.fit(1024, 32));
+                        if let Some(s) = sample {
+                            s.encode(&e, arena, ch, k, host);
+                        } else {
+                            e.pipe(ch.amax_part);
+                            e.buf(arena, 0, 0);
+                            e.bytes(&ap, 1);
+                            e.dispatch((vocab.div_ceil(1024), 1), e.fit_pow2(256, 32));
+                            e.barrier();
+                            e.pipe(ch.amax_fin);
+                            e.buf(arena, 0, 0);
+                            e.bytes(&ap, 1);
+                            e.dispatch((1, 1), e.fit(1024, 32));
+                        }
                     }
                     (f.void)(enc, f.s_end);
                     (f.void)(cb, f.s_commit);
@@ -13034,7 +13187,7 @@ impl MetalPlan<'_> {
         type Queue = std::collections::VecDeque<(usize, Vec<Id>)>;
         // Queues pass k, growing the device KV copies first if they are full (the passes in
         // flight finish first: the copy takes the rows they wrote).
-        let push = |q: &mut Queue, k: usize, ms: &mut MetalSlot, kvb: &mut Vec<KvB>, ok: &mut bool| {
+        let mut push = |q: &mut Queue, k: usize, ms: &mut MetalSlot, kvb: &mut Vec<KvB>, ok: &mut bool, host: bool| {
             let need = pos0 + k + 1;
             // (A ring's rows of positions before `need - ring` are written over.)
             for m in ms.kv.iter_mut() {
@@ -13051,12 +13204,26 @@ impl MetalPlan<'_> {
                 }
                 *kvb = ms.kv.iter().map(KvMirror::kvb).collect();
             }
-            q.push_back((k, submit(k, kvb)));
+            if let (Some(s), Some(draw)) = (sample, &mut draw)
+                && s.pick.inv_t > 0.0
+            {
+                // SAFETY: pass k - 2 is complete before this slot is reused.
+                unsafe { *(base as *mut f32).add(s.pick.uni + k % 2) = draw(k) };
+            }
+            q.push_back((k, submit(k, kvb, host)));
         };
         let mut q: Queue = Queue::new();
         let (mut sub, mut kept, mut stopped, mut last, mut ok) = (0usize, 0usize, false, false, true);
-        while sub < max.min(2) {
-            push(&mut q, sub, ms, &mut kvb, &mut ok);
+        let (mut ahead_at, mut retry_at, mut host_draws, mut replayed) = (0, 0, 0, 0);
+        // An unbounded nucleus may put thousands of candidates in the
+        // first draw. Learn whether it fits before queuing a second pass.
+        let probe = sample.is_some_and(|s| {
+            s.pick
+                .cut
+                .is_some_and(|(k, top_p, min_p)| (k == 0 || k as usize >= vocab) && top_p < 1.0 && min_p == 0.0)
+        });
+        while sub < max.min(if probe { 1 } else { 2 }) {
+            push(&mut q, sub, ms, &mut kvb, &mut ok, false);
             sub += 1;
         }
         let mut gpu_us: Vec<f64> = Vec::new();
@@ -13088,13 +13255,57 @@ impl MetalPlan<'_> {
                 let src = unsafe { std::slice::from_raw_parts(base.add(c + (k % 2) * n * 4) as *const f32, n) };
                 out.extend_from_slice(src);
             }
-            // SAFETY: pass k has completed; pass k + 1 writes the other slot.
-            match on(pass_chose(unsafe { *slot_ptr(k) }, self.logits.map_or(0, |l| l.1))) {
-                Chain::Go if !last && sub < max => {
-                    push(&mut q, sub, ms, &mut kvb, &mut ok);
-                    sub += 1;
+            // SAFETY: pass k has completed. Pass k + 1 writes the other slot.
+            let guessed = unsafe { *slot_ptr(k) };
+            let fallback = sample.and_then(|s| unsafe { s.fallback(base, vocab, k, k < retry_at) });
+            host_draws += usize::from(fallback.is_some());
+            let chosen = fallback.unwrap_or(guessed);
+            let action = on(pass_chose(chosen, vocab));
+            if let Some(ds) = &mut seen {
+                ds.observe(chosen);
+            }
+            if (k < retry_at || chosen != guessed) && action != Chain::Stop && !last && k + 1 < max {
+                // The cut exceeded the on-device candidate capacity. Replay
+                // an already queued pass with the same uniform, then hold
+                // off on queuing ahead for eight draws. Another miss in
+                // that interval means a broad distribution. Skip the sort
+                // for the next few draws, keeping the penalty on Metal.
+                if k >= retry_at {
+                    if k < ahead_at && q.is_empty() {
+                        retry_at = k + 8;
+                    }
+                    ahead_at = k + 8;
                 }
-                Chain::Go => {}
+                let next = if let Some((next, cbs)) = q.pop_front() {
+                    ok &= wait(&cbs);
+                    release(cbs);
+                    if !ok {
+                        break;
+                    }
+                    Some(next)
+                } else {
+                    None
+                };
+                // SAFETY: no passes are in flight. The next pass reads this
+                // slot and its input state is still the output of pass k.
+                unsafe {
+                    *slot_ptr(k) = chosen;
+                    if let (Some(s), Some(ds)) = (sample, &seen) {
+                        s.reset_seen(base, vocab, ds);
+                    }
+                }
+                if let Some(next) = next {
+                    q.push_back((next, submit(next, &kvb, false)));
+                    replayed += 1;
+                }
+            }
+            match action {
+                Chain::Go => {
+                    while !last && sub < max && q.len() < 1 + usize::from(k >= ahead_at) {
+                        push(&mut q, sub, ms, &mut kvb, &mut ok, sub < retry_at);
+                        sub += 1;
+                    }
+                }
                 Chain::Last => last = true,
                 Chain::Stop => stopped = true,
             }
@@ -13137,6 +13348,9 @@ impl MetalPlan<'_> {
             }
         }
         if !gpu_us.is_empty() {
+            if sample.is_some() {
+                eprintln!("[metal chain sampling: {host_draws} host draws, {replayed} replays]");
+            }
             gpu_us.sort_by(f64::total_cmp);
             eprintln!(
                 "[metal chain: {} passes, gpu us per pass: min {:.0}, median {:.0}, p90 {:.0}]",

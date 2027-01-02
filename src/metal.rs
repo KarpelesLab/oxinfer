@@ -86,6 +86,20 @@ const TILE: usize = 64; // out rows and tokens per threadgroup
 const MIN_T: usize = 16; // smaller token counts stay on the CPU
 const MIN_FLOPS: f64 = 3e8; // ~0.15 ms submission cost vs ~1 TFLOP/s on the CPU
 
+/// Whether the active GPU supports both filtered and whole-vocabulary draws
+/// in ordinary decode chains. Smaller threadgroups use host sampling.
+#[doc(hidden)]
+pub fn chain_draws_supported() -> bool {
+    crate::gpu::active()
+        .and_then(|b| b.as_any())
+        .and_then(|a| a.downcast_ref::<MetalBackend>())
+        .is_some_and(|be| {
+            [("ink_softcap", 256), ("ink_samp", 1024), ("ink_fsamp", 1024)]
+                .into_iter()
+                .all(|(name, n)| be.named_pipeline(name).is_some_and(|p| be.max_threads(p) >= n))
+        })
+}
+
 const SHADER_SRC: &str = r#"
 #include <metal_stdlib>
 // The SIMD-groups and threads of the threadgroups that the kernels dispatched with 256

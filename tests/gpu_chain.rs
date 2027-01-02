@@ -175,7 +175,7 @@ fn tiny_gemma() -> PathBuf {
 }
 
 /// A random Qwen3.5 (three Gated DeltaNet layers, then a gated full-attention layer).
-fn tiny_qwen35() -> PathBuf {
+fn tiny_qwen35(vocab: usize) -> PathBuf {
     let (nl, heads, kv, hd, inter) = (4usize, 2usize, 1usize, 128usize, 512usize);
     let (nk, nv, dk, dv, kc) = (2usize, 2usize, 128usize, 128usize, 4usize);
     let types = ["linear_attention", "linear_attention", "linear_attention", "full_attention"];
@@ -183,7 +183,7 @@ fn tiny_qwen35() -> PathBuf {
         "qwen35",
         serde_json::json!({
             "model_type": "qwen3_5_text", "hidden_size": H, "intermediate_size": inter, "num_hidden_layers": nl,
-            "num_attention_heads": heads, "num_key_value_heads": kv, "head_dim": hd, "vocab_size": VOCAB,
+            "num_attention_heads": heads, "num_key_value_heads": kv, "head_dim": hd, "vocab_size": vocab,
             "rms_norm_eps": 1e-6, "layer_types": types, "full_attention_interval": 4, "attn_output_gate": true,
             "linear_conv_kernel_dim": kc, "linear_key_head_dim": dk, "linear_value_head_dim": dv,
             "linear_num_key_heads": nk, "linear_num_value_heads": nv, "tie_word_embeddings": true,
@@ -192,7 +192,7 @@ fn tiny_qwen35() -> PathBuf {
     );
     let mut s = 7u64;
     let si = 2.0 / (H as f32).sqrt();
-    let mut t: Tensors = vec![("model.embed_tokens.weight".into(), vec![VOCAB, H], rnd(&mut s, VOCAB * H, 0.05))];
+    let mut t: Tensors = vec![("model.embed_tokens.weight".into(), vec![vocab, H], rnd(&mut s, vocab * H, 0.05))];
     // Zero-centred norms (1 + w).
     norm(&mut s, &mut t, "model.norm.weight".into(), H, 0.0);
     let conv_dim = 2 * nk * dk + nv * dv;
@@ -335,12 +335,109 @@ fn chained_greedy_matches_host_steps() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 
-    let dir = tiny_qwen35();
+    let dir = tiny_qwen35(VOCAB);
     let files = ModelFiles::open(&dir, true).unwrap();
     let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
     let model = oxinfer::qwen::QwenModel::load(cfg, &files, Quant::Bf16).unwrap();
     check("qwen3.5", &model, 40);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The sampler's actual draws (including its state after the chain) and the
+/// first ordinary step after it. Qwen's larger test vocabulary deliberately
+/// overflows the device's 2048 candidates at high temperature, forcing replay
+/// of the speculative pass and its recurrent state.
+#[cfg(feature = "gpu")]
+fn check_sampled<M: TextLm>(model: &M)
+where
+    M::Sess: Clone,
+{
+    use oxinfer::sampler::Sampler;
+    let prompt = [11u32, 47, 59, 97, 287, 11];
+    let mut base = model.new_session();
+    let logits = model.forward(&mut base, &prompt);
+    for (temp, k, p, min, penalty) in [
+        (0.0, 0, 1.0, 0.0, 1.4),
+        (0.7, 0, 1.0, 0.0, 1.0),
+        (0.9, 0, 1.0, 0.0, 1.2),
+        (0.9, 40, 0.95, 0.02, 1.3),
+        (1.0, 0, 0.8, 0.0, 1.0),
+        (10.0, 3072, 0.95, 0.0, 1.2),
+        (10.0, 0, 0.99, 0.0, 1.2),
+    ] {
+        let make = || {
+            let mut s = Sampler::new(temp, k, p, 123).with_min_p(min).with_repetition_penalty(penalty);
+            s.observe(&prompt);
+            s
+        };
+        let mut host = base.clone();
+        let mut reference = make();
+        let first = reference.sample(&logits);
+        let mut tokens = vec![first];
+        let mut after = Vec::new();
+        let n = 16;
+        for i in 0..=n {
+            let l = model.forward(&mut host, &[tokens[i]]);
+            after.push((bits(&l), reference.state(), reference.seen_words().to_vec()));
+            tokens.push(reference.sample(&l));
+        }
+        for (at, action, want) in [(n, Chain::Go, n), (7, Chain::Last, 8), (6, Chain::Stop, 6), (1, Chain::Stop, 1)] {
+            let mut sess = base.clone();
+            let mut ds = make();
+            assert_eq!(ds.sample(&logits), first);
+            let mut got = Vec::new();
+            let taken = std::cell::Cell::new(0);
+            let mut on = |id| {
+                got.push(id);
+                taken.set(got.len());
+                if got.len() == at { action } else { Chain::Go }
+            };
+            let kept = oxinfer::generate::decode_chain(model, &mut sess, &mut ds, first, n, &mut on, &|| taken.get());
+            let case = format!("temp {temp}, k {k}, p {p}, {action:?} at {at}");
+            // Last drains an already queued pass. A recent overflow can
+            // have delayed its submission until after the host draw.
+            let want = if action == Chain::Last && kept == Some(at) { at } else { want };
+            assert_eq!(kept, Some(want), "{case}: passes kept");
+            assert_eq!(got[..], tokens[1..=want], "{case}: draws");
+            assert_eq!(model.session_len(&sess), prompt.len() + want, "{case}: position");
+            assert_eq!(ds.state(), after[want].1, "{case}: generator");
+            assert_eq!(ds.seen_words(), after[want].2, "{case}: repetition penalty");
+            assert_eq!(
+                bits(&model.forward(&mut sess, &[got[want - 1]])),
+                after[want].0,
+                "{case}: continuation"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn chained_sampling_matches_host_steps() {
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+    let plat = oxinfer::platform::detect();
+    let Ok(Some(_)) = oxinfer::gpu::init(&plat, oxinfer::platform::DevicePref::Auto) else {
+        return;
+    };
+    if !oxinfer::metal::chain_draws_supported() || !oxinfer::sampler::device_sampling_enabled() {
+        eprintln!("device sampling unavailable");
+        return;
+    }
+    oxinfer::gpu::set_decode_chain(Some(true));
+    for (dir, quant) in [(tiny_llama(), Quant::Q4), (tiny_qwen35(4100), Quant::Bf16)] {
+        let files = ModelFiles::open(&dir, true).unwrap();
+        let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
+        let model = oxinfer::qwen::QwenModel::load(cfg, &files, quant).unwrap();
+        check_sampled(&model);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    let dir = tiny_gemma();
+    let files = ModelFiles::open(&dir, true).unwrap();
+    let cfg = oxinfer::config::TextConfig::load(&dir).unwrap();
+    let model = oxinfer::model::Model::load(cfg, &files, Quant::Q8).unwrap();
+    check_sampled(&model);
+    std::fs::remove_dir_all(&dir).unwrap();
+    oxinfer::gpu::set_decode_chain(None);
 }
 
 /// Qwen3.5 prompt checkpoints on the device: a session goes back to a checkpoint after a reply
@@ -687,7 +784,7 @@ fn batched_rows_match_one_token_steps() {
     std::fs::remove_dir_all(&dir).unwrap();
 
     // Gated DeltaNet layers: each row on its own recurrent states.
-    let dir = tiny_qwen35();
+    let dir = tiny_qwen35(VOCAB);
     let files = ModelFiles::open(&dir, true).unwrap();
     for quant in [Quant::Bf16, Quant::Q8, Quant::Q4] {
         let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();

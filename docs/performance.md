@@ -4849,10 +4849,10 @@ grow as in a step (the passes in flight finish first, and the copy keeps the row
   -inf, NaNs never win, 0 when nothing does.
 - Where it runs: plain greedy replies (`generate::decode`) and the rounds of prompt lookup without
   a draft worth verifying (`lookup.rs` already took `decode_greedy`: when a draft appears, the
-  queued pass still runs and its token starts the verification round). Not with sampling, a
-  repetition penalty, a grammar or log probabilities (the sampler is not `plain_greedy`), with
-  interventions, captures, explicit M-RoPE positions or deepstack inputs, streamed weights,
-  Qwen4-Exp or `OXINFER_GPU_DECODE_CHECK` (CUDA plans chain too since December 21:
+  queued pass still runs and its token starts the verification round). For sampling and repetition
+  penalties, see [Metal sampled decoding](#metal-sampled-decoding-january-2027). A grammar,
+  log probabilities, interventions, captures, explicit M-RoPE positions or deepstack inputs, streamed weights,
+  Qwen4-Exp or `OXINFER_GPU_DECODE_CHECK` keep the ordinary host loop (CUDA plans chain too since December 21:
   [RTX 5080, CUDA: greedy chains](#rtx-5080-cuda-greedy-chains-december-21)).
 - Off switch: `--gpu-chain off`, engine / server / C API key `gpu_chain=0`,
   `oxinfer::gpu::set_decode_chain(Some(false))`, or `OXINFER_GPU_CHAIN=0` (it turns off
@@ -4901,11 +4901,8 @@ and Qwen3.5-0.8B (with and without prompt lookup).
 
 **Kept as it was / not done:**
 
-- **Sampling stays on the host.** The host's sampler sorts the top-k candidates with an unstable
-  sort (the order of equal logits is the sort's), takes `exp` from the platform's libm and sums
-  in its own order; a GPU sampler drawing from the same xorshift stream would part from it on
-  ties and in the last bits of the probabilities, so a sampled reply would differ from the
-  host's. Only greedy decoding chains.
+- The original chain handled plain greedy decoding only.
+  [Metal sampled decoding](#metal-sampled-decoding-january-2027) extends it to sampling and repetition penalties.
 - **DSpark's plain rounds** on Qwen3 / Gemma do not chain: they need the draft's features of
   every pass, which the one-token plan does not capture (Inkling's passes copy them into the
   token slot's capture rows). They cost a plain step as before.
@@ -4913,6 +4910,70 @@ and Qwen3.5-0.8B (with and without prompt lookup).
   [RTX 5080, CUDA: greedy chains](#rtx-5080-cuda-greedy-chains-december-21).
 - Three passes in flight: not tried; with one pass queued the GPU never waits on the host (the
   host's work per token, the KV rows and the callback, is far below a pass).
+
+#### Metal sampled decoding (January 2027)
+
+A Metal decode plan that can choose its next token on the GPU can now
+also run temperature, top-k, top-p and min-p draws and apply a repetition
+penalty. This includes eligible Qwen3, Qwen3.5, Llama, Gemma, MiniCPM5 and
+Unlimited SVG plans. Qwen4-Exp still gathers n-gram embeddings on the host.
+A grammar, log probabilities, an unsupported embedding table or a vocabulary
+above 262,144 tokens keeps the host sampler. Temperature draws need a device
+that can run the final kernel with 1,024 threads per threadgroup.
+
+The GPU takes a uniform from the host generator for each queued pass.
+Inkling-2 and ordinary plans share the draw kernels in
+`src/metal_sampling.metal`. A filtered draw first examines maxima from
+blocks of 256 logits. For top-k, k blocks with higher maxima rule out a
+block completely. For unrestricted top-p the weights of just those maxima
+give a lower bound on the cumulative mass. The histogram includes the
+entire boundary bin. The sort orders equal logits by token ID.
+
+If the candidates exceed 2,048, the host draws from the same penalized
+logits and uniform. Ordinary plans keep two rows of logits for this,
+along with the repetition bit set, up to about 2 MiB. A different host
+choice discards the queued pass and replays it with the right token.
+For top-p alone it checks the first draw before queuing ahead.
+After a miss the decoder waits eight steps before queuing ahead again.
+On a second miss in that interval it also skips the sort for the next
+seven steps. `OXINFER_METAL_TRACE=1` reports host draws and replays.
+
+`OXINFER_DEVICE_SAMPLING=0` keeps sampled draws on the host. The device
+can pick a different token for the same seed at a probability boundary
+because sums round differently. The test over 2,160 filtered draws on
+synthetic logits found one such difference and 528 host fallbacks.
+`tests/gpu_chain.rs` compares the sampled IDs, generator state, repetition
+history and subsequent logits with one-token host steps, including after
+a stop and after overflowing the sort on a recurrent Qwen3.5 model.
+
+The table gives median decode tokens/s on an M3 Ultra with 96 GiB of
+unified memory, macOS 27.2.1 and the optimized `ci` profile. Each of five
+pairs ran with chains off then on. All five pairs produced matching token
+hashes on each file. To reproduce, use the benchmark corpus with
+
+```sh
+cargo run --profile ci --all-features --example parity_bench -- MODEL \
+    device=metal lookup=0 draft=none mtp=0 pp= depth=128 tg=128 reps=5 \
+    chain_ab=1 hash=1 temperature=0.7 top_k=40 top_p=0.95 \
+    repetition_penalty=1.05 seed=19682
+```
+
+| Model | Chain off | Chain on |
+|---|---:|---:|
+| Llama 3.2 1B Instruct Q4_K_M | 405.4 | 460.7 |
+| Qwen3 8B Q4_K_M | 109.1 | 113.1 |
+| Qwen3.5 9B Q4_K_M | 105.0 | 109.1 |
+| Qwen3 30B A3B Q4_K_M | 151.9 | 160.6 |
+| Gemma 4 26B A4B Q4_0 | 140.0 | 148.1 |
+| MiniCPM5 15B A2.5B Q4_K_M | 189.5 | 201.6 |
+| Inkling-2 Mini AD-Q4_K | 91.3 | 94.1 |
+
+With no top-k, temperature 1 and top-p 0.95, Llama rose from 403.9 to
+470.6 and Qwen3.5 from 101.9 to 105.4. Broad distributions can still
+favor the host. At temperature 1.4 and top-p 0.99 the same files went
+from 247.9 to 247.2 and from 76.4 to 76.1. Both pairs of settings gave
+matching hashes. Inkling already supported sampled chains before this
+round, so its row compares chain settings on this build.
 
 #### Long contexts (November 2026)
 

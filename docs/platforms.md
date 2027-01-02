@@ -1259,7 +1259,7 @@ or 96, 411 on 128, 162 on 256, 4 on 512 (`dec_gdn_rule`, `dec_gdn_rule_t`,
 `dec_qk_rope_t`, `dec_topk`) and 22 on 1024 (the argmax over the vocabulary and the
 embeddings' norms of the decode plans, of DeepSeek V4.1 and of Inkling-2: `mk_argmax`,
 `dec_amax_fin`, nine `d41_*`, `ink_amax`, `ink_embed_bf`, `ink_mix5`, `idr_argmax`;
-`dec_loop_blend`, `dec_ple_gate`, `dec_qsa_topk`; Inkling-2's draws `ink_samp` and
+`dec_loop_blend`, `dec_ple_gate`, `dec_qsa_topk`; the shared Metal draws `ink_samp` and
 `ink_fsamp`). Some of these counts go by the model (a row's length, a head's width): a
 released Qwen4 has `dec_rms_norm` and `dec_hc_post_norm` on 256, the tiny models on 32.
 

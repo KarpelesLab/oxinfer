@@ -791,17 +791,19 @@ resident on the device:
   the penalized logits. A cut draw is ranked as the host ranks it (`sampler::cut_candidates`:
   decreasing logit, then increasing token id; top-k, then top-p over the top-k set's weight, then
   min-p against the most likely token; the draw in rank order) without sorting the vocabulary:
-  one threadgroup (`ink_fsamp`) counts the tokens by quarter nats below the largest logit (and
-  sums their weights in fixed point, so that the result does not depend on the order of the
-  atomics), up to the first bin by which every cut is decided, gathers the tokens of those bins
+  `ink_fsamp` uses the maxima of 256-logit blocks to rule out entire blocks
+  before reading their rows. It counts candidates in bins of a quarter nat
+  below the maximum, using fixed-point weights where the cut needs them.
+  It gathers the tokens through the first bin that decides the cut
   (at most 2048), sorts them (bitonic, in threadgroup memory), weighs them and cuts and draws
   as the host does. When more tokens than that are candidates (top-p alone on a flat
   distribution), the device sets a flag and the host chooses that token from the pass's capped
   logits with the same uniform; when it is not the device's guess (the largest logit), the pass
-  queued after it is undone and the chain goes on from the host's token. The same seed gives
-  the same tokens with `OXINFER_GPU_CHAIN=0` (`tests/gpu_chain.rs`, with every cut draw also
-  left to the host; `metal::inkling::samp_tests` compares the kernel with the host on 200k-token
-  vocabularies).
+  queued after it is undone and the chain goes on from the host's token.
+  The same seed gave matching tokens in `tests/gpu_chain.rs`, including with
+  forced host draws. Rounding near a probability boundary can still change
+  a token. See [Metal sampled decoding](performance.md#metal-sampled-decoding-january-2027)
+  for the shared kernels and the 200k-token vocabulary test.
 - **KV caches** in f32, f16 or q8 rows (`--kv-cache`; f16 by default on Metal, `auto`, and
   f32 for the sessions made once a device was taken out of use, so that the model then
   computes what a load on the CPU computes, bit for bit:

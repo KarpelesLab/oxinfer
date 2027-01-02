@@ -363,9 +363,11 @@ mod tests {
     /// Neither its token nor its K/V may affect a subsequent ordinary step.
     fn check_chains(m: &OcrModel, image: &[f32]) {
         use crate::generate::{Chain, TextLm};
-        let cuda = crate::gpu::active().is_some_and(|b| b.name().starts_with("cuda"));
+        let draws = crate::gpu::active().is_some_and(|b| b.name().starts_with("cuda"));
+        #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+        let draws = draws || crate::metal::chain_draws_supported();
         for sample in [false, true] {
-            if sample && !cuda {
+            if sample && !draws {
                 continue;
             }
             let mut trial = m.new_session();

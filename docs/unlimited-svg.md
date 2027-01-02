@@ -191,9 +191,11 @@ the CPU. Set `OXINFER_SAM_ATTN_GPU=0` to run the global blocks on the CPU too.
 When the backend can run the entire decoder, the default path now groups the
 prompt into chunks of up to 1,152 tokens and runs each reply step on the GPU.
 This includes attention, expert routing, the shared and routed experts and the
-output projection. Metal and CUDA can choose greedy tokens and look up the next
-embedding on the device. CUDA can also do this for compatible sampling settings.
-On Metal, sampling uses host logits, as do repetition filters that need them.
+output projection. Metal and CUDA can choose the next token and look up its
+embedding on the device. This works for greedy decoding, temperature sampling,
+top-k, top-p, min-p and repetition penalties. Metal draws need a GPU that can
+run the sampler with 1,024 threads per threadgroup. A grammar or a request for
+log probabilities keeps the sampler on the host.
 The host keeps a copy of the KV cache, so an unsupported operation can fall
 back to the layer-by-layer path.
 
@@ -201,6 +203,9 @@ back to the layer-by-layer path.
   1,152 set the chunk size.
 - `OXINFER_PREFILL_GPU=0` disables the whole prompt plan.
 - `OXINFER_GPU_CHAIN=0` moves token selection back to the host.
+- `OXINFER_DEVICE_SAMPLING=0` keeps plain greedy decoding on the GPU and
+  moves sampled draws to the host. The same seed can give different tokens
+  near a probability boundary because of rounding.
 - `OXINFER_GPU_DECODE=0` disables both whole-step and whole-prompt plans.
   Individual operations can still use the GPU.
 
