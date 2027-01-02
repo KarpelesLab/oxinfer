@@ -3363,7 +3363,7 @@ pub struct MetalBackend {
     mma: Option<Mma>,
     narrow_gguf: bool,
     narrow_native: bool,
-    warm_gguf: bool,
+    simd_ultra: bool,
     #[cfg_attr(not(test), allow(dead_code))]
     mma_error: Option<String>,
     /// Keeps MoE expert weights resident (see `new`).
@@ -3788,7 +3788,7 @@ impl MetalBackend {
             mma,
             narrow_gguf: narrow("OXINFER_METAL_GGUF_TILES"),
             narrow_native: narrow("OXINFER_METAL_NATIVE_TILES") && gpu_class() == GpuClass::M3,
-            warm_gguf: !units && gpu_class() == GpuClass::M3 && gpu_name.ends_with(" Ultra"),
+            simd_ultra: !units && gpu_class() == GpuClass::M3 && gpu_name.ends_with(" Ultra"),
             mma_error,
             staging: Mutex::new(Staging {
                 x: std::ptr::null_mut(),
@@ -5474,7 +5474,7 @@ impl Backend for MetalBackend {
 
     fn prepare_gguf(&self, kinds: &mut dyn Iterator<Item = u32>) {
         let configured = std::env::var("OXINFER_METAL_PRECOMPILE").ok();
-        let automatic = self.warm_gguf && configured.is_none();
+        let automatic = self.simd_ultra && configured.is_none();
         let requested = if automatic {
             8
         } else {

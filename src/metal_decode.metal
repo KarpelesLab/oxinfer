@@ -517,20 +517,17 @@ inline float2 kscale(device const uchar* s, uint j) {
     if (j < 4) return float2(float(s[j] & 63), float(s[j + 4] & 63));
     return float2(float((s[j + 4] & 15) | ((s[j - 4] >> 6) << 4)), float((s[j + 4] >> 4) | ((s[j] >> 6) << 4)));
 }
-// Both sub-blocks of a chunk (2g, 2g + 1) from the 12 scale bytes read as three words, without
-// branches: (scale, min) of sub-block 2g in .xy, of 2g + 1 in .zw.
+// Read only the two bytes for this pair from each four-byte field.
+// Keep both scales and both minima in four byte lanes. In groups 2
+// and 3, combine the third field's nibbles with the first two fields'
+// top bits, then interleave as (scale0, min0, scale1, min1).
 inline float4 kscale2(device const uchar* s, uint g) {
-    device const uint* w = (device const uint*)s;
-    uint u0 = w[0], u1 = w[1], u2 = w[2];
-    uint i = (2 * g) & 3, sh0 = 8 * i, sh1 = sh0 + 8;
-    uint a0 = (u0 >> sh0) & 255, b0 = (u1 >> sh0) & 255, c0 = (u2 >> sh0) & 255;
-    uint a1 = (u0 >> sh1) & 255, b1 = (u1 >> sh1) & 255, c1 = (u2 >> sh1) & 255;
-    bool hi = g >= 2;
-    uint s0 = hi ? ((c0 & 15) | ((a0 >> 6) << 4)) : (a0 & 63);
-    uint m0 = hi ? ((c0 >> 4) | ((b0 >> 6) << 4)) : (b0 & 63);
-    uint s1 = hi ? ((c1 & 15) | ((a1 >> 6) << 4)) : (a1 & 63);
-    uint m1 = hi ? ((c1 >> 4) | ((b1 >> 6) << 4)) : (b1 & 63);
-    return float4(float(s0), float(m0), float(s1), float(m1));
+    device const ushort* w = (device const ushort*)s + (g & 1);
+    uint lo = as_type<uint>(ushort2(w[0], w[2]));
+    uint nibbles = w[4];
+    uint hi = (nibbles & 0x0f0fu) | ((nibbles & 0xf0f0u) << 12) | ((lo & 0xc0c0c0c0u) >> 2);
+    uint bytes = g < 2 ? (lo & 0x3f3f3f3fu) : hi;
+    return float4(as_type<uchar4>(bytes).xzyw);
 }
 // A Q4_K / Q5_K chunk's value from its sums: d (sc0 . lo + sc1 . hi) - m (mn0 sl + mn1 sh), the
 // multiply-adds written out (contraction off) as the compiler had fused them, so that the

@@ -210,6 +210,27 @@ when operands are in L1; a 12-token tile was tried and lost to register pressure
 prefill dequantizes to f32 and uses the same kernel, so prompt processing speed is independent
 of precision.
 
+## Metal Q4_K and Q5_K decoding on M3 Ultra
+
+The Metal kernels read the two scales and two minima for a chunk together
+from the packed bytes. For several 4096-wide Q4_K projections the M3 Ultra
+also runs a single row per threadgroup. Gate/up pairs and vocabulary heads
+keep their existing grouping.
+
+Greedy decode in tokens/s, GGUF Q4_K_M, `parity_bench` with
+`device=metal lookup=0 draft=none mtp=0 pp= depth=256 tg=128 reps=5 hash=1 logit_hash=1`.
+Each number averages the medians of two runs, with the build order reversed
+on the second pair. Tokens and prefill logit hashes matched throughout.
+
+| Model | Before | Packed scales and row selection |
+|---|---:|---:|
+| Qwen3.5-9B | 107.1 | 110.9 |
+| Qwen3-8B | 112.7 | 117.6 |
+| Qwen3-30B-A3B | 157.8 | 161.3 |
+| MiniCPM5-15B-A2.5B | 201.2 | 207.5 |
+| Llama-3.2-1B-Instruct | 446.2 | 455.5 |
+| Qwen4-35B-A3B (UD-Q4_K_M) | 107.8 | 108.6 |
+
 ## Concurrent requests (the server)
 
 `oxinfer serve` runs several requests on one chat model at once (`--parallel`, default 4; see

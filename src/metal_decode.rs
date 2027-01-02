@@ -3851,17 +3851,19 @@ pub(crate) fn mv_variant(fmt: MvFmt, n_in: usize) -> (usize, usize) {
 /// reductions), so this changes no bits (`decode_mv_rows_do_not_change_bits`); a lane loads
 /// each chunk of x once for its rows. Single matrices (not gate / up pairs, which read x for
 /// two rows already) of at least 4096 x 4096 split over four SIMD-groups, measured with
-/// `decode_mv_bench` on an M3 Ultra (GB/s, one row / the rows chosen): Q4_K 4096 x 12288
-/// 480 / 572, 12288 x 4096 488 / 581, 128256 x 4096 555 / 726 (4 rows); Q5_K 4096 x 12288
-/// 532 / 596; q4 4096 x 12288 384 / 523; Q4_0 and Q8_0 2-5% faster; IQ4_XS 4 rows from 48M
-/// weights (12288 x 4096 521 / 587); Q6_K, bf16 and F16 are fastest with one row.
+/// `decode_mv_bench` on an M3 Ultra. With packed scale loads Q4_K is faster at one
+/// row on the common 4096-wide projections (4096 x 4096: 18.8 → 16.9 us, 4096 x 12288:
+/// 44.9 → 42.0 us), but vocabulary heads still benefit from four. Earlier measurements
+/// of two rows vs one: q4 4096 x 12288 384 → 523 GB/s, Q4_0 and Q8_0 2-5% faster.
+/// IQ4_XS uses four rows from 48M weights (12288 x 4096 521 → 587 GB/s).
+/// Q6_K, bf16 and F16 are fastest with one row.
 /// For Q8_0 with a hidden size of 2048, two rows also help the vocabulary
 /// head and the larger projections (M3 Ultra, 248168 x 2048: 695 to 675 us,
 /// 8192 x 2048: 27.7 to 27.0 us). Keep a single row for smaller projections.
 /// MLX8 (M3 Ultra): two rows lift 12288 x 4096 from 732 to 746 GB/s and
 /// the head (65536 x 4096) from 777 to 787 GB/s.
 /// `OXINFER_MV_ROWS=0`: one row everywhere.
-pub(crate) fn mv_rows(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, pair: bool) -> Option<usize> {
+pub(crate) fn mv_rows(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, pair: bool, simd_ultra: bool) -> Option<usize> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("OXINFER_MV_ROWS").map_or(true, |v| v != "0"))
         || pair
@@ -3876,6 +3878,14 @@ pub(crate) fn mv_rows(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, pair: bo
         return Some(2);
     }
     if n_out < 4096 || n_in < 4096 {
+        return None;
+    }
+    if simd_ultra
+        && matches!(
+            (fmt, n_out, n_in),
+            (MvFmt::Gguf(Q4_K), 4096 | 8192 | 12288, 4096) | (MvFmt::Gguf(Q4_K), 4096, 12288)
+        )
+    {
         return None;
     }
     let head = n_out >= 32768;
@@ -6339,7 +6349,7 @@ impl MetalBackend {
                         return None;
                     }
                     let (nr, ks) = mv_variant(mw.fmt, n_in);
-                    let nr = mv_rows(mw.fmt, n_out, n_in, ks, mw2.is_some()).unwrap_or(nr);
+                    let nr = mv_rows(mw.fmt, n_out, n_in, ks, mw2.is_some(), self.simd_ultra).unwrap_or(nr);
                     let fv = if fast && n_in.is_multiple_of(32) && mode != MvMode::Relu2 {
                         self.fv_pipe(&mw, tt)
                     } else {
