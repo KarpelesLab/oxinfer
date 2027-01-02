@@ -2554,6 +2554,8 @@ pub struct CudaBackend {
     /// Multi-token Q4 products, symmetric and affine. The affine module
     /// also includes its int8 activation kernels.
     q4_sweeps: [std::sync::OnceLock<Option<usize>>; 2],
+    /// GB10 native BF16 projections. Loaded only by multi-token plans.
+    bf_sweep: std::sync::OnceLock<Option<usize>>,
     /// Some(true) compresses each eligible upload. Auto only acts when
     /// a model can avoid a split, before its plans are built.
     dfloat11: Option<bool>,
@@ -2759,6 +2761,7 @@ impl CudaBackend {
             ctx,
             decode_modules: Default::default(),
             q4_sweeps: Default::default(),
+            bf_sweep: Default::default(),
             dfloat11: dfloat11::setting(std::env::var("OXINFER_CUDA_DFLOAT11").ok().as_deref(), limit),
             dfloat11_kernel: Default::default(),
             integrated: integrated != 0,
@@ -3724,7 +3727,7 @@ impl CudaBackend {
             .unwrap_or_else(|| decode_src.to_string());
         // Discrete cards prefetch the one-token matvec rows into L2.
         let src = format!(
-            "#define DPREFETCH {}\n#define Q4A1_ROWS {}\n#define ATTN_WIDTH {hd}\n#define ATTN_KV {bits}\n#define Q4_SWEEP {sweep}\n{CUDA_COMMON}{decode_src}",
+            "#define DPREFETCH {}\n#define Q4A1_ROWS {}\n#define ATTN_WIDTH {hd}\n#define ATTN_KV {bits}\n#define DENSE_SWEEP {sweep}\n{CUDA_COMMON}{decode_src}",
             (!self.integrated) as u8,
             decode::q4a1_rows()
         );

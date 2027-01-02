@@ -275,7 +275,7 @@ impl QwenModel<'_> {
     /// Number of independent sessions in a wide exact plan. Both GB10
     /// and M3 take 16 for Qwen3.5 MoE with Gated DeltaNet and MiniCPM5
     /// with sigmoid routing. GB10 also has 32-session kernels for Qwen4
-    /// and for dense GGUFs whose gates mostly use tensor-core sweeps.
+    /// and for dense stacks whose gates mostly use tiled GGUF or BF16 products.
     fn gpu_rows_limit(&self, be: &dyn crate::gpu::Backend) -> usize {
         if self.stream.is_some() {
             return 8;
@@ -297,19 +297,21 @@ impl QwenModel<'_> {
         if self.cfg.num_experts.is_some() {
             return 8;
         }
-        let (mut wide, mut mma) = (0, 0);
+        let (mut wide, mut tiled) = (0, 0);
         for l in &self.layers {
-            if let Ffn::Dense(m) = &l.ffn
-                && let crate::model::Weight::Gguf(w) = &m.gate.w
-                && be.wide_ggml_rows(w.kind)
-            {
-                wide += 1;
-                if crate::gpu::ggml_mma32(w.kind, self.cfg.hidden_size) {
-                    mma += 1;
+            let Ffn::Dense(m) = &l.ffn else { continue };
+            match &m.gate.w {
+                crate::model::Weight::Gguf(w) if be.wide_ggml_rows(w.kind) => {
+                    wide += 1;
+                    if crate::gpu::ggml_mma32(w.kind, self.cfg.hidden_size) {
+                        tiled += 1;
+                    }
                 }
+                crate::model::Weight::Bf16(..) if self.cfg.hidden_size.is_multiple_of(256) => tiled += 1,
+                _ => {}
             }
         }
-        if mma > self.layers.len() / 2 {
+        if tiled > self.layers.len() / 2 {
             QWEN4_ROWS
         } else if wide > self.layers.len() / 2 {
             MULTI_TOKENS

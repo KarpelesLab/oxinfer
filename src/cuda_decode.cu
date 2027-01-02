@@ -191,12 +191,12 @@ __device__ __forceinline__ void dmv_out(float* y, float a, float b, unsigned int
     else *y += a * dsig(gate[0]);
 }
 
-// The large Q4 products have one module per weight layout. Keep the
-// constants available to both the common graph and the sweep bodies.
+// DENSE_SWEEP: 0 for common kernels, 1 for Q4, 2 for affine Q4,
+// 3 for GB10 BF16. These constants are common to all four modules.
 #define Q4A_PLANES 3
 #define DMVK_TILE 1024
 #define DMVK_NR 4
-#if !Q4_SWEEP
+#if !DENSE_SWEEP
 // One token: a warp takes NR consecutive rows, reading each x chunk once for all of them.
 #define DMV_NR 4
 template <int F>
@@ -354,20 +354,45 @@ extern "C" __global__ void dmvk_f32_t(DW w, DW w2, const float* x, unsigned int 
     dmvk<4>(w, w2, x + t0 * xs, xs, y + t0 * ys, ys, n_out, n_in, mode, gate + t0 * gs, gs, min(8u, t - (unsigned int)t0));
 }
 
-#if __CUDA_ARCH__ == 1210
-// GB10 float routers. A warp computes NR scores for each of NT tokens.
-// Keep the same groups of eight and the same order of sums as dmv<4>.
-// The small step uses four warps per block, the long prompt eight.
-template <int NR, int NT, int BW>
-__device__ __forceinline__ void droute(const float* w, const float* x, unsigned xs, float* y, unsigned ys,
-                                        unsigned no, unsigned ni, unsigned t) {
-    __shared__ float4 tile[2][NT][2][32];
+#endif // !DENSE_SWEEP
+
+#if __CUDA_ARCH__ == 1210 && (!DENSE_SWEEP || DENSE_SWEEP == 3)
+// GB10 native BF16 projections and float routers. Reduce up to 32
+// scores together. Keep the same order of additions as warp_sum by
+// exchanging the half the partner needs, one float at a time.
+template <int N>
+__device__ __forceinline__ float dmv_sum(float* z, unsigned lane) {
+#pragma unroll
+    for (int d = 16; d; d >>= 1) {
+#pragma unroll
+        for (int j = 0; j < d && j < N; j++) {
+            float u = z[j], v = N > d ? z[j + d] : u;
+            float send = (lane & d) ? u : v;
+            float keep = (lane & d) ? v : u;
+            z[j] = keep + __shfl_xor_sync(0xffffffffu, send, d);
+        }
+    }
+    return z[0];
+}
+
+// The same groups of eight values per lane and the same sum of
+// chunks as dmv<F>. Input widths are multiples of 256. Each warp
+// computes NR rows for NT tokens, including both matrices of a pair.
+template <int F, int NR, int NT, int BW, bool PAIR = false>
+__device__ __forceinline__ void dmv_tiled(DW w, const float* x, unsigned xs, float* y, unsigned ys, unsigned no, unsigned ni,
+                                           unsigned t, DW w2 = {}, unsigned mode = 0, const float* gate = nullptr, unsigned gs = 0) {
+    static_assert(CH<F>::N == 8 && (NT * NR == 8 || NT * NR == 16 || NT * NR % 32 == 0));
+    // At 32 tokens a single tile fills 32 KiB. Smaller groups
+    // load the next tile while the current one is consumed.
+    constexpr int NB = NT == 32 ? 1 : 2;
+    __shared__ float4 tile[NB][NT][2][32];
     unsigned lane = threadIdx.x & 31;
     unsigned row = (blockIdx.x * (BW / 32) + (threadIdx.x >> 5)) * NR;
     unsigned t0 = blockIdx.y * NT, nt = min((unsigned)NT, t - t0);
     x += (size_t)t0 * xs;
     y += (size_t)t0 * ys;
-    float a[NT * NR] = {};
+    float a[NT * NR] = {}, b[NT * NR] = {};
+    const bool aligned = ((((size_t)x) | ((size_t)xs * 4)) & 15) == 0;
     auto stage = [&](unsigned i) {
 #pragma unroll
         for (unsigned j = threadIdx.x; j < NT * 64; j += BW) {
@@ -375,64 +400,81 @@ __device__ __forceinline__ void droute(const float* w, const float* x, unsigned 
             // them consecutively. XOR the second half by four float4s
             // so eight lanes writing the tile use all 32 banks.
             unsigned tok = j / 64, col = j % 64, half = col & 1;
-            unsigned addr = (unsigned)__cvta_generic_to_shared(&tile[i & 1][tok][half][(col / 2) ^ (half * 4)]);
+            float4* dst = &tile[i % NB][tok][half][(col / 2) ^ (half * 4)];
             const float* src = x + (size_t)min(tok, nt - 1) * xs + i * 256 + col * 4;
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src) : "memory");
+            if (F == 4 || aligned) {
+                unsigned addr = (unsigned)__cvta_generic_to_shared(dst);
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src) : "memory");
+            } else {
+                *dst = make_float4(src[0], src[1], src[2], src[3]);
+            }
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
-    stage(0);
+    if (NB == 2) stage(0);
 #pragma unroll 1
     for (unsigned i = 0; i < ni / 256; i++) {
-        WC<4> wc[NR];
+        if (NB == 1) {
+            __syncthreads();
+            stage(i);
+        }
+        WC<F> wc[NR], wc2[NR];
 #pragma unroll
         for (int r = 0; r < NR; r++) {
-            const float4* src = (const float4*)(w + (size_t)min(row + r, no - 1) * ni + i * 256 + lane * 8);
-            wc[r].a = src[0];
-            wc[r].b = src[1];
+            wc[r].load(w, min(row + r, no - 1), i * 32 + lane, ni);
+            if (PAIR) wc2[r].load(w2, min(row + r, no - 1), i * 32 + lane, ni);
         }
         asm volatile("cp.async.wait_group 0;" ::: "memory");
-        // The next copy can reuse the tile all warps are done reading.
         __syncthreads();
-        if (i + 1 < ni / 256) stage(i + 1);
+        if (NB == 2 && i + 1 < ni / 256) stage(i + 1);
 #pragma unroll
         for (int j = 0; j < NT; j++) {
-            float4 u = tile[i & 1][j][0][lane], v = tile[i & 1][j][1][lane ^ 4];
+            float4 u = tile[i % NB][j][0][lane], v = tile[i % NB][j][1][lane ^ 4];
             float q[8] = {u.x, u.y, u.z, u.w, v.x, v.y, v.z, v.w};
 #pragma unroll
-            for (int r = 0; r < NR; r++) a[j * NR + r] = __fadd_rn(a[j * NR + r], wc[r].dot(q));
-        }
-    }
-    // Reduce up to 32 scores together. Exchange the half the
-    // partner needs, keeping warp_sum's XOR order for each score.
-#pragma unroll
-    for (int base = 0; base < NT * NR; base += 32) {
-        float* z = a + base;
-#pragma unroll
-        for (int d = 16; d; d >>= 1) {
-#pragma unroll
-            for (int j = 0; j < d; j++) {
-                float u = z[j], v = NT * NR > d ? z[j + d] : u;
-                float send = (lane & d) ? u : v;
-                float keep = (lane & d) ? v : u;
-                z[j] = keep + __shfl_xor_sync(0xffffffffu, send, d);
+            for (int r = 0; r < NR; r++) {
+                a[j * NR + r] = __fadd_rn(a[j * NR + r], wc[r].dot(q));
+                if (PAIR) b[j * NR + r] = __fadd_rn(b[j * NR + r], wc2[r].dot(q));
             }
         }
+    }
+#pragma unroll
+    for (int base = 0; base < NT * NR; base += 32) {
+        float av = dmv_sum<NT * NR>(a + base, lane);
+        float bv = PAIR ? dmv_sum<NT * NR>(b + base, lane) : 0.f;
         unsigned tok = (base + lane) / NR, r = row + lane % NR;
-        if (tok < nt && r < no) y[(size_t)tok * ys + r] = z[0];
+        if (tok < nt && r < no) {
+            float* dst = y + (size_t)tok * ys + r;
+            if constexpr (F == 4) *dst = av;
+            else dmv_out(dst, av, bv, mode, mode == 4 ? gate + (size_t)tok * gs : nullptr);
+        }
     }
 }
+
+#if !DENSE_SWEEP
 extern "C" __global__ void __launch_bounds__(256, 2) droute16(const float* w, const float* x, unsigned xs, float* y, unsigned ys,
                                                               unsigned no, unsigned ni, unsigned t) {
-    droute<4, 16, 256>(w, x, xs, y, ys, no, ni, t);
+    dmv_tiled<4, 4, 16, 256>({(const unsigned char*)w}, x, xs, y, ys, no, ni, t);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) droute8(const float* w, const float* x, unsigned xs, float* y, unsigned ys,
                                                              unsigned no, unsigned ni, unsigned t) {
-    droute<2, 8, 128>(w, x, xs, y, ys, no, ni, t);
+    dmv_tiled<4, 2, 8, 128>({(const unsigned char*)w}, x, xs, y, ys, no, ni, t);
 }
+#else
+#define DMVB(NAME, NT, NR, PAIR) \
+extern "C" __global__ void NAME(DW w, DW w2, const float* x, unsigned xs, float* y, unsigned ys, unsigned no, unsigned ni, \
+                                unsigned mode, const float* gate, unsigned gs, unsigned nt) { \
+    dmv_tiled<0, NR, NT, 256, PAIR>(w, x, xs, y, ys, no, ni, nt, w2, mode, gate, gs); \
+}
+DMVB(dmvk2_bf, 2, 4, false)   DMVB(dmvk2p_bf, 2, 4, true)
+DMVB(dmvk4_bf, 4, 4, false)   DMVB(dmvk4p_bf, 4, 4, true)
+DMVB(dmvk8_bf, 8, 4, false)   DMVB(dmvk8p_bf, 8, 4, true)
+DMVB(dmvk16_bf, 16, 4, false) DMVB(dmvk16p_bf, 16, 2, true)
+DMVB(dmvk32_bf, 32, 4, false) DMVB(dmvk32p_bf, 32, 2, true)
+#endif
 #endif
 
-#else
+#if DENSE_SWEEP == 1 || DENSE_SWEEP == 2
 // The Q4 formats over up to TM tokens (`dmvk<TM>_q4`, `dmvk<TM>_q4a`; `dmvk`'s blocks of 8
 // warps of 4 rows and its tiles of 1024 values of every token). A lane takes one block of 32
 // values per tile and row, the single-token kernel's blocks in its order. The tile keeps each
@@ -579,14 +621,14 @@ extern "C" __global__ void PRE##_##FMT(DW w, DW w2, const float* x, unsigned int
 extern "C" __global__ void PRE##p_##FMT(DW w, DW w2, const float* x, unsigned int xs, float* y, unsigned int ys, unsigned int n_out, \
                                         unsigned int n_in, unsigned int mode, const float* gate, unsigned int gs, unsigned int nt) { \
     dmvk_q4_body<AFF, TM, true>(w, w2, x, xs, y, ys, n_out, n_in, mode, gate, gs, nt); }
-#if Q4_SWEEP == 1
+#if DENSE_SWEEP == 1
 DMVK4(dmvk, q4, 0, 8) DMVK4(dmvk4, q4, 0, 4) DMVK4(dmvk2, q4, 0, 2)
 #else
 DMVK4(dmvk, q4a, 1, 8) DMVK4(dmvk4, q4a, 1, 4) DMVK4(dmvk2, q4a, 1, 2)
 #endif
 #endif
 
-#if !Q4_SWEEP
+#if !DENSE_SWEEP
 // t rows of n floats, `ss` floats apart, into consecutive rows (inputs kept for a replay).
 extern "C" __global__ void dcopy_rows(const float* src, unsigned int ss, float* dst, unsigned int n, unsigned int t) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
@@ -1031,7 +1073,7 @@ extern "C" __global__ void dnorm_q8a(const float* x, float* out, const float* w,
     o[i] = v;
     dq8a_round32(v, lane, xq + (size_t)blockIdx.y * p.n + 32 * b, xd + (size_t)blockIdx.y * nb + b, np, qs, ds);
 }
-#elif Q4_SWEEP == 2
+#elif DENSE_SWEEP == 2
 // One block of 32 of an affine Q4 row: its codes less 8 as int8 (four a word, in the values'
 // order), its scale and its group's offset term.
 struct WQ4A {
@@ -1201,7 +1243,7 @@ DMVQ3_Q4A(dmvq3_q4a, 1, Q4A1_ROWS) DMVQ3_Q4A(dmvq3t_q4a, 8, Q4AT_ROWS)
 #endif
 #endif
 
-#if !Q4_SWEEP
+#if !DENSE_SWEEP
 // ---- Attention inputs of the token: blocks nh query heads, then nkv key heads, then nkv value
 // heads, a thread per dimension. Keys and values go to the caches at sp[0] and to kout / vout.
 // ring: the cache is a ring of that many rows (position p at row p % ring), 0: a row per position.
@@ -5029,4 +5071,4 @@ DFATTN2(64)
 DFATTN2(128)
 #endif
 #endif
-#endif // !Q4_SWEEP
+#endif // !DENSE_SWEEP

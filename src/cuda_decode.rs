@@ -173,12 +173,30 @@ fn gemm_format(k: &super::GgKernels) -> bool {
     k.mvqt.is_null() || !mvqt_on() || *ALL.get_or_init(|| std::env::var("OXINFER_CUDA_MULTI_GEMM").is_ok_and(|v| v == "all"))
 }
 
-/// Which of [`COp::Mv`]'s multi-token kernels takes a launch of `nt` tokens (at most 8).
-fn mv_multi_class(nt: u32) -> usize {
-    match nt {
-        0..=2 => 0,
-        3..=4 => 1,
-        _ => 2,
+/// Native matvec kernels for a multi-token step. Both paths preserve
+/// the one-token products and reduction order.
+#[derive(Clone, Copy)]
+enum MvMulti {
+    Standard([F; 3]),
+    Bf16 { kernels: [F; 5], pair: bool },
+}
+
+impl MvMulti {
+    fn width(self) -> usize {
+        match self {
+            Self::Standard(_) => 8,
+            Self::Bf16 { .. } => 32,
+        }
+    }
+
+    /// Select the smallest tile that covers this group. For 16 or
+    /// 32 tokens the BF16 gate/up pairs take two rows per warp.
+    fn tile(self, nt: u32) -> (F, u32) {
+        let index = (nt.max(2).next_power_of_two().ilog2() - 1) as usize;
+        match self {
+            Self::Standard(kernels) => (kernels[index], 32),
+            Self::Bf16 { kernels, pair } => (kernels[index], if pair && nt > 8 { 16 } else { 32 }),
+        }
     }
 }
 
@@ -669,6 +687,73 @@ fn expert_down<const SLOTS: usize>(kinds: &[crate::ggml::GgmlType], planes: bool
         }
     }
     for addr in [q, d, selected, out] {
+        super::mem_free(&be.cu, addr);
+    }
+}
+
+/// Compare every native BF16 tile with individual steps. A gate
+/// has one value per token, output padding must stay untouched, and
+/// streamed weights can start eight bytes off a 16-byte boundary.
+#[test]
+fn gb10_bf16_tiles_match_steps() {
+    let Some(be) = super::tests::backend() else { return };
+    if !be.is_gb10() {
+        return;
+    }
+    let (ni, no, rows, gs) = (768u32, 37u32, 32u32, 5u32);
+    let ys = no + 3;
+    let single = be.func("dmv_bf").unwrap();
+    assert_eq!(be.mv_multi("bf", false, 288).unwrap().width(), 8);
+    assert!(be.bf_sweep.get().is_none());
+    let mut seed = 137u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 40) as f32 * (1.0 / 16777216.0) - 0.5
+    };
+    let data: Vec<_> = (0..ni * no + 4).map(|_| half::bf16::from_f32(rnd() * 0.1).to_bits()).collect();
+    let q = be.upload_bytes(data.as_ptr().cast(), data.len() * 2).unwrap();
+    let [w, w2] = [q, q + 8].map(|q| Dw { q, ..Dw::default() });
+    let input: Vec<_> = (0..rows * (ni + 3)).map(|_| rnd()).collect();
+    let x = be.upload_bytes(input.as_ptr().cast(), input.len() * 4).unwrap();
+    let init = vec![0.137f32; (rows * ys) as usize];
+    let y = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
+    for mode in 0u32..=4 {
+        let tiled = be.mv_multi("bf", mode == 2 || mode == 3, ni as usize).unwrap();
+        assert_eq!(tiled.width(), rows as usize);
+        for xs in [ni, ni + 3] {
+            assert!(be.htod(y, &init));
+            let mut expected = init.clone();
+            for t in 0..rows {
+                let (xa, ya, gate) = (x + (4 * t * xs) as u64, y + (4 * t * ys) as u64, x + (4 * t * gs) as u64);
+                assert!(be.launch(
+                    single,
+                    (no.div_ceil(MV_ROWS * MV_NR), 1),
+                    32 * MV_ROWS,
+                    &mut args![w, w2, xa, ya, no, ni, mode, gate],
+                ));
+            }
+            assert!(be.dtoh(&mut expected, y));
+            for n in [1u32, 2, 3, 4, 5, 8, 9, 16, 17, 24, 31, rows] {
+                let (f, outputs) = tiled.tile(n);
+                assert!(be.htod(y, &init));
+                assert!(be.launch(
+                    f,
+                    (no.div_ceil(outputs), 1),
+                    256,
+                    &mut args![w, w2, x, xs, y, ys, no, ni, mode, x, gs, n]
+                ));
+                let mut actual = init.clone();
+                assert!(be.dtoh(&mut actual, y));
+                let end = (n * ys) as usize;
+                assert!(
+                    actual[..end].iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{mode}, {xs}, {n}"
+                );
+                assert_eq!(actual[end..], init[end..]);
+            }
+        }
+    }
+    for addr in [q, x, y] {
         super::mem_free(&be.cu, addr);
     }
 }
@@ -1612,9 +1697,8 @@ enum COp {
         f: F,
         /// The one-token kernel uses a block per output (`dmv_row`, mode 0).
         row: bool,
-        /// The multi-token kernels (multi-token plans) over up to 2, 4 and 8 tokens per launch
-        /// (the Q4 formats' register tiles by token count; the other formats' one kernel).
-        fk: Option<[F; 3]>,
+        /// Sweeps of the weights for multi-token steps.
+        fk: Option<MvMulti>,
         /// Without `fk` (the routers' f32 matvec), the one-token kernel over every token of a
         /// multi-token step at once (`dmv_f32_t`; null: a launch per token).
         ft: F,
@@ -4657,12 +4741,30 @@ impl CudaBackend {
         Some((self.func(&format!("{prefix}_{name}"))?, row))
     }
 
-    /// The multi-token matvecs of a native format ([`COp::Mv`]'s `fk`): the Q4 formats' kernels
-    /// over up to 2, 4 and 8 tokens (those of gate / up pairs with `pair`), the other formats'
-    /// one kernel thrice.
-    fn mv_multi(&self, name: &str, pair: bool) -> Option<[F; 3]> {
+    /// Compile one module for both native BF16 layouts on first use.
+    fn bf16_multi(&self, pair: bool) -> Option<MvMulti> {
+        let module = self
+            .bf_sweep
+            .get_or_init(|| self.compile_graph_module(0, 32, 3, "sweep-bf-fast-{sm}"));
+        let module = (*module)? as F;
+        let suffix = if pair { "p_bf" } else { "_bf" };
+        let kernel = |nt| self.module_kernel(module, &format!("dmvk{nt}{suffix}"));
+        let kernels = [kernel(2)?, kernel(4)?, kernel(8)?, kernel(16)?, kernel(32)?];
+        Some(MvMulti::Bf16 { kernels, pair })
+    }
+
+    /// GB10 uses full tiles of 256 inputs. Keep the standard kernels
+    /// for partial tiles and when the optional module is unavailable.
+    fn mv_multi(&self, name: &str, pair: bool, n_in: usize) -> Option<MvMulti> {
+        if name == "bf"
+            && self.is_gb10()
+            && n_in.is_multiple_of(256)
+            && let Some(tiled) = self.bf16_multi(pair)
+        {
+            return Some(tiled);
+        }
         let p = if pair { "p" } else { "" };
-        Some(if name.starts_with("q4") {
+        Some(MvMulti::Standard(if name.starts_with("q4") {
             [
                 self.func(&format!("dmvk2{p}_{name}"))?,
                 self.func(&format!("dmvk4{p}_{name}"))?,
@@ -4670,7 +4772,7 @@ impl CudaBackend {
             ]
         } else {
             [self.func(&format!("dmvk_{name}"))?; 3]
-        })
+        }))
     }
 
     /// An allocation of `bytes` found no memory: told to the plan being built
@@ -5690,7 +5792,11 @@ impl CudaBackend {
                         ops.push(COp::Mv {
                             f,
                             row,
-                            fk: if mt { Some(self.mv_multi(name, cw2.is_some())?) } else { None },
+                            fk: if mt {
+                                Some(self.mv_multi(name, cw2.is_some(), n_in)?)
+                            } else {
+                                None
+                            },
                             ft: std::ptr::null_mut(),
                             w: Dw::of(cw),
                             w2: cw2.unwrap_or_default(),
@@ -10605,14 +10711,13 @@ impl CudaPlan<'_> {
                 gate,
                 ..
             } if t > 1 => {
-                // At most 8 tokens per launch (the kernel's shared tiles), on the kernel of the
-                // fewest tokens that takes them.
                 let (xs, ys, gs) = ((x.ts / 4) as u32, (y.ts / 4) as u32, (gate.ts / 4) as u32);
-                return (0..t).step_by(8).all(|j0| {
-                    let (xa, ya, ga, nt) = (x.at(j0), y.at(j0), gate.at(j0), (t - j0).min(8) as u32);
+                return (0..t).step_by(fk.width()).all(|j0| {
+                    let (xa, ya, ga, nt) = (x.at(j0), y.at(j0), gate.at(j0), (t - j0).min(fk.width()) as u32);
+                    let (kernel, rows) = fk.tile(nt);
                     be.launch(
-                        fk[mv_multi_class(nt)],
-                        (n_out.div_ceil(32), 1),
+                        kernel,
+                        (n_out.div_ceil(rows), 1),
                         256,
                         &mut args![w, w2, xa, xs, ya, ys, n_out, n_in, mode, ga, gs, nt],
                     )
