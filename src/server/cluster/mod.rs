@@ -1988,7 +1988,7 @@ impl Cluster {
 
     /// The host name member `id` gave (its short id before it did).
     pub(crate) fn name_of(&self, id: &str) -> String {
-        let raw = lock(&self.st).members.get(id).and_then(|m| m.peer.raw());
+        let raw = lock(&self.st).members.get(id).and_then(|m| m.peer.snapshot());
         raw.as_ref()
             .and_then(|r| r.pointer("/node/name"))
             .and_then(Value::as_str)
@@ -3338,7 +3338,7 @@ impl Cluster {
             id: String,
             state: &'static str,
             error: Option<String>,
-            raw: Option<Value>,
+            raw: Option<Arc<Value>>,
             links: Vec<Value>,
             reverse: Value,
             seen: Option<u64>,
@@ -3356,7 +3356,7 @@ impl Cluster {
                 .map(|(id, m)| {
                     let best = m.best().map(|(a, _)| a.cloned());
                     let park = self.timing.park;
-                    let raw = m.peer.raw();
+                    let raw = m.peer.snapshot();
                     let draining = raw.as_ref().and_then(|r| r.pointer("/node/draining")).and_then(Value::as_bool) == Some(true);
                     let upgrading =
                         raw.as_ref().and_then(|r| r.pointer("/node/upgrade/state")).and_then(Value::as_str) == Some("upgrading");
@@ -3444,7 +3444,7 @@ impl Cluster {
                 id: my_id.clone(),
                 state: my_state,
                 error: None,
-                raw: Some(me.clone()),
+                raw: None, // The first row borrows `me` directly.
                 links: Vec::new(),
                 reverse: Value::Null,
                 seen: Some(0),
@@ -3468,7 +3468,7 @@ impl Cluster {
         let mut members = Vec::new();
         for (n, r) in rows.iter().enumerate() {
             *counts.entry(r.state).or_insert(0) += 1;
-            let raw = r.raw.as_ref();
+            let raw = if n == 0 { Some(me) } else { r.raw.as_deref() };
             let name = raw
                 .and_then(|v| v.pointer("/node/name"))
                 .and_then(Value::as_str)

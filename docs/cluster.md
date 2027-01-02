@@ -644,6 +644,14 @@ placement has no figure for one of the members, or the model is split across two
 (the front has it, loaded or loading), nobody's time is used, and the order is the three
 steps above, as before.)
 
+The planner shares each peer's last announcement across requests. A new announcement
+replaces it without changing any in-progress lookup. With two simulated GPU peers and
+500 cached checkpoints advertised by each, planning a Glimmer Q8 request took 105 µs,
+down from 808 µs when each lookup copied the announcements. With empty peer caches it
+took 75 µs, down from 87 µs. These are medians of four runs of 200 plans on one
+Threadripper 9970X core, excluding network and inference time. To repeat the benchmark,
+run `cargo test --profile ci --all-features --lib glimmer_routing_bench -- --ignored --nocapture`.
+
 Among the members of one step that the placement does not tell apart: one with the memory
 free now, one with the files, the **newest oxinfer**, a **GPU** before a CPU, **fewer
 requests** in flight, the **nearest** (by the link's round trip), then the member that was

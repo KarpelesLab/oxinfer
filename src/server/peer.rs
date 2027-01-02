@@ -1738,10 +1738,6 @@ impl Peer {
     }
 
     /// What it last said of itself (None before its first answer).
-    pub fn raw(&self) -> Option<Value> {
-        self.snapshot().as_deref().cloned()
-    }
-
     /// Read many fields from one advert without copying the full list of
     /// models and files under the peer lock. Updates replace the whole advert.
     pub(super) fn snapshot(&self) -> Option<Arc<Value>> {
@@ -3109,14 +3105,14 @@ impl Peers {
         cands: &mut [Cand],
     ) {
         let mine = node_json(api);
-        let entry_of = |raw: &Value| -> Option<Value> {
-            raw.get("models")?
-                .as_array()?
-                .iter()
-                .find(|m| m.get("id").and_then(Value::as_str) == Some(model))
-                .cloned()
-        };
-        let mut me = place::Node::of(&api.cluster.node_id(), &mine, true).with_entry(entry_of(&mine).as_ref(), &mine, model);
+        // Keep one immutable advert per member through every lookup in this plan.
+        let snapshots: Vec<_> = list.iter().map(|p| p.snapshot()).collect();
+        let adverts = || std::iter::once(&mine).chain(snapshots.iter().filter_map(Option::as_deref));
+        let entry = mine
+            .get("models")
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.iter().find(|m| m.get("id").and_then(Value::as_str) == Some(model)));
+        let mut me = place::Node::of(&api.cluster.node_id(), &mine, true).with_entry(entry, &mine, model);
         // (What the placement is told of the model: from the first machine that lists it.)
         let mut about: Option<About> = None;
         if let Some(m) = local {
@@ -3131,12 +3127,14 @@ impl Peers {
         }
         let (mut at, mut nodes) = (vec![0usize], vec![me]);
         for (i, m) in remote.iter().enumerate() {
-            let (Some(m), Some(raw)) = (m, list[i].raw()) else { continue };
+            let (Some(m), Some(raw)) = (m, snapshots[i].as_deref()) else {
+                continue;
+            };
             if !list[i].is_up() || list[i].is_gone() {
                 continue;
             }
             let id = raw.pointer("/node/id").and_then(Value::as_str).unwrap_or(&list[i].addr).to_string();
-            let mut n = place::Node::of(&id, &raw, true).with_entry(Some(&m.entry), &raw, model);
+            let mut n = place::Node::of(&id, raw, true).with_entry(Some(&m.entry), raw, model);
             n.hosts = true;
             // (A peer that does not say whether the files are there: taken to have them.)
             n.files = (m.entry.get("on_disk").and_then(Value::as_bool) != Some(false))
@@ -3160,19 +3158,13 @@ impl Peers {
         let need = nodes.iter().filter_map(|n| n.need).max().unwrap_or(0);
         let fetched = super::registry::auto_name(super::web::base_of(&source));
         let mut about = place::Model::new(&source, kind.as_deref(), &options, files, need, fetched);
-        about.arch = std::iter::once(mine.clone())
-            .chain(list.iter().filter_map(|p| p.raw()))
-            .find_map(|raw| place::arch_in(&raw, model, &source));
+        about.arch = adverts().find_map(|raw| place::arch_in(raw, model, &source));
         // (GLM-5.4's looped layers once per cycle: from its files here, else as a member that
         // has them says it.)
         let work = local
             .and_then(|m| api.models.local_path(&m.spec.id))
             .and_then(|p| place::layer_work_cached(&p))
-            .or_else(|| {
-                std::iter::once(mine.clone())
-                    .chain(list.iter().filter_map(|p| p.raw()))
-                    .find_map(|raw| place::layer_work_in(&raw, model, &source))
-            });
+            .or_else(|| adverts().find_map(|raw| place::layer_work_in(raw, model, &source)));
         let about = about.with_layer_work(work);
         let opts = place::rank(&about, &nodes, 0, place::Purpose::Request, &place::POLICY);
         if std::env::var_os("OXINFER_PEER_DEBUG").is_some() {
@@ -3235,6 +3227,9 @@ impl Peers {
             return Vec::new();
         }
         let mine = node_json(api);
+        // Keep one immutable advert per member through every lookup in this plan.
+        let snapshots: Vec<_> = list.iter().map(|p| p.snapshot()).collect();
+        let adverts = || std::iter::once(&mine).chain(snapshots.iter().filter_map(Option::as_deref));
         let mut me = place::Node::of(&api.cluster.node_id(), &mine, true).with_entry(None, &mine, model);
         me.hosts = true;
         me.files = Some(here).filter(|h| *h > 0);
@@ -3246,9 +3241,9 @@ impl Peers {
         let (mut at, mut nodes) = (vec![0usize], vec![me]);
         for c in cands.iter().filter(|c| c.7 != 0) {
             let i = c.7 - 1;
-            let Some(raw) = list[i].raw() else { continue };
+            let Some(raw) = snapshots[i].as_deref() else { continue };
             let id = raw.pointer("/node/id").and_then(Value::as_str).unwrap_or(&list[i].addr).to_string();
-            let mut n = place::Node::of(&id, &raw, true).with_entry(None, &raw, model);
+            let mut n = place::Node::of(&id, raw, true).with_entry(None, raw, model);
             n.hosts = true;
             n.files = there[i];
             if kind.is_none() {
@@ -3266,9 +3261,7 @@ impl Peers {
             k => k.map(str::to_string),
         });
         let mut about = place::Model::new(model, kind.as_deref(), &[], need, need, true);
-        about.arch = std::iter::once(mine.clone())
-            .chain(list.iter().filter_map(|p| p.raw()))
-            .find_map(|raw| place::arch_in(&raw, model, model));
+        about.arch = adverts().find_map(|raw| place::arch_in(raw, model, model));
         let opts = place::rank(&about, &nodes, 0, place::Purpose::Request, &place::POLICY);
         if std::env::var_os("OXINFER_PEER_DEBUG").is_some() {
             eprintln!("[peers: {model}: {}]", place::line(&about, &opts, &nodes, &place::POLICY));
@@ -3329,7 +3322,7 @@ impl Peers {
         let seen_there: Vec<f64> = list
             .iter()
             .filter(|p| p.model(model).is_some_and(|m| m.loaded))
-            .filter_map(|p| p.raw().as_ref().and_then(session))
+            .filter_map(|p| p.snapshot().as_deref().and_then(session))
             .collect();
         let recent = api.activity.session_rates().get(model).map(|s| s.0);
         let speed = speed_here(&rates, recent, &seen_there, &OFFLOAD);
@@ -3352,7 +3345,7 @@ impl Peers {
             let Some(s) = p.standing(api).filter(|s| !s.draining && !s.suspect) else {
                 continue;
             };
-            let speed_there = fixed.or_else(|| p.raw().as_ref().and_then(session)).unwrap_or(speed);
+            let speed_there = fixed.or_else(|| p.snapshot().as_deref().and_then(session)).unwrap_or(speed);
             there.push(Runner {
                 at: i + 1,
                 requests: m.others(&self.me) + p.inflight(model),

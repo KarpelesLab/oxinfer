@@ -466,12 +466,12 @@ impl Auto {
 }
 
 /// The members that answer now, with what each last said of itself.
-fn members_up(c: &Cluster) -> Vec<(String, Value)> {
+fn members_up(c: &Cluster) -> Vec<(String, Arc<Value>)> {
     lock(&c.st)
         .members
         .iter()
         .filter(|(_, m)| m.peer.is_up() && m.incompatible.is_none())
-        .filter_map(|(id, m)| m.peer.raw().map(|r| (id.clone(), r)))
+        .filter_map(|(id, m)| m.peer.snapshot().map(|r| (id.clone(), r)))
         .collect()
 }
 
@@ -1193,7 +1193,7 @@ fn placement_of(
     c: &Cluster,
     api: &Api,
     m: &registry::EntryStatus,
-    members: &[(String, Value)],
+    members: &[(String, Arc<Value>)],
     probe_paths: bool,
 ) -> (place::Model, Vec<place::Node>) {
     let id = &m.spec.id;
@@ -1258,7 +1258,7 @@ fn copy_target(
     c: &Cluster,
     api: &Api,
     m: &registry::EntryStatus,
-    members: &[(String, Value)],
+    members: &[(String, Arc<Value>)],
     r: &Replicas,
     waited: Duration,
 ) -> Option<(String, String, String)> {
@@ -1568,7 +1568,7 @@ fn migrate_target(
     c: &Cluster,
     api: &Api,
     m: &registry::EntryStatus,
-    members: &[(String, Value)],
+    members: &[(String, Arc<Value>)],
     r: &Migrate,
     work: f64,
 ) -> Option<(String, String, String)> {

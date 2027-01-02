@@ -2426,7 +2426,7 @@ fn hold_polls(a: &Node, b: &Node) -> (Arc<super::super::peer::Peer>, Arc<super::
 
 /// Whether `n` holds that `other` has model `id` loaded.
 fn knows_loaded(n: &Node, other: &Node, id: &str) -> bool {
-    peer_of(n, other).and_then(|p| p.raw()).is_some_and(|r| {
+    peer_of(n, other).and_then(|p| p.snapshot()).is_some_and(|r| {
         r["models"]
             .as_array()
             .is_some_and(|m| m.iter().any(|x| x["id"] == id && x["loaded"] == true))
@@ -2438,7 +2438,7 @@ fn knows_loaded(n: &Node, other: &Node, id: &str) -> bool {
 /// that runs one request at a time is then taken for busy, and the next request goes
 /// elsewhere).
 fn knows_idle(n: &Node, other: &Node, id: &str) -> bool {
-    peer_of(n, other).and_then(|p| p.raw()).is_some_and(|r| {
+    peer_of(n, other).and_then(|p| p.snapshot()).is_some_and(|r| {
         r["models"]
             .as_array()
             .is_some_and(|m| m.iter().any(|x| x["id"] == id && x["requests"] == 0))
@@ -2743,7 +2743,7 @@ fn a_member_from_before_the_push() {
     // Well after the membership settled: neither slows down.
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!((every(&a, &b), every(&b, &a)), (Some(FAST), Some(FAST)));
-    let said = |n: &Node, other: &Node| peer_of(n, other).and_then(|p| p.raw()).map(|r| r["node"]["push"].clone());
+    let said = |n: &Node, other: &Node| peer_of(n, other).and_then(|p| p.snapshot()).map(|r| r["node"]["push"].clone());
     assert_eq!((said(&a, &b), said(&b, &a)), (Some(Value::Null), Some(json!(true))));
     let (pa, pb) = (polls(&a, &b), polls(&b, &a));
     // A model only the older member lists, asked of the current one: run by the older one.
@@ -2764,7 +2764,7 @@ fn a_member_from_before_the_push() {
     // The current member's state reaches the older one by its polls, as before.
     wait_for("b counts a's forwarded request", || {
         peer_of(&b, &a)
-            .and_then(|p| p.raw())
+            .and_then(|p| p.snapshot())
             .is_some_and(|r| r["load"]["tokens_total"].is_u64())
     });
     // Three more polls each, well within the idle interval (30 s): a busy runner can hold a
