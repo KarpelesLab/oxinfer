@@ -117,9 +117,9 @@ export function repaint(render) {
 
 // Token IDs are available on complete replies. Normalize the message
 // into the same shape as a streamed reply, keeping IDs out of history.
-async function chatWithIds(api, body, hooks, signal) {
+async function chatWithIds(api, body, hooks, signal, headers) {
   hooks.onStage?.('Waiting for the complete reply and token IDs…');
-  const response = await api.post('v1/chat/completions', { ...body, stream: false }, { signal });
+  const response = await api.post('v1/chat/completions', { ...body, stream: false }, { signal, headers });
   signal.throwIfAborted();
   const choice = response.choices?.[0];
   if (!choice?.message) throw new Error('The model returned no chat message.');
@@ -128,7 +128,7 @@ async function chatWithIds(api, body, hooks, signal) {
   const reply = choice.token_ids;
   if (Array.isArray(prompt) && Array.isArray(reply)) hooks.onIds?.({ prompt, reply });
   return {
-    content: content || '', reasoning: reasoning_content || '',
+    id: response.id, content: content || '', reasoning: reasoning_content || '',
     usage: response.usage, finish: choice.finish_reason, logprobs: choice.logprobs?.content,
     toolCalls: (tool_calls || []).map(({ id, function: f }) => ({ id, name: f.name, arguments: f.arguments })),
   };
@@ -176,7 +176,7 @@ export class HttpChat {
     // let the model stop calling tools and give an answer.
     const first = !round && !s.task && s.tools && s.toolChoice;
     return {
-      model: this.model,
+      model: s.profile ? this.model + '@' + s.profile.name : this.model,
       messages: [
         ...(s.system ? [{ role: 'system', content: s.system }] : []),
         ...(s.reminder ? [{ role: 'latest_reminder', content: s.reminder }] : []),
@@ -230,6 +230,7 @@ export class HttpChat {
     const start = s.from ?? this.messages.length;
     if (!Number.isInteger(start) || start < 0 || start > this.messages.length) throw new Error('That turn is no longer available.');
     const previous = this.messages.slice(0, start);
+    const headers = s.profile ? { 'X-Session-Id': s.profile.session } : undefined;
     this.stopped = false;
     const turn = [];
     let promptTokens = 0;
@@ -266,7 +267,7 @@ export class HttpChat {
         const body = this.request(s, previous, turn, round);
         let r;
         if (body.return_token_ids) {
-          r = await chatWithIds(this.api, body, hooks, this.ctl.signal);
+          r = await chatWithIds(this.api, body, hooks, this.ctl.signal, headers);
           content = r.content;
           reasoning = r.reasoning;
           hooks.onText(content, reasoning);
@@ -283,13 +284,14 @@ export class HttpChat {
                 tokens++;
                 paint.request();
               },
-            }, this.ctl.signal);
+            }, this.ctl.signal, headers);
           } finally {
             paint.flush();
           }
         }
         pending = false;
         finish = r.finish;
+        if (s.profile && r.id) hooks.onEpisode?.(r.id);
         // Each tool round can have its own visible assistant message.
         // Diagnostics stay with the transcript, outside prompt history.
         if (r.logprobs?.length) hooks.onLogprobs?.(r.logprobs);

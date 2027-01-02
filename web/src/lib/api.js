@@ -167,6 +167,16 @@ export class HttpApi {
   models() {
     return this.get('api/web/models');
   }
+  // The server compares the raw path, including slashes in repository
+  // names and colons in GGUF selectors. Never normalize an ID to another
+  // path or query, especially on adapter deletion.
+  profilesPath(model) {
+    const path = 'v1/models/' + model + '/profiles';
+    if (!model || this.url(path).pathname !== this.url('v1/models/').pathname + model + '/profiles' || model.includes('%')) {
+      throw new Error('This model ID cannot be used in profile URLs.');
+    }
+    return path;
+  }
   plan(model) {
     return this.post('api/web/plan', { model, offer_ggufs: true });
   }
@@ -299,12 +309,12 @@ export class HttpApi {
 
   // ---- /v1 ---------------------------------------------------------------------------------
   /// A streamed chat completion: `on.delta({content, reasoning})`, `on.progress(event)`;
-  /// resolves to { finish, toolCalls, usage, logprobs? }.
-  async chatStream(body, on = {}, signal) {
+  /// resolves to { id?, finish, toolCalls, usage, logprobs? }.
+  async chatStream(body, on = {}, signal, headers) {
     const r = await this.raw('v1/chat/completions', {
       method: 'POST',
       json: { ...body, stream: true, stream_options: { include_usage: true, progress: true } },
-      signal,
+      signal, headers,
     });
     const out = { finish: null, toolCalls: [], usage: null, error: null };
     await readSse(r, (event, data) => {
@@ -325,6 +335,7 @@ export class HttpApi {
         return;
       }
       if (v.usage) out.usage = v.usage;
+      if (v.id) out.id = v.id;
       const c = v.choices?.[0];
       if (!c) return;
       // A stop sequence or split UTF-8 character can delay the entries

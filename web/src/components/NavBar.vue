@@ -48,6 +48,7 @@ export const NAV = [
     items: [
       { mode: 'status', label: 'Status' },
       { mode: 'cluster', label: 'Cluster' },
+      { mode: 'learning', label: 'Learning' },
       { mode: 'keys', label: 'API keys' },
     ],
   },

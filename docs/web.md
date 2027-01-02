@@ -141,6 +141,7 @@ before that.
 | **OCR** | Extract [text from images](ocr-nano.md), inspect each detected line and its confidence, and save text or JSON with boxes. You can also [run in the background](#media-jobs). Load the model with `layoutnet=1` for Markdown, tables and text with columns. |
 | **Status** | what the server is doing, refreshed every second while shown (`GET /api/web/activity`): the requests running (id, kind, model, what it does: waiting for the model, loading, reading the prompt with its progress, generating, *Step N of M*; time, tokens, tokens per second, the client) and those waiting for their model, each with *Cancel*; the running video jobs; the loaded models (state, device, memory and GPU memory, how they stream from disk: resident weights, the experts cached and their hit rate, predicted experts used, storage reads and waits, the page-cache budget, decode batch sizes and shared prompt restores; when they were loaded) with *Unload* (*Stop and unload* when a request uses one: its requests are cancelled first, after a confirmation) and *Free cache* for a streamed model's cached experts; the server (version, uptime, address, requests served and cancelled), this process (CPU use, memory, peak, GPU memory allocated) and the machine (memory, free memory, memory pressure), the models' memory against the budget; the prompt cache per directory and model (snapshots, tokens, size, last use) with *Clear* per model and *Clear all*; the last 20 requests finished with how they ended |
 | **Cluster** | this server's part in a [cluster](cluster.md): see [The Cluster page](#the-cluster-page) |
+| **Learning** | Review [profiled replies](#learning-profiles), filter by model, profile or session, record outcomes and inspect or remove an adapter. Requires profile access. |
 | **API keys** | the [API keys](server.md#api-keys): making one (shown once), the list, revoking; and the [Hugging Face token](server.md#the-hugging-face-token) the server and its cluster download gated repositories with; for an admin (see [The Keys page](#the-keys-page)) |
 
 The navigation was checked in headless Chrome (151) against servers started from this build
@@ -165,6 +166,30 @@ Each view has a model picker: the server's models of that kind, their state (loa
 with its progress, an error), *Load now* / *Unload*, and the downloaded models of that kind not
 loaded yet (with a precision for chat checkpoints). A kind is told from the files as the server
 does (`kind` option to override it).
+
+### Learning profiles
+
+For [offline learning](learning.md), use an admin key or a local server with profiles
+enabled. In **Chat**, select a local chat model. Before the first message, expand
+**Learning profile**, enter a new name or choose an existing one, then select
+**Use profile and log replies**. A label above the message box shows which profile is active.
+The model uses the profile’s adapter if it can load it. Training happens separately.
+
+**The server saves prompt and reply tokens on disk.** They can reveal system instructions,
+earlier turns, thinking and tool calls. Stopped replies, retries and discarded revisions can
+also be logged. Leave profiles off for private conversations. Starting a new conversation
+or changing the chat model turns logging off and leaves existing logs in place.
+
+Choose **Rate this turn** under a reply to record a reward between −1 and 1, optionally
+with a kind and a note. This rates every completed tool round in that turn. To rate
+individual rounds, select **Review conversation**. For other sessions, visit
+**Server → Learning**. The page shows token counts, adapter use and the latest outcome
+for each episode. Select specific episodes or all unrated episodes on the current page.
+Each new rating appends an outcome. The most recent one counts for training.
+
+In a cluster, open the member that ran the profile to review its episodes. Apply a model
+ID filter to list its profiles and inspect an adapter version. **Delete adapter** removes
+the adapter after confirmation. The next request uses the base model, and both logs remain.
 
 ### Background replies
 

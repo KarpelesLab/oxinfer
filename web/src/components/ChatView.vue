@@ -8,7 +8,7 @@ import { acceptFiles, mediaUrl, releaseUrl, textFile } from '../lib/files.js';
 // model section of the side column comes from the parent (slot "model"), and more sections can
 // follow (slot "after").
 import { computed, defineAsyncComponent, inject, markRaw, nextTick, onBeforeUnmount, onDeactivated, ref, shallowRef, watch } from 'vue';
-import { modelsOf, store } from '../lib/native.js';
+import { allModels, modelsOf, store } from '../lib/native.js';
 import DraftInsert from './DraftInsert.vue';
 import TextActions from './TextActions.vue';
 import Reply from './Reply.vue';
@@ -41,8 +41,14 @@ const props = defineProps({
 });
 const emit = defineEmits(['busy', 'error', 'reset-system', 'tools']);
 const openText = inject('openText');
+const openLearning = inject('openLearning');
 const DeepSeekTitle = defineAsyncComponent(() => import('./DeepSeekTitle.vue'));
 const ChatTokenIds = defineAsyncComponent(() => import('./ChatTokenIds.vue'));
+const ChatProfile = defineAsyncComponent(() => import('./ChatProfile.vue'));
+const ProfileOutcome = defineAsyncComponent(() => import('./ProfileOutcome.vue'));
+const profile = shallowRef(null);
+const learning = computed(() => props.native && store.status?.profiles_enabled && store.status.role !== 'user' &&
+  modelsOf('language').some(m => !m.remote && m.id === props.modelName));
 const background = computed(() => props.native && store.status?.response_storage && modelsOf('responses').some(m => m.id === props.modelName));
 const compare = computed(() => props.native && modelsOf('chat').length > 1);
 
@@ -128,7 +134,14 @@ const attachmentError = ref('');
 const canAttach = computed(() => props.native && props.session?.supports?.images && mediaKinds.value.length);
 const imageTokens = ref('');
 const canBudget = computed(() => props.native && fullSampling.value && attachments.value.some(a => a.kind === 'image'));
+const profileIssue = computed(() => {
+  if (profile.value && (!learning.value || allModels().some(m => m.id === props.modelName + '@' + profile.value.name))) {
+    return 'This profile is no longer available. Start a new conversation to continue without logging.';
+  }
+  return '';
+});
 const mismatch = computed(() => {
+  if (profileIssue.value) return profileIssue.value;
   if (canBudget.value && imageTokenIssue(imageTokens.value)) return imageTokenIssue(imageTokens.value);
   const invalid = attachments.value.find(a => !mediaKinds.value.includes(a.kind));
   if (invalid) return `Remove ${invalid.name} or choose a model that takes ${invalid.kind}.`;
@@ -170,6 +183,7 @@ watch(
     stage.value = '';
     releaseMessages();
     messages.value = [];
+    profile.value = null;
     editedSystem.value = false;
     systemText.value = props.system;
     detail.value = false;
@@ -210,6 +224,7 @@ function friendly(e) {
 }
 
 function nativeOptions(media, captioning) {
+  if (profileIssue.value) throw new Error(profileIssue.value);
   if (!Number.isInteger(maxTokens.value) || maxTokens.value < 1 || maxTokens.value > replyLimit.value) {
     throw new Error(context.value ? `Leave room for the input within ${context.value} tokens.` : 'Choose a reply length between 1 and 32768 tokens.');
   }
@@ -253,6 +268,7 @@ function nativeOptions(media, captioning) {
 
 function replySettings(options, turnTask = task.value) {
   return {
+    profile: profile.value,
     options, system: options?.caption ? '' : systemText.value.trim(),
     task: deepSeek4.value ? turnTask : '',
     reminder: deepSeek4.value ? reminder.value.trim() : '',
@@ -279,7 +295,7 @@ function resetCount() {
   countError.value = '';
   counting.value = false;
 }
-watch([() => props.session, countAvailable, draft, systemText, task, reminder, thinkingOn, effort, budget, history, useTools, toolChoice,
+watch([() => props.session, profile, countAvailable, draft, systemText, task, reminder, thinkingOn, effort, budget, history, useTools, toolChoice,
   () => props.toolsAvailable, maxTokens, format, schema, () => messages.value.length], resetCount);
 onDeactivated(resetCount);
 onBeforeUnmount(resetCount);
@@ -360,6 +376,7 @@ async function submit(text, index = null) {
   await scrollDown();
   if (!current()) return;
   const rounds = [];
+  const episodes = [];
   let n = 0;
   try {
     const st = await session.send(
@@ -378,6 +395,9 @@ async function submit(text, index = null) {
         },
         onIds(ids) {
           if (current()) rounds.push(ids);
+        },
+        onEpisode(id) {
+          if (current()) episodes.push(id);
         },
         onLogprobs(entries) {
           if (current()) reply.logprobs = markRaw(entries);
@@ -417,6 +437,7 @@ async function submit(text, index = null) {
         replacing = null;
       }
       if (options?.return_token_ids && !st.stopped) attachIds(reply, rounds);
+      if (episodes.length) reply.episodes = episodes;
       stats.value = st;
       reply.stats = st;
     }
@@ -472,6 +493,7 @@ function stop() {
 function newConversation() {
   if (!props.session || generating.value) return;
   props.session.reset();
+  profile.value = null;
   task.value = reminder.value = '';
   releaseMessages();
   messages.value = [];
@@ -568,6 +590,8 @@ defineExpose({ newConversation, send, draft, messages, useTools });
   <main class="layout">
     <SettingsPanel :summary="modelName" :required="!modelName">
       <slot name="model" />
+      <ChatProfile v-if="learning" :key="modelName" :model="modelName" :profile="profile"
+        :locked="generating || !!messages.length" @change="profile = $event" />
 
       <section v-if="stats" aria-labelledby="speed-h">
         <h2 id="speed-h">Last reply</h2>
@@ -767,6 +791,11 @@ defineExpose({ newConversation, send, draft, messages, useTools });
               <TokenProbabilities v-if="m.logprobs" :scores="m.logprobs" />
               <ChatTokenIds v-if="m.rounds" :rounds="m.rounds" :model="modelName" />
               <p v-else-if="m.idsReleased" class="hint">Older token IDs were released to save memory.</p>
+              <details v-if="learning && m.episodes" class="more" :key="m.episodes[0]">
+                <summary>{{ m.rating == null ? 'Rate this turn' : 'Recorded reward ' + m.rating }}</summary>
+                <p v-if="m.episodes.length > 1" class="hint">This rating includes all tool rounds in this turn.</p>
+                <ProfileOutcome :ids="m.episodes" @recorded="m.rating = $event[0].reward" />
+              </details>
             </template>
           </article>
         </template>
@@ -778,6 +807,11 @@ defineExpose({ newConversation, send, draft, messages, useTools });
       </div>
 
       <form class="composer" @submit.prevent="send">
+        <div v-if="profile" class="profile row-actions wrap">
+          <span>Logging to <strong>@{{ profile.name }}</strong></span>
+          <button v-if="messages.length && learning" type="button" class="link"
+            @click="openLearning({ model: modelName, profile: profile.name, session: profile.session })">Review conversation</button>
+        </div>
         <DraftInsert v-if="native" target="chat" :draft="draft" @insert="caption = false; startWith($event)" />
         <button v-if="!follow && messages.length" type="button" class="jump quiet" @click="jumpToEnd">↓ Latest</button>
         <div v-if="deepSeek4 && task" class="row-actions wrap">
@@ -809,7 +843,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         <div class="actions">
           <button v-if="generating" type="button" class="primary" @click="stop">Stop</button>
           <button v-else type="submit" class="primary" :disabled="!canSend || !!edit">Send</button>
-          <button type="button" class="quiet" :disabled="generating || !messages.length" @click="newConversation">New conversation</button>
+          <button type="button" class="quiet" :disabled="generating || (!messages.length && !profile)" @click="newConversation">New conversation</button>
           <button v-if="countAvailable && draft.trim()" type="button" class="link"
             title="Send the draft and history to the tokenizer. This may load the model."
             @click="counting ? resetCount() : checkContext()">{{ counting ? 'Cancel count' : 'Count tokens' }}</button>
@@ -838,6 +872,8 @@ defineExpose({ newConversation, send, draft, messages, useTools });
 </template>
 
 <style scoped>
+.profile { margin: 0 0 .5rem; color: var(--verdigris-deep); overflow-wrap: anywhere; }
+.msg .more { margin-top: .7rem; }
 .welcome { margin: clamp(.75rem, 10vh, 6rem) 0; color: var(--muted); overflow-wrap: anywhere; }
 .welcome h2 { color: var(--ink); margin: 0; font: 600 1.5rem var(--display); }
 .welcome p { margin: .5rem 0 1rem; }

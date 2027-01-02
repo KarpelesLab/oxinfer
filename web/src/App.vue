@@ -50,6 +50,7 @@ const ConnectView = deferred(() => import('./components/ConnectView.vue'));
 const StatusView = deferred(() => import('./components/StatusView.vue'));
 const ClusterView = deferred(() => import('./components/ClusterView.vue'));
 const KeysView = deferred(() => import('./components/KeysView.vue'));
+const LearningView = deferred(() => import('./components/LearningView.vue'));
 
 const WASM_URL = `${import.meta.env.BASE_URL}oxinfer.wasm`;
 const REPO = 'https://github.com/KarpelesLab/oxinfer';
@@ -72,6 +73,7 @@ const userKey = computed(() => native.value && store.status?.role === 'user');
 const modes = computed(() => (!native.value ? WASM_MODES : (userKey.value ? USER_MODES : NATIVE_MODES).filter((m) => {
   if (m === 'files' || m === 'jobs') return store.api?.files.enabled;
   if (m === 'responses') return !userKey.value || store.status?.response_storage;
+  if (m === 'learning') return !!store.status?.profiles_enabled;
   return true;
 })));
 
@@ -91,6 +93,7 @@ const hostLine = computed(() => {
 function showMode(m, id = '') {
   openingFile.value = null;
   openingText.value = null;
+  openingLearning.value = null;
   connectId.value = m === 'connect' ? id : '';
   mode.value = m;
 }
@@ -269,6 +272,12 @@ const openingFile = shallowRef(null);
 provide('openingFile', openingFile);
 provide('openFile', openFile);
 const openingText = shallowRef(null);
+const openingLearning = shallowRef(null);
+provide('openLearning', filters => {
+  if (!modes.value.includes('learning')) return;
+  setMode('learning');
+  openingLearning.value = filters;
+});
 provide('openingText', openingText);
 provide('openText', (target, text, { files, model } = {}) => {
   if (!text || !['chat', 'speak', 'compare', 'responses'].includes(target) || !modes.value.includes(target)) return;
@@ -304,6 +313,7 @@ watch(access, (_, old) => {
   connectId.value = '';
   openingFile.value = null;
   openingText.value = null;
+  openingLearning.value = null;
   logs.value = [];
   store.running = {};
   store.chosen = {};
@@ -527,6 +537,7 @@ onMounted(async () => {
       <ConnectView v-else-if="mode === 'connect'" :initial-model="connectId" @manage="setMode('models')" />
       <StatusView v-else-if="mode === 'status'" />
       <ClusterView v-else-if="mode === 'cluster'" />
+      <LearningView v-else-if="mode === 'learning' && modes.includes('learning')" :initial="openingLearning" />
       <KeysView v-else-if="mode === 'keys'" />
     </MediaJobScope>
   </template>
