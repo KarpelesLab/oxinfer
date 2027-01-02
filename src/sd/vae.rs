@@ -22,12 +22,19 @@ struct MidAttn {
 
 impl MidAttn {
     fn load(t: &Tensors, a: &str) -> Result<Self> {
+        // A VAE saved by diffusers before 0.16 (many community SD 1.x conversions, such as
+        // gsdf/Counterfeit-V2.5) names the four projections as its attention block of then did.
+        let [q, k, v, o] = if t.has(&format!("{a}.to_q.weight")) || !t.has(&format!("{a}.query.weight")) {
+            ["to_q", "to_k", "to_v", "to_out.0"]
+        } else {
+            ["query", "key", "value", "proj_attn"]
+        };
         Ok(Self {
             norm: GroupNorm::load(t, &format!("{a}.group_norm"), 32, 1e-6)?,
-            q: Linear::load(t, &format!("{a}.to_q"))?,
-            k: Linear::load(t, &format!("{a}.to_k"))?,
-            v: Linear::load(t, &format!("{a}.to_v"))?,
-            o: Linear::load(t, &format!("{a}.to_out.0"))?,
+            q: Linear::load(t, &format!("{a}.{q}"))?,
+            k: Linear::load(t, &format!("{a}.{k}"))?,
+            v: Linear::load(t, &format!("{a}.{v}"))?,
+            o: Linear::load(t, &format!("{a}.{o}"))?,
         })
     }
 

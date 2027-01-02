@@ -181,9 +181,14 @@ fn write_clip_with(dir: &Path, tok: &Path, h: usize, proj: Option<usize>) -> Res
     Ok(std::fs::write(tok.join("tokenizer_config.json"), serde_json::to_vec(&tc)?)?)
 }
 
-fn mid_attn(t: &mut Writer, p: &str, c: usize) {
+fn mid_attn(t: &mut Writer, p: &str, c: usize, old_names: bool) {
     norm(t, &format!("{p}.group_norm"), c);
-    for n in ["to_q", "to_k", "to_v", "to_out.0"] {
+    let names = if old_names {
+        ["query", "key", "value", "proj_attn"]
+    } else {
+        ["to_q", "to_k", "to_v", "to_out.0"]
+    };
+    for n in names {
         t.linear(&format!("{p}.{n}"), c, c);
     }
 }
@@ -192,6 +197,12 @@ fn mid_attn(t: &mut Writer, p: &str, c: usize) {
 /// channels throughout, four blocks each way (three resamplings: 8 x), 4 latent channels, the
 /// encoder included.
 pub fn write_vae(dir: &Path) -> Result<()> {
+    write_vae_with(dir, false)
+}
+
+/// [`write_vae`], with the attention's projections named as diffusers named them before 0.16
+/// when `old_names` (`query`, `key`, `value`, `proj_attn`): the same weights.
+pub(crate) fn write_vae_with(dir: &Path, old_names: bool) -> Result<()> {
     let (c, lc) = (32, 4);
     let cfg = json!({
         "_class_name": "AutoencoderKL", "in_channels": 3, "out_channels": 3, "latent_channels": lc,
@@ -210,7 +221,7 @@ pub fn write_vae(dir: &Path) -> Result<()> {
     }
     for (p, cout) in [("encoder", 2 * lc), ("decoder", 3)] {
         resnet(&mut t, &format!("{p}.mid_block.resnets.0"), c, c, 0);
-        mid_attn(&mut t, &format!("{p}.mid_block.attentions.0"), c);
+        mid_attn(&mut t, &format!("{p}.mid_block.attentions.0"), c, old_names);
         resnet(&mut t, &format!("{p}.mid_block.resnets.1"), c, c, 0);
         norm(&mut t, &format!("{p}.conv_norm_out"), c);
         conv(&mut t, &format!("{p}.conv_out"), cout, c, 3);
@@ -366,6 +377,37 @@ mod tests {
                     pipe.generate(&params, &mut |_, _| {})?;
                 }
             }
+            Ok(())
+        })
+    }
+
+    /// A VAE whose attention has the names of diffusers before 0.16 (gsdf/Counterfeit-V2.5)
+    /// is the same VAE: the same image from text, and from an image (the encoder's attention).
+    #[test]
+    fn a_vae_with_the_old_attention_names_is_the_same() -> Result<()> {
+        crate::gpu::on_cpu(|| {
+            let dir = crate::testdir::TestDir::new("sd-old-vae-names");
+            write_pipeline(&dir)?;
+            let im = RgbImage {
+                width: 64,
+                height: 64,
+                data: (0..64 * 64 * 3).map(|i| (i * 7) as u8).collect(),
+            };
+            let edit = EditInput::new(im).with_strength(0.5);
+            let run = || -> Result<_> {
+                let pipe = Pipeline::load(&dir)?;
+                let mut params = pipe.params("forest");
+                params.steps = 2;
+                params.seed = 3;
+                Ok((
+                    pipe.generate(&params, &mut |_, _| {})?.0.rgb,
+                    pipe.generate_from(&params, &edit, &mut |_, _| {})?.0.rgb,
+                ))
+            };
+            let new = run()?;
+            write_vae_with(&dir.join("vae"), true)?;
+            let old = run()?;
+            assert!(new == old);
             Ok(())
         })
     }
