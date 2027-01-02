@@ -14,6 +14,15 @@ export function callbackIssue(value) {
   }
 }
 
+export function callbackLabel(job) {
+  switch (job.callback_status) {
+    case 'pending': return 'Notification pending';
+    case 'delivered': return 'Notification delivered';
+    case 'failed': return 'Notification failed';
+    default: return '';
+  }
+}
+
 export function running(job) {
   return job?.status === 'queued' || job?.status === 'in_progress';
 }
@@ -23,6 +32,11 @@ export function running(job) {
 export function currentJob(live, next) {
   if (live && running(next) && (!running(live) || live.progress > next.progress ||
     (live.status === 'in_progress' && next.status === 'queued'))) return live;
+  // A late video event or older worker may omit delivery information.
+  if (live && callbackLabel(live) &&
+      (!callbackLabel(next) || (live.callback_status !== 'pending' && next.callback_status === 'pending'))) {
+    next = { ...next, callback_status: live.callback_status };
+  }
   if (next.callback_url !== undefined || next.callback_secret !== undefined) {
     const { callback_url, callback_secret, ...job } = next;
     return job;

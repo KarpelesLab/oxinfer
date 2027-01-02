@@ -45,6 +45,7 @@ async function smoke(page, base) {
       requests.push(body);
       const id = jobId(requests.length);
       const record = { id, object: 'job', model: body.model, status: 'queued', status_url: '/v1/jobs/' + id };
+      if (body.callback_url) record.callback_status = 'pending';
       records.set(id, record);
       return send(record, 202);
     }
@@ -92,6 +93,7 @@ async function smoke(page, base) {
   await callback.fill(hook);
   await button('Generate').click();
   await text(jobId(1)).waitFor();
+  await text('Notification pending').waitFor();
   assert.equal(requests[0].stream, undefined);
   assert.equal(requests[0].file_mode, 'reference');
   assert.equal(requests[0].async, true);
@@ -105,6 +107,8 @@ async function smoke(page, base) {
   finish(1, { ...image(1), image_index: 1, n: 2 }, { ...image(0), image_index: 0, n: 2, url_expires_at: 1 });
   await refresh.click();
   await result(0).waitFor();
+  records.get(jobId(1)).callback_status = 'failed';
+  await text('Notification failed').waitFor();
   assert.deepEqual(refreshed, ['0']);
   await text('On worker').waitFor();
   await text('Seed 18446744073709551615').waitFor();

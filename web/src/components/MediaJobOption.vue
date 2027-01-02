@@ -1,4 +1,5 @@
 <script setup>
+import CallbackStatus from './CallbackStatus.vue';
 import { computed, inject, ref, watch } from 'vue';
 import { callbackIssue, running, submissionError } from '../lib/jobs.js';
 import { store } from '../lib/native.js';
@@ -24,10 +25,10 @@ function detach() {
   issue.value = '';
 }
 watch(() => row.value?.data, data => {
-  if (!data || running(data)) return;
+  if (!data || running(data) || !deliver) return;
   const receive = deliver;
   detach();
-  if (data.status === 'completed' && receive) {
+  if (data.status === 'completed') {
     try { receive(data.result); }
     catch (e) { issue.value = e.message; }
   }
@@ -73,6 +74,7 @@ defineExpose({ enabled, ready, submit, detach });
       <template v-if="row">
         <strong role="status">{{ row.cancelling && running(row.data) ? 'Cancelling' : row.data.status === 'in_progress' ? row.data.stage || 'Running' : row.data.status }}</strong>
         <span v-if="running(row.data) && row.data.steps">{{ row.data.step || 0 }} of {{ row.data.steps }}</span>
+        <CallbackStatus :job="row.data" />
         <code>{{ row.id }}</code>
         <CopyText :text="row.id" label="Copy job ID" caption="Copy ID" />
         <button v-if="running(row.data)" class="link" type="button" :disabled="row.operation === 'cancel' || row.cancelling" @click="update(row, 'cancel')">Cancel job</button>

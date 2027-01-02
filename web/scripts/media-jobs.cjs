@@ -13,6 +13,7 @@ const file = (id, content_type = 'image/png') => ({
 async function smoke(page, base) {
   page.setDefaultTimeout(7000);
   const errors = [], queries = [], requests = [];
+  let policy = 'restricted';
   const rows = new Map();
   const models = ['depth', 'segmentation', 'isolation', 'speech'].map(model);
   const speech = '/v1/audio/speech', isolate = '/v1/audio/isolations';
@@ -39,7 +40,7 @@ async function smoke(page, base) {
       return route.fulfill({ contentType: 'image/png', body: png });
     }
     assert.equal(req.headers().authorization, 'Bearer client');
-    if (pathname === '/api/web/status') return send({ role: 'user', models, downloads: [] });
+    if (pathname === '/api/web/status') return send({ role: 'user', models, downloads: [], job_callbacks: { policy, enabled: policy !== 'disabled' } });
     if (pathname === '/v1/audio/voices') return send({ family: 'zonos', data: [{ id: 'tiny', name: 'Tiny' }] });
     if (pathname === '/v1/jobs') {
       queries.push(Object.fromEntries(searchParams));
@@ -59,6 +60,7 @@ async function smoke(page, base) {
         return send({ id: key, deleted: true });
       }
       if (row.status === 'queued') row.status = 'completed';
+      if (row.callback_status) row.callback_status = 'delivered';
       return send({ ...row, result: row.status === 'completed' ? output[row.endpoint] : undefined });
     }
     if (output[pathname]) {
@@ -67,6 +69,7 @@ async function smoke(page, base) {
       requests.push(body);
       const key = id(requests.length);
       const row = { id: key, model: body.model ?? null, object: 'job', endpoint: pathname, status: 'queued', created_at: 1800000000 };
+      if (body.callback_url) row.callback_status = 'pending';
       rows.set(key, row);
       // Some jobs already finish before the client starts polling.
       if (pathname === speech || pathname === isolate) {
@@ -94,11 +97,13 @@ async function smoke(page, base) {
   await background.check();
   await label('Notify a service when this job ends').check();
   const callback = label('Callback URL (optional)');
+  await page.getByText(/only allows approved destinations/).waitFor();
   await callback.fill('http://example.org');
   assert(await button('Build Offline HTML viewer').isDisabled());
   await callback.fill(hook);
   await button('Build Offline HTML viewer').click();
   await text(id(1)).waitFor();
+  await text('Notification pending').waitFor();
   assert.equal(requests[0].model, undefined);
   assert.equal(requests[0].async, true);
   assert.equal(requests[0].file_mode, 'reference');
@@ -107,6 +112,7 @@ async function smoke(page, base) {
   await page.getByRole('link', { name: /Download world.html/ }).waitFor();
   await openJobs.click();
   await link('Download world.html').waitFor();
+  await text('Notification delivered').waitFor();
   assert.equal(await page.locator('iframe, object').count(), 0);
   assert.equal(queries.length, 0);
   await link('Depth').click();
@@ -158,6 +164,7 @@ async function smoke(page, base) {
   const state = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, location.href, history.state]));
   assert.doesNotMatch(state, /signature=|private=|job_|input\.png/);
   await page.setViewportSize({ width: 1280, height: 800 });
+  policy = 'disabled';
   await page.reload();
   await text('Find recent jobs on this server').click();
   await recent.selectOption(id(2));
@@ -173,6 +180,8 @@ async function smoke(page, base) {
   await background.check();
   await button('Estimate depth').click();
   await text(id(5)).waitFor();
+  await text('Job notifications are disabled on this server.').waitFor();
+  assert.equal(await label('Notify a service when this job ends').count(), 0);
   await openJobs.click();
   await button('Save per-frame JSON').waitFor();
   await link('Audio').click();

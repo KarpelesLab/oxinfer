@@ -159,6 +159,7 @@ async function smoke(page, url) {
         }
         videos.push(body);
         latestVideo = {
+          callback_status: body.has('callback_url') ? 'delivered' : undefined,
           id: video, model: body.get('model'), prompt: body.get('prompt'), status: 'completed', progress: 100,
           seed_str: body.get('seed') || '18446744073709551615', seed: 18446744073709551615,
           requested_steps: 8, steps: 7, node: 'worker', seconds: '5', has_audio: false, variants: { video: true },
@@ -800,6 +801,7 @@ async function smoke(page, url) {
   await button('Generate video').click();
   await page.getByTestId('video-player').waitFor();
   assert.equal(videos[0].get('audio_input'), 'file-2');
+  await page.getByText('Notification delivered', { exact: true }).waitFor();
   assert.equal(videos[0].get('callback_url'), hook);
   assert.equal(await callback.count(), 0);
   assert.equal(await notify.isChecked(), false);

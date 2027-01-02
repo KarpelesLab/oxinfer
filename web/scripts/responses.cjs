@@ -36,6 +36,7 @@ async function smoke(page, base) {
       if (body.callback_url?.endsWith('/bad')) return send({ error: { message: 'Invalid ' + body.callback_url } }, 400);
       started.push(body);
       const row = { id: id(started.length), object: 'response', status: 'queued', output: [], model: body.model, background: true };
+      if (body.callback_url) row.callback_status = 'pending';
       stored.set(row.id, row);
       return send({ ...row, callback_url: body.callback_url });
     }
@@ -103,6 +104,7 @@ async function smoke(page, base) {
   });
   await submit.click();
   await text(id(1)).waitFor();
+  await text('Notification pending').waitFor();
   assert.deepEqual(started[0], { ...counted, background: true, callback_url: callback });
   assert.equal(await label('Prompt').inputValue(), '');
   assert(!await notify.isChecked());
@@ -111,9 +113,10 @@ async function smoke(page, base) {
   await label('Callback URL (optional)').fill(callback);
   await page.getByRole('link', { name: 'Chat', exact: true }).click();
   await label('Message').waitFor();
-  stored.set(id(1), complete(stored.get(id(1)), 'incomplete'));
+  stored.set(id(1), { ...complete(stored.get(id(1)), 'incomplete'), callback_status: 'delivered' });
   await page.goBack();
   await text('Token limit reached').waitFor();
+  await text('Notification delivered').waitFor();
   assert.equal(await label('Prompt').inputValue(), 'Second draft');
   assert(!await notify.isChecked());
   await text('The answer').waitFor();

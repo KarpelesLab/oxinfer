@@ -5,7 +5,7 @@ import { gzipSync } from 'node:zlib';
 import { isolate } from '../src/lib/audio.js';
 import { cosine, denseVectors, documentLimit, documentVectors, embedAudio, readDocuments, validCount } from '../src/lib/embeddings.js';
 import { depthAt, inspect } from '../src/lib/vision.js';
-import { callbackIssue, currentJob } from '../src/lib/jobs.js';
+import { callbackIssue, callbackLabel, currentJob } from '../src/lib/jobs.js';
 import { saveReplay, videoSeed } from '../src/lib/videoJobs.js';
 import { validSeed } from '../src/lib/seed.js';
 import { HttpImage, WasmImage, imageFeatures, imageFromJob, wasmImageOptions } from '../src/lib/image.js';
@@ -648,6 +648,11 @@ assert.equal(catalogFamilies([{ kind: 'audio', model: 'inworld/voice-isolator' }
   assert.equal(currentJob(live, { ...live, progress: 10 }), live);
   assert.equal(currentJob(live, { status: 'queued', progress: 0 }), live);
   assert.equal(currentJob(live, done), done);
+  const notified = { ...done, callback_status: 'delivered' };
+  assert.deepEqual(currentJob(notified, { ...done, callback_status: 'pending' }), notified);
+  assert.deepEqual(currentJob(notified, done), notified);
+  assert.equal(callbackLabel(notified), 'Notification delivered');
+  assert.equal(callbackLabel({ callback_status: url }), '');
 }
 
 // Preserve sample values across SSE boundaries without decoding to float

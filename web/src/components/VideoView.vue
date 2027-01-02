@@ -1,4 +1,5 @@
 <script setup>
+import CallbackStatus from './CallbackStatus.vue';
 import OpenWith from './OpenWith.vue';
 import SettingsPanel from './SettingsPanel.vue';
 // Video jobs on the native backend. Use the pipeline advertised for the
@@ -390,6 +391,7 @@ onUnmounted(() => {
             <template v-if="job.elapsed != null && !running(job)"> · {{ fmtSecs(job.elapsed) }} elapsed</template>
           </p>
           <div class="row-actions wrap replay">
+            <CallbackStatus :job="job" />
             <span v-if="jobSeed" class="hint">Seed {{ jobSeed }}</span>
             <button v-if="jobSeed && !joi" type="button" class="link" @click="seed = jobSeed">Reuse seed</button>
             <CopyText v-if="job.prompt" :text="job.prompt" label="Copy video prompt" caption="Copy prompt" />

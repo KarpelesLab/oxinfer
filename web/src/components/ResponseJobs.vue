@@ -1,4 +1,5 @@
 <script setup>
+import CallbackStatus from './CallbackStatus.vue';
 import { computed, nextTick, ref, watch } from 'vue';
 import { modelsOf, store } from '../lib/native.js';
 import { callbackIssue, running, submissionError } from '../lib/jobs.js';
@@ -207,6 +208,7 @@ const statuses = { queued: 'Queued', in_progress: 'Writing', completed: 'Complet
         <article ref="result" v-if="job" :key="selected" aria-label="Selected job" class="stack">
           <div class="row-actions wrap">
             <strong role="status">{{ statuses[data.status] }}</strong>
+            <CallbackStatus :job="data" />
             <span>{{ data.model }}</span>
             <button v-if="running(data)" type="button" class="quiet" :disabled="job.operation === 'cancel'" @click="update(job, 'cancel')">
               {{ job.operation === 'cancel' ? 'Cancelling…' : 'Cancel job' }}

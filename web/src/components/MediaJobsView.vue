@@ -1,7 +1,8 @@
 <script setup>
+import CallbackStatus from './CallbackStatus.vue';
 import { computed, inject, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { fmtBytes, store } from '../lib/native.js';
-import { running } from '../lib/jobs.js';
+import { callbackLabel, currentJob, running } from '../lib/jobs.js';
 import { expired, linkExpired } from '../lib/files.js';
 import { mediaJobId } from '../lib/backgroundJobs.js';
 import { labels, jobLabel, mediaOutputs } from '../lib/mediaJobs.js';
@@ -35,7 +36,7 @@ async function list() {
   try {
     const page = await store.api.get('v1/jobs?' + query, { signal });
     if (signal.aborted) return;
-    recent.value = page.data.filter(item => mediaJobId(item.id));
+    recent.value = page.data.filter(item => mediaJobId(item.id)).map(item => currentJob(null, item));
     more.value = page.has_more;
   } catch (e) {
     if (!signal.aborted) recentError.value = e.message;
@@ -45,7 +46,7 @@ async function list() {
 }
 function jobName(item) {
   const time = item.created_at && new Date(1000 * item.created_at).toLocaleTimeString();
-  return [time, item.cancel_requested ? 'Cancelling' : statuses[item.status], jobLabel(item), item.id.slice(-8)].filter(Boolean).join(' · ');
+  return [time, item.cancel_requested ? 'Cancelling' : statuses[item.status], jobLabel(item), callbackLabel(item), item.id.slice(-8)].filter(Boolean).join(' · ');
 }
 watch([endpoint, status], list);
 
@@ -57,8 +58,8 @@ const record = ref(null);
 const stats = computed(() => data.value?.endpoint === '/v1/videos/depth' && data.value.result?.per_frame ? data.value.result : null);
 const cancelling = computed(() => running(data.value) && (job.value.cancelling || job.value.operation === 'cancel'));
 
-watch(data, v => {
-  outputs.value = v?.status === 'completed' ? mediaOutputs(v, store.api.files) : [];
+watch(() => data.value?.result, () => {
+  outputs.value = data.value?.status === 'completed' ? mediaOutputs(data.value, store.api.files) : [];
 }, { immediate: true });
 watch(selected, () => {
   // A completed job may have been waiting in another view for some time.
@@ -143,6 +144,7 @@ function pauseOthers(event) {
           <h2>{{ jobLabel(data) }}</h2>
           <div class="row-actions wrap">
             <strong role="status">{{ cancelling ? 'Cancelling' : statuses[data.status] }}</strong>
+            <CallbackStatus :job="data" />
             <template v-if="running(data)">
               <span v-if="data.stage">{{ data.stage }}</span>
               <span v-if="data.steps">{{ data.step || 0 }} of {{ data.steps }}</span>

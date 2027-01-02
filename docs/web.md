@@ -346,6 +346,18 @@ Leave the field blank to skip the notification.
 The page clears this address on submission, when you change models and when
 you leave Video. **Run again** always skips notifications.
 
+**Notification pending**, **Notification delivered** and **Notification
+failed** describe the [callback](server.md#https-job-callbacks) separately
+from the job outcome. Delivered means the receiver acknowledged the
+request. Video, Image, Media jobs and Background replies show this status
+when the server supplies it. If delivery is still pending after completion,
+use **Refresh job**. Video updates its list automatically.
+
+The form shows whether this server allows public HTTPS destinations,
+only approved destinations or no notifications. In a cluster the video
+worker uses its own settings. The submitting server sends callbacks for
+all other jobs.
+
 ### Working across tools
 
 Chat, Image, Speak, OCR and Transcribe keep working while you visit

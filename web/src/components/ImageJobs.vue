@@ -1,4 +1,5 @@
 <script setup>
+import CallbackStatus from './CallbackStatus.vue';
 // Background image jobs run independently of the current model. Keep the
 // job panel and in-flight IDs available while browsing other tools.
 import { computed, ref, watch } from 'vue';
@@ -120,6 +121,7 @@ watch([data, () => props.enabled, () => props.busy], ([v, enabled, busy]) => {
     <div v-if="job" :key="selected" class="record">
       <div class="row-actions wrap">
         <strong role="status">{{ cancelling ? 'Cancelling' : statuses[data.status] }} · {{ data.model }}</strong>
+        <CallbackStatus :job="data" />
         <template v-if="running(data)">
           <span v-if="data.steps">Step {{ data.step || 0 }} of {{ data.steps }}</span>
           <span v-else-if="data.stage">{{ data.stage }}</span>

@@ -29,7 +29,10 @@ export function useBackgroundJobs(api, type) {
   function remember(data, input = '') {
     const { id } = checked(data);
     const summary = input.trim().slice(0, 100);
-    jobs.value.unshift({ id, summary, cancelling: !!data.cancel_requested, data: markRaw(currentJob(null, data)), error: '', operation: '', revision: 0 });
+    jobs.value.unshift({
+      id, summary, cancelling: !!data.cancel_requested, data: markRaw(currentJob(null, data)),
+      error: '', operation: '', revision: 0, deliveryChecks: 0,
+    });
     selected.value = id;
     return jobs.value[0];
   }
@@ -55,7 +58,13 @@ export function useBackgroundJobs(api, type) {
       }
       const result = operation === 'cancel' ? await api.post(url + '/cancel', {}, { signal }) : await api.get(url, { signal });
       if (revision === row.revision) {
-        row.data = markRaw(currentJob(row.data, checked(result, row.id)));
+        const next = currentJob(row.data, checked(result, row.id));
+        // A callback update must not replace a signed URL during playback.
+        if (operation === 'delivery') {
+          if (next.callback_status !== row.data.callback_status) row.data = markRaw({ ...row.data, callback_status: next.callback_status });
+          return;
+        }
+        row.data = markRaw(next);
         // Some pipelines can stop only between steps. An accepted
         // cancellation can still report in_progress for several polls.
         if (operation === 'cancel' || row.data.cancel_requested) row.cancelling = running(row.data);
@@ -85,11 +94,22 @@ export function useBackgroundJobs(api, type) {
   }
 
   const active = computed(() => jobs.value.some(j => running(j.data) && !j.error));
+  // Delivery can finish shortly after inference. Bound these checks and
+  // keep the result usable even if the receiver never responds.
+  const deliveryPending = row => row.data.callback_status === 'pending' && row.deliveryChecks < 3;
+  const polling = computed(() => active.value || jobs.value.some(row => !row.error && deliveryPending(row)));
   function poll() {
     if (document.hidden) return;
-    for (const row of jobs.value) if (!row.error && running(row.data)) update(row);
+    for (const row of jobs.value) {
+      if (row.error || row.operation) continue;
+      if (running(row.data)) update(row);
+      else if (deliveryPending(row)) {
+        row.deliveryChecks++;
+        update(row, 'delivery');
+      }
+    }
   }
-  watch(active, (busy, _, cleanup) => {
+  watch(polling, (busy, _, cleanup) => {
     if (!busy) return;
     const timer = setInterval(poll, 2500);
     document.addEventListener('visibilitychange', poll);
