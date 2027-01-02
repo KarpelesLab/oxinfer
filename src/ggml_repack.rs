@@ -229,6 +229,30 @@ pub(super) fn plain_blocks(kind: GgmlType, data: &[u8], rb: usize, r: usize, b0:
     }
 }
 
+/// Restore a contiguous range of CPU-interleaved rows to GGUF storage order.
+/// One disjoint destination slice per task avoids allocating a buffer per row.
+#[cfg(all(feature = "gpu", target_pointer_width = "64", not(target_arch = "wasm32")))]
+pub(crate) fn restore_rows(m: &super::GgufMatrix, first: usize, out: &mut [u8]) {
+    let rb = m.row_bytes();
+    let blocks = m.n_in / m.kind.block_size();
+    debug_assert!(m.x4 && out.len().is_multiple_of(rb));
+    let rows = (256 * 1024 / rb).max(1).next_multiple_of(4);
+    let restore = |start: usize, chunk: &mut [u8]| {
+        for (r, dst) in chunk.chunks_exact_mut(rb).enumerate() {
+            plain_blocks(m.kind, &m.data, rb, start + r, 0, blocks, dst);
+        }
+    };
+    if let Some(pool) = crate::pool::current()
+        && pool.threads() > 1
+        && out.len() > rows * rb
+    {
+        let chunks: Vec<_> = out.chunks_mut(rows * rb).map(std::sync::Mutex::new).collect();
+        pool.run(chunks.len(), &|i| restore(first + i * rows, &mut chunks[i].lock().unwrap()));
+    } else {
+        restore(first, out);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +284,22 @@ mod tests {
                 plain_blocks(kind, &data[1..], rb, r, 0, n_in / kind.block_size(), &mut row);
                 assert_eq!(row, original[1 + r * rb..1 + (r + 1) * rb], "{kind} row {r}");
             }
+        }
+    }
+
+    #[cfg(all(feature = "gpu", target_pointer_width = "64", not(target_arch = "wasm32")))]
+    #[test]
+    fn parallel_restore_preserves_partial_first_and_last_group() {
+        use crate::ggml::{GgufMatrix, random_blocks};
+        crate::pool::configure(3);
+        let (n, k) = (544, 1536);
+        for kind in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K] {
+            let bytes = random_blocks(kind, n * k / kind.block_size(), &mut 11);
+            let m = GgufMatrix::from_bytes(kind, &bytes, n, k).unwrap().to_interleaved().unwrap();
+            let rb = m.row_bytes();
+            let mut out = vec![0; (n - 6) * rb];
+            restore_rows(&m, 1, &mut out);
+            assert_eq!(out, bytes[rb..(n - 5) * rb], "{kind}");
         }
     }
 

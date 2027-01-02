@@ -1241,23 +1241,47 @@ impl VulkanBackend {
                 None => return false,
             }
         }
-        let cap = st.up.size as usize;
-        for (off, bytes) in parts {
-            for (i, piece) in bytes.chunks(cap).enumerate() {
-                // SAFETY: a piece is at most the staging buffer's size.
-                unsafe { std::ptr::copy_nonoverlapping(piece.as_ptr(), st.up.ptr, piece.len()) };
-                let region = BufferCopy {
-                    src_offset: 0,
-                    dst_offset: off + (i * cap) as u64,
-                    size: piece.len() as u64,
-                };
-                if !self.begin(st) {
-                    return false;
+        // Every nonempty part starts at the end of its predecessor. A
+        // multiple of eight rows ensures the parts are whole words.
+        // Fill a staging window across part boundaries. Scales, offsets and
+        // IQ tables can travel with the weights in one queue submission.
+        let cap = st.up.size as usize & !3;
+        if cap == 0 {
+            return false;
+        }
+        let len = buf.size as usize;
+        for start in (0..len).step_by(cap) {
+            let end = len.min(start.saturating_add(cap));
+            let mut written = 0;
+            for &(off, bytes) in parts {
+                let off = off as usize;
+                let lo = off.max(start);
+                let hi = (off + bytes.len()).min(end);
+                if lo >= hi {
+                    continue;
                 }
-                unsafe { self.core.vk.vkCmdCopyBuffer(st.cmd, st.up.buffer, buf.buffer, 1, &region) };
-                if !self.run(st) {
-                    return false;
+                // SAFETY: each destination range is in this mapped window,
+                // and the source is its intersection with this part.
+                unsafe {
+                    let dst = st.up.ptr.add(lo - start);
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr().add(lo - off), dst, hi - lo);
                 }
+                written = written.max(hi - start);
+            }
+            if written == 0 {
+                continue;
+            }
+            let region = BufferCopy {
+                src_offset: 0,
+                dst_offset: start as u64,
+                size: written as u64,
+            };
+            if !self.begin(st) {
+                return false;
+            }
+            unsafe { self.core.vk.vkCmdCopyBuffer(st.cmd, st.up.buffer, buf.buffer, 1, &region) };
+            if !self.run(st) {
+                return false;
             }
         }
         true
@@ -1369,7 +1393,6 @@ impl VulkanBackend {
         } else {
             (USAGE_STORAGE, Place::Shared)
         };
-        let mut st = self.st.lock().unwrap();
         let mut row0 = 0;
         let mut plain = Vec::new();
         while row0 < n_out {
@@ -1379,17 +1402,18 @@ impl VulkanBackend {
             let s_off = (rows * q_row).next_multiple_of(4);
             let o_off = (s_off + rows * s_row + grid.len()).next_multiple_of(4);
             let size = (o_off + rows * o_row).next_multiple_of(16);
-            // Dropping `dw` on failure frees the chunks made so far.
-            let mut buf = self.core.create_buf(size as u64, usage, place, !self.staged, Some(VRAM_RESERVE))?;
             let values = if let Some(m) = interleaved {
-                plain.clear();
-                for r in row0..row0 + rows {
-                    plain.extend_from_slice(&m.plain_row(r));
-                }
+                // Reuse a single bounded chunk and keep the queue unlocked
+                // while CPU workers restore the GGUF order.
+                plain.resize(rows * q_row, 0);
+                crate::ggml::repack::restore_rows(m, row0, &mut plain);
                 plain.as_slice()
             } else {
                 &q[row0 * q_row..(row0 + rows) * q_row]
             };
+            let mut st = self.st.lock().unwrap();
+            // Dropping `dw` on failure frees the chunks made so far.
+            let mut buf = self.core.create_buf(size as u64, usage, place, !self.staged, Some(VRAM_RESERVE))?;
             let ok = self.fill(
                 &mut st,
                 &buf,
@@ -2203,6 +2227,11 @@ mod tests {
             let x = input(t, n_in, &mut seed);
             let formats = [WeightRef::Bf16(&w), WeightRef::Q8(&q8), WeightRef::Q4(&q4), WeightRef::Q4(&qa)];
             let whole: Vec<Vec<f32>> = formats.iter().map(|w| run_matmul(&be, w, n_out, n_in, &x, t)).collect();
+            // Force boundaries inside both values and scales. The last
+            // staging window can also contain the affine offsets.
+            if be.staged {
+                be.st.get_mut().unwrap().up.size = (8 << 10) + 36;
+            }
             let (range, alloc) = (be.range_limit, be.alloc_limit);
             for (w, r) in formats.iter().zip(&whole) {
                 // Within 40 KiB: 64 rows of bf16 (512 bytes each) per chunk, so 7 chunks; 128
