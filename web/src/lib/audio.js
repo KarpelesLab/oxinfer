@@ -108,29 +108,45 @@ export function wavResult(files, audio, name) {
   return new Blob([decodeBase64(data)], { type: 'audio/wav' });
 }
 
-// One isolation pass returns two float32 WAVs. Keep the original input
-// bytes and sample rate, even if the browser cannot play that format.
-export function isolationForm(api, model, file, options) {
+// The JSON response carries both tracks. A single track can use a
+// smaller binary response or raw float32 for an audio editor.
+export function isolationBytes(duration, rate, format) {
+  if (!(duration > 0 && rate > 0)) return undefined;
+  const samples = Math.ceil(duration * rate);
+  return format === 'pcm' ? samples * 4 : format === 'wav16' ? 44 + samples * 2 :
+    (format === 'json' ? 2 : 1) * (58 + samples * 4);
+}
+
+export function isolationForm(api, model, file, options, large = false) {
   const body = new FormData();
   body.append('model', model);
   appendMedia(body, 'file', file);
-  body.append('response_format', 'json');
-  if (api.files?.reference()) body.append('file_mode', 'reference');
+  if (!options.response_format) body.append('response_format', 'json');
+  if (api.files?.reference(large)) body.append('file_mode', 'reference');
   for (const [key, value] of Object.entries(options)) {
     if (value !== '') body.append(key, value);
   }
   return body;
 }
 
-export function isolationResult(api, data) {
+export function isolationResult(api, data, options = {}) {
+  if (options.response_format && options.response_format !== 'json') {
+    const track = options.output;
+    const raw = options.response_format === 'pcm';
+    const name = track + (raw ? '.f32' : '.wav');
+    if (data?.status === 'unavailable') throw new Error('This track expired or was removed.');
+    const item = data instanceof Blob ? data : api.files.remember(data, { name, type: raw ? 'application/octet-stream' : 'audio/wav' });
+    return { [track]: item, rate: options.output_sample_rate, format: options.response_format };
+  }
   return {
     duration: data.duration, rate: data.sample_rate, seconds: data.seconds,
     voice: wavResult(api.files, data.voice, 'voice.wav'), background: wavResult(api.files, data.background, 'background.wav'),
   };
 }
 
-export async function isolate(api, model, file, options, signal) {
-  const body = isolationForm(api, model, file, options);
+export async function isolate(api, model, file, options, signal, large = false) {
+  const body = isolationForm(api, model, file, options, large);
   const response = await api.raw('v1/audio/isolations', { method: 'POST', body, signal });
-  return isolationResult(api, await response.json());
+  const json = body.get('response_format') === 'json' || response.headers.get('content-type')?.includes('application/json');
+  return isolationResult(api, json ? await response.json() : await response.blob(), options);
 }

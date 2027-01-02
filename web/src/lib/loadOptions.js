@@ -15,7 +15,7 @@ const fractional = {
 };
 const minima = { prompt_rows: 0, decode_share: 0, prompt_checkpoints: 0, lookup_min_match: 2 };
 const maxima = { decode_share: 95, lookup_tokens: 14 };
-const normalize = key => key === 'mtp_fixed' ? 'draft_fixed' : key;
+const normalize = key => key === 'mtp_fixed' ? 'draft_fixed' : key === 'f32_weights' ? 'precision' : key;
 
 // Keep edits while toggling controls, but don't send a hidden value or
 // let it change a cluster placement.

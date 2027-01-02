@@ -10,7 +10,8 @@ async function smoke(page, base) {
     params_b: 3, download_gb: 2, variants: [{ label: 'bf16', memory_gb: 4, runs_on: 'gpu' }],
   });
   const models = [model('sdxl', 'image', ['text-to-image', 'size-conditioning']),
-    model('chat', 'chat', ['text']), model('editor', 'image', ['image-edit', 'inpainting'])];
+    model('chat', 'chat', ['text']), model('editor', 'image', ['image-edit', 'inpainting']),
+    model('isolator', 'audio', ['audio-input', 'voice-isolation'])];
   const errors = [], loads = [];
   page.on('pageerror', e => errors.push(e.message));
   await page.route(/\/(api|v1)\//, async route => {
@@ -87,6 +88,16 @@ async function smoke(page, base) {
   await load.waitFor();
   assert.equal(await dialog.locator('.adapters').count(), 0);
   await button('Close').click();
+  await button('Set up org/isolator').click();
+  await text('Voice isolation checkpoint').click();
+  await dialog.getByRole('combobox', { name: 'Processing mode' }).selectOption('streaming');
+  await dialog.getByRole('combobox', { name: 'Weight precision' }).selectOption('bf16');
+  await dialog.getByRole('combobox', { name: 'Device' }).selectOption('cpu');
+  await text('Name and options').click();
+  await dialog.getByLabel(/Model options/).fill('f32_weights=true');
+  assert.ok(await load.isDisabled());
+  await dialog.getByLabel(/Model options/).fill('');
+  assert.deepEqual(await submit(), { model: 'org/isolator', options: { mode: 'streaming', precision: 'bf16', device: 'cpu' } });
   await page.getByLabel('Model spec', { exact: true }).fill('/models/custom');
   await button('Set up…').click();
   await text('LoRA adapters').click();

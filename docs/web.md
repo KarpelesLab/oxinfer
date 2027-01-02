@@ -123,7 +123,7 @@ before that.
 | **Transcribe** | Choose [one or more audio or video files](#reviewing-a-recording) or record a 16 kHz WAV in the page. Work here or [run in the background](#media-jobs). Transcribe or, when supported, translate into English. View timed segments. Copy or download plain text, SRT or WebVTT. Options include language, word timings, temperature, beam size and an initial prompt. For [GigaAM Emo](gigaam.md), view the predicted label and probabilities for the whole recording, copy the label or download the scores as JSON. |
 | **Speak** | For [ZONOS3-Small](zonos.md#http-mcp-and-the-web-ui), describe a voice, add reference clips or generate a sound. The model also appears in **Chat** for questions and captions and in **Transcribe** with a translation target. Select a [named voice](server.md#spoken-replies-lfm3-omni-haru) or give a voice reference on supported models. Supply the reference transcript when prompted. Drama and compatible Orpheus checkpoints take up to 16 reference clips. Speech models can generate up to 64 clips at once with one line per clip and a shared reference or individual voice IDs. ZONOS3 also exposes speaker conditioning and speaking rate. LFM3-Omni produces one clip per request. |
 | **Voice chat** | Ask for a spoken reply from [LFM3-Omni or Haru](server.md#spoken-replies-lfm3-omni-haru). Start with a recording. LFM3-Omni also accepts typed questions, images and a visual token budget. For Haru, set a character card, optional voice reference, longest answer and silence cutoff. Both offer sampling controls and [live playback](#listening-while-a-model-generates-speech). Copy the transcript, download a WAV or open the recording in another tool. |
-| **Isolate** | [Separate voice and background](voice-isolation.md) from a recording, listen to each track, and download the two float32 WAVs. Choose an output sample rate or keep the original. Load the model with `mode=streaming` for the realtime checkpoint. |
+| **Isolate** | [Separate voice and background](voice-isolation.md) from a recording. Download both tracks as mono float32 WAVs or request just the voice or background. A single track can use 16-bit PCM WAV, float32 WAV or raw little-endian float32. Choose an output sample rate or keep the original. |
 | **Separate** | Split a recording into [music stems](#separating-music), switch between tracks at the same playback position and download each WAV. |
 | **Speech regions** | [Locate speech](#finding-speech) in a recording. Inspect probabilities, play individual intervals, export timestamps and send clips to Transcribe. |
 | **Video** | Start, follow, cancel or delete jobs and download the available video and audio tracks. The draft and active uploads stay in the tab while you use other tools. Check which worker ran a job, reuse its seed or choose *Run again* to submit the same inputs and settings without overwriting your draft. Replay keeps up to eight seeded requests within a 32 MiB budget. It needs the original model and unexpired inputs. The selected pipeline determines the settings. MiniMax-H3 offers motion guidance and Ref2VA inputs. LTX offers audio, retakes, guidance, conditioning videos and adapter options. MAGI-2 preview accepts an optional refinement size and, with an image encoder, a first frame or reference images. LongCat and Joi offer portrait and speech inputs. |
@@ -502,6 +502,20 @@ Use **Use in chat** on recognized text or a transcript to start a message.
 destination before sending it. If there is already a draft, choose to append
 the incoming text, replace the draft, or keep it. These actions pass text
 in memory and never put it in a link.
+
+### Isolating a voice
+
+Open **Models** and set up `inworld/voice-isolator`. Under **Voice isolation
+checkpoint**, choose Offline or Realtime. The loader defaults to float32
+weights. Bfloat16 reduces weight memory and can change the output.
+
+In **Audio → Isolate**, choose a recording. The default returns both tracks
+in one pass. For just the voice, **Voice only** and **16-bit PCM WAV** use
+about a quarter of the output space at the same sample rate. For a raw
+float32 download, note the rate before opening it in an audio editor.
+Use **Processing options** to adjust offline window length, overlap and
+passes, or realtime look-ahead, block size, cache and crossfade. Both
+checkpoints take a complete recording.
 
 ### Separating music
 

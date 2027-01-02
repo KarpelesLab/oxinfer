@@ -69,13 +69,15 @@ async function compareFiles() {
 const variants = computed(() => props.model?.variants || []);
 // Start with the precision chosen in Compare, otherwise the recommendation.
 const chosen = computed(() => variants.value[variant.value]);
-const allowAdapters = supportsAdapters(props.model);
+const isolator = props.model?.kind === 'isolation' || props.model?.capabilities?.includes('voice-isolation') ||
+  props.spec.toLowerCase() === 'inworld/voice-isolator';
+const allowAdapters = !isolator && supportsAdapters(props.model);
 const adapters = ref(newAdapters(allowAdapters ? props.model?.kind || '' : ''));
-const guessChat = computed(() => props.model ? props.model.kind === 'chat' : adapters.value.target !== 'image');
+const guessChat = computed(() => !isolator && (props.model ? props.model.kind === 'chat' : adapters.value.target !== 'image'));
 const tuning = ref({});
 const parsed = computed(() => {
   const selected = /--quant (\S+)/.exec(chosen.value?.args || '')?.[1] || (!props.model && guessChat.value && quant.value);
-  return buildLoadOptions(selected, guessChat.value ? tuning.value : {}, extra.value,
+  return buildLoadOptions(selected, guessChat.value || isolator ? tuning.value : {}, extra.value,
     { ...adapters.value, explicitKind: !props.model });
 });
 const options = computed(() => parsed.value.options);
@@ -463,6 +465,32 @@ onUnmounted(() => { watching?.abort(); cancelPlacement(); });
           </select>
         </label>
         <ChatLoadSettings v-if="guessChat" v-model="tuning" :defaults="remote ? undefined : store.status?.chat_defaults" />
+        <details v-if="isolator" class="more">
+          <summary>Voice isolation checkpoint</summary>
+          <label class="block">Processing mode
+            <select class="field" v-model="tuning.mode">
+              <option :value="undefined">Default (offline)</option>
+              <option value="offline">Offline</option>
+              <option value="streaming">Realtime</option>
+            </select>
+          </label>
+          <p class="hint">Offline uses overlapping windows. Realtime uses a limited look-ahead. Both accept a complete recording in Isolate.</p>
+          <label class="block">Weight precision
+            <select class="field" v-model="tuning.precision">
+              <option :value="undefined">Default (float32)</option>
+              <option value="f32">32-bit float</option><option value="bf16">16-bit bfloat</option>
+            </select>
+          </label>
+          <p class="hint">Bfloat16 saves memory and can change the output.</p>
+          <label class="block">Device
+            <select class="field" v-model="tuning.device">
+              <option :value="undefined">Server default</option>
+              <option value="cpu">CPU</option><option value="cuda">CUDA</option>
+              <option value="metal">Metal</option><option value="vulkan">Vulkan</option>
+            </select>
+          </label>
+          <p v-if="tuning.device" class="hint">The first model sets the process device. A running server may already have chosen one.</p>
+        </details>
         <AdapterSettings v-if="allowAdapters" v-model="adapters" :choose="!model" />
         <details class="more">
           <summary>Name and options</summary>

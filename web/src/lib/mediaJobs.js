@@ -43,7 +43,7 @@ export function mediaOutputs(job, files) {
   } else if (job.endpoint === '/v1/videos/depth') add(data, type === 'video/mp4' ? 'depth.mp4' : 'depth.f32');
   else if (job.endpoint === '/v1/images/depth') add(data, type === 'image/png' ? 'depth.png' : 'depth.f32');
   else if (job.endpoint === '/v1/images/segment') add(data, 'mask.png');
-  else if (job.endpoint === '/v1/audio/isolations') add(data, 'voice.wav');
+  else if (job.endpoint === '/v1/audio/isolations') add(data, type === 'application/octet-stream' ? 'isolated.f32' : 'isolated.wav');
   else if (job.endpoint === '/v1/audio/speech') add(data, type === 'audio/pcm' ? 'speech.pcm' : 'speech.wav');
   add(data.png, 'depth.png');
   add(data.png16, 'inverse-depth.png');
