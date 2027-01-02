@@ -337,6 +337,29 @@ compared with the build before the decoder and threadgroup changes. The
 order of sums can change log probabilities. This checks the dispatch limit
 on the M3 Ultra. Performance on other chips will vary.
 
+### Projecting the labels in a transcript
+
+When a transcript uses a small part of the BF16 timestamp vocabulary,
+the CTC head projects just its distinct labels and the blank. A Viterbi
+path takes one score at each frame. Restricting log-softmax to those
+labels adds the same constant to each path at that frame. Near-tied paths
+can still differ after rounding, so exact mode keeps the full vocabulary.
+If a short recording needs two CTC frames per encoder position, both
+frames read the same row without copying the score matrix.
+
+For 400 encoder positions, the released 14,965-class head used a 22.8 MiB
+score buffer. With 40 distinct labels including the blank it needs 62.5 KiB.
+In the M3 Ultra BF16 runs above, comparing the adaptive encoder before
+and after this additional change, total time for 15.65, 62.58 and 219.03
+seconds of English went from 225 to 220, 604 to 586 and 1,604 to 1,545 ms,
+respectively. All transcript fields except timing statistics matched.
+The 14-language speech check retained all 254 word times.
+
+On the same machine with `--device cpu` and five timed runs per build,
+the 62.58 s input took 2,722 and 2,664 ms, respectively. Encoder and
+decoder timings also varied by about 40 ms in total. The wall time
+difference includes that variation.
+
 ### DGX Spark (GB10)
 
 One DGX Spark (GB10, sm_121, 20 Arm cores), December 9, the machine's cluster server idle; 321.3

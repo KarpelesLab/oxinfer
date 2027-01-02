@@ -170,18 +170,75 @@ fn casefold(s: &str) -> String {
     out
 }
 
+/// CTC needs only the blank and the labels present in the generated transcript.
+/// All candidate paths visit each frame once, so a different log-softmax
+/// normalizer for that frame shifts all scores by the same amount. Keep the
+/// full classifier in exact mode for identical rounding on near ties.
+fn ctc_scores(weight: &Lin, bias: &[f32], hidden: &[f32], d: usize, labels: &mut [u32], blank: &mut u32, exact: bool) -> (Vec<f32>, usize) {
+    let n = hidden.len() / d;
+    let mut selected_bias = Vec::new();
+    let (mut y, bias) = if let crate::model::Weight::Bf16(w, _) = &weight.w
+        && !exact
+        && weight.fold.is_none()
+        && weight.lora_delta().is_none()
+        && labels.len() < bias.len() / 4
+    {
+        let mut ids = labels.to_vec();
+        ids.push(*blank);
+        ids.sort_unstable();
+        ids.dedup();
+        let mut rows = Vec::with_capacity(ids.len() * d);
+        selected_bias.reserve(ids.len());
+        for &id in &ids {
+            let i = id as usize;
+            rows.extend_from_slice(&w[i * d..(i + 1) * d]);
+            selected_bias.push(bias[i]);
+        }
+        for label in labels.iter_mut().chain(std::iter::once(blank)) {
+            *label = ids.binary_search(label).unwrap() as u32;
+        }
+        // A small, per-chunk selection. Avoid making a temporary device weight.
+        let mut y = vec![0f32; n * ids.len()];
+        matmul(&rows, ids.len(), d, hidden, n, &mut y);
+        (y, selected_bias.as_slice())
+    } else {
+        let mut y = vec![0f32; n * bias.len()];
+        linear(weight, bias.len(), d, hidden, n, &mut y);
+        (y, bias)
+    };
+    let c = bias.len();
+    for_chunks(&mut y, c, n > 1, |_, r| {
+        for (v, &b) in r.iter_mut().zip(bias) {
+            *v += b;
+        }
+        let m = r.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let lse = m + r.iter().map(|&v| (v - m).exp()).sum::<f32>().ln();
+        for v in r.iter_mut() {
+            *v -= lse;
+        }
+    });
+    (y, c)
+}
+
 /// torchaudio's `forced_align` (CPU): the Viterbi path of the CTC labels `targets` over the
 /// frames of `log_probs` (`[t, classes]`), as the class of each frame. None when the frames are
 /// too few.
 pub fn forced_align(log_probs: &[f32], classes: usize, targets: &[u32], blank: u32) -> Option<Vec<u32>> {
-    let t_len = log_probs.len() / classes;
+    forced_align_repeated(log_probs, classes, targets, blank, 1)
+}
+
+fn forced_align_repeated(log_probs: &[f32], classes: usize, targets: &[u32], blank: u32, repeat: usize) -> Option<Vec<u32>> {
+    if blank as usize >= classes || !log_probs.len().is_multiple_of(classes) || targets.iter().any(|&t| t as usize >= classes) {
+        return None;
+    }
+    let t_len = (log_probs.len() / classes).checked_mul(repeat)?;
     let l = targets.len();
     let s = 2 * l + 1;
     let r = (1..l).filter(|&i| targets[i] == targets[i - 1]).count();
     if t_len < l + r || t_len == 0 {
         return None;
     }
-    let lp = |t: usize, c: u32| log_probs[t * classes + c as usize];
+    let lp = |t: usize, c: u32| log_probs[(t / repeat) * classes + c as usize];
     let label = |i: usize| if i.is_multiple_of(2) { blank } else { targets[i / 2] };
     let mut alphas = vec![f32::NEG_INFINITY; 2 * s];
     let mut back = vec![0u8; t_len * s];
@@ -486,24 +543,6 @@ impl<'a> Aligner<'a> {
         Ok(out)
     }
 
-    /// The word timestamp head's log-probabilities `[n, classes]` on the block it reads.
-    fn ctc_log_probs(&self, hidden: &[f32], n: usize) -> Vec<f32> {
-        let c = self.classes;
-        let mut y = vec![0f32; n * c];
-        linear(&self.ctc, c, self.enc_d, &hidden[..n * self.enc_d], n, &mut y);
-        for_chunks(&mut y, c, n > 1, |_, r| {
-            for (v, &b) in r.iter_mut().zip(&self.ctc_b) {
-                *v += b;
-            }
-            let m = r.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let lse = m + r.iter().map(|&v| (v - m).exp()).sum::<f32>().ln();
-            for v in r.iter_mut() {
-                *v -= lse;
-            }
-        });
-        y
-    }
-
     /// `[frames, h]` columns of a convolution of width `k` (dilation `dil`, "same" padding) over
     /// `x` (`[frames, ch]`), input channel-major then tap, as the weights are laid out.
     fn unfold(x: &[f32], frames: usize, ch: usize, k: usize, dil: usize) -> Vec<f32> {
@@ -595,7 +634,7 @@ impl<'a> Aligner<'a> {
                 .with_context(|| format!("encoder block {l} was not kept"))
         };
         let words = self.words(main, text, no_space)?;
-        let labels: Vec<u32> = words.iter().flat_map(|w| w.1.iter().copied()).collect();
+        let mut labels: Vec<u32> = words.iter().flat_map(|w| w.1.iter().copied()).collect();
         if labels.is_empty() {
             return Ok((Vec::new(), None));
         }
@@ -610,16 +649,25 @@ impl<'a> Aligner<'a> {
                 )),
             ));
         };
-        let mut lp = self.ctc_log_probs(tap(self.ctc_layer)?, n);
-        if split > 1 {
-            lp = lp.chunks(self.classes).flat_map(|r| r.iter().chain(r.iter()).copied()).collect();
+        if labels.iter().any(|&label| label as usize >= self.classes) {
+            bail!(
+                "alignment tokenizer returned a label beyond the CTC head's {} classes",
+                self.classes
+            );
         }
-        let path = forced_align(&lp, self.classes, &labels, self.blank).context("forced alignment failed")?;
+        let mut blank = self.blank;
+        let (lp, classes) = ctc_scores(
+            &self.ctc,
+            &self.ctc_b,
+            &tap(self.ctc_layer)?[..n * self.enc_d],
+            self.enc_d,
+            &mut labels,
+            &mut blank,
+            crate::gpu::exact(),
+        );
+        let path = forced_align_repeated(&lp, classes, &labels, blank, split).context("forced alignment failed")?;
         let step = self.sub_factor / split;
-        let spans: Vec<(usize, usize)> = merge_tokens(&path, self.blank)
-            .into_iter()
-            .map(|(a, b)| (a * step, b * step))
-            .collect();
+        let spans: Vec<(usize, usize)> = merge_tokens(&path, blank).into_iter().map(|(a, b)| (a * step, b * step)).collect();
         let mut it = spans.into_iter();
         let mut word_spans: Vec<(String, usize, usize)> = Vec::new();
         for (w, l) in &words {
@@ -666,5 +714,55 @@ impl<'a> Aligner<'a> {
                 )),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctc_compact_repeated_labels_and_split_frames() {
+        // Nonzero blank, unordered targets and an unused class with large logits.
+        let mut w = [0u16; 64 * 32];
+        let mut b = [0.0f32; 64];
+        b[41] = 8.;
+        b[52] = 1.;
+        for (i, id) in [52, 9, 31].into_iter().enumerate() {
+            w[id * 32 + i] = (3.0f32.to_bits() >> 16) as u16;
+        }
+        let weight = Lin::bf16(&w);
+        let mut hidden = vec![0.0; 32 * 5];
+        for (t, i) in [0, 2, 0, 2, 1].into_iter().enumerate() {
+            hidden[t * 32 + i] = 1.;
+        }
+        let run = |exact| {
+            let mut labels = [31, 31, 9];
+            let mut blank = 52;
+            let (lp, classes) = ctc_scores(&weight, &b, &hidden, 32, &mut labels, &mut blank, exact);
+            let align = |scores: &[f32], repeat| {
+                let path = forced_align_repeated(scores, classes, &labels, blank, repeat).unwrap();
+                merge_tokens(&path, blank)
+            };
+            let ordinary = align(&lp, 1);
+            let split = align(&lp, 2);
+            let twice: Vec<_> = lp.chunks_exact(classes).flat_map(|r| r.iter().chain(r).copied()).collect();
+            assert_eq!(split, align(&twice, 1));
+            (classes, (ordinary, split))
+        };
+        let (classes, expected) = run(true);
+        assert_eq!(classes, 64);
+        assert_eq!(expected.0, [(1, 2), (3, 4), (4, 5)]);
+        let (classes, actual) = run(false);
+        assert_eq!(classes, 3);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn ctc_rejects_malformed_classes() {
+        assert_eq!(forced_align(&[], 0, &[], 0), None);
+        assert_eq!(forced_align(&[0.0; 7], 2, &[1], 0), None);
+        assert_eq!(forced_align(&[0.0; 8], 2, &[2], 0), None);
+        assert_eq!(forced_align(&[0.0; 8], 2, &[1], 2), None);
     }
 }
