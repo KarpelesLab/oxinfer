@@ -532,6 +532,36 @@ tokens after the first 128 tokens of `tools/bench/corpus.txt`. Both cache
 settings matched the earlier top-five log probabilities bit for bit over
 32 steps after the 128- and 512-token prompts.
 
+For Qwen4's four streams of width 2,048, the last three stages of the
+8,192-value hyper-connection transform now use fixed loop counts. Each
+thread combines eight values in the same order. Other widths or smaller
+transform blocks still use the general kernel. If a 1,024-value group
+would span two streams, Metal uses the single-group path when possible.
+This keeps each stream's normalization and residual update independent.
+
+On the M3 Ultra, an isolated test of the second kernel (`lq_hca2`) with
+synthetic inputs took 6.0–7.1 µs per dispatch, down from 11.3–11.4 µs.
+These are medians of nine batches of 1,024 dispatches with barriers in
+each of two runs.
+
+With the 3.5-10.6GB split, stock router and `--gpu-cache-mb all`, decoding
+128 greedy tokens after the first 128 or 512 tokens of
+`tools/bench/corpus.txt` went from 58.9 to 61.5 and 59.2 to 61.6 tok/s,
+respectively. These are medians of twelve decodes per prompt per version,
+from four loads in opposite orders.
+CPU builds overlapped part of the resident tests. With a 256 MiB cache,
+96 tokens after the 128-token prompt showed no clear change at about
+29 tok/s. Both cache settings preserved the checksums of the generated
+token IDs and the top five log probabilities at every step.
+
+With all experts resident, the checksums also matched for 48 and 72
+tokens after a 2,304-token prompt. Timings at that depth varied. One
+48-token comparison fell from 54.2 to 51.4 tok/s. Over six 72-token
+replies per version in opposite orders the median went from 56.2 to
+57.9 tok/s. A separate check with `OXINFER_GPU_DECODE_CHECK=1` agreed
+with the CPU's argmax on all 61 steps, including warmup, with a maximum
+logit difference of 1.81e-5.
+
 ### Packed codes on Metal
 
 The dense prompt projections, expert projections and decode kernels share

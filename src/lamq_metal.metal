@@ -674,10 +674,10 @@ kernel void lq_hca1(device const float* xw [[buffer(0)]], device const float* y 
     lq_fwht_blocks(v, 1024u, min(p.block, 1024u), tid, nt);
     for (uint e = tid; e < 1024u; e += nt) xf[b * 1024u + e] = v[e];
 }
-kernel void lq_hca2(device float* xw [[buffer(0)]], device const float* y [[buffer(1)]], device const float* inj [[buffer(2)]],
-                    device float* xf [[buffer(6)]], constant HCA& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
-    const uint n = p.h * p.hc, nb = n / 1024u, bb = p.block / 1024u;
-    if (i >= 1024u) return;
+// Keep the final eight-way butterfly in registers on Qwen4 by resolving
+// the stream width and transform size at the call site.
+inline void lq_hca_finish(device float* xw, device const float* y, device const float* inj, device float* xf,
+                          uint i, uint width, uint hc, uint post, uint nb, uint bb, float scale) {
     float t[8];
     for (uint b = 0; b < nb; b++) t[b] = xf[b * 1024u + i];
     for (uint h = 1; h < bb; h *= 2u)
@@ -687,14 +687,23 @@ kernel void lq_hca2(device float* xw [[buffer(0)]], device const float* y [[buff
                 t[b] = u + q;
                 t[b + h] = u - q;
             }
-    for (uint b = 0; b < nb; b++) xf[b * 1024u + i] = t[b] * p.fscale;
-    if (p.post != 0u) {
+    for (uint b = 0; b < nb; b++) xf[b * 1024u + i] = t[b] * scale;
+    if (post != 0u) {
         for (uint b = 0; b < nb; b++) {
-            uint e = b * 1024u + i, s = e / p.h;
-            float g = 2.0f / (1.0f + precise::exp(-inj[s] * (1.0f / float(p.hc))));
-            xw[e] += y[e - s * p.h] * g;
+            uint e = b * 1024u + i, s = e / width;
+            float g = 2.0f / (1.0f + precise::exp(-inj[s] * (1.0f / float(hc))));
+            xw[e] += y[e - s * width] * g;
         }
     }
+}
+kernel void lq_hca2(device float* xw [[buffer(0)]], device const float* y [[buffer(1)]], device const float* inj [[buffer(2)]],
+                    device float* xf [[buffer(6)]], constant HCA& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+    const uint n = p.h * p.hc, nb = n / 1024u, bb = p.block / 1024u;
+    if (i >= 1024u) return;
+    if (p.h == 2048u && p.hc == 4u && p.block == 8192u)
+        lq_hca_finish(xw, y, inj, xf, i, 2048u, 4u, p.post, 8u, 8u, p.fscale);
+    else
+        lq_hca_finish(xw, y, inj, xf, i, p.h, p.hc, p.post, nb, bb, p.fscale);
 }
 
 // ---- The routed experts of a prompt pass (lamq_metal.rs `experts_prompt`): the (expert, token)
