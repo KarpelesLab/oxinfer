@@ -2,6 +2,8 @@
 //! `scheduler/scheduler_config.json`. Use [`Schedule::plan_for`] and a fresh
 //! [`Schedule::solver`] per image to include multistep history and midpoint calls.
 
+#[cfg(test)]
+mod reference;
 mod solver;
 pub use solver::Solver;
 
@@ -240,7 +242,7 @@ impl Schedule {
                 let t = match spacing {
                     "trailing" => ((steps - i) as f64 * n as f64 / steps as f64).round_ties_even() - 1.,
                     "leading" => (index * (n / points)).saturating_add(self.steps_offset) as f64,
-                    _ => (index as f64 * (n - 1) as f64 / (points.max(2) - 1) as f64).round_ties_even(),
+                    _ => (index as f64 * ((n - 1) as f64 / (points.max(2) - 1) as f64)).round_ties_even(),
                 };
                 let t = (t as usize).min(n - 1);
                 ts.push(t as f64);
