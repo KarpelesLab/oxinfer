@@ -178,28 +178,30 @@ fn gemm_format(k: &super::GgKernels) -> bool {
 #[derive(Clone, Copy)]
 enum MvMulti {
     Standard([F; 3]),
-    Bf16 { kernels: [F; 5], pair: bool },
-    Q8 { kernels: [F; 4], pair: bool },
+    Tiled16 { kernels: [F; 4], half_after: u32 },
+    Tiled32 { kernels: [F; 5], half_after: u32 },
 }
 
 impl MvMulti {
     fn width(self) -> usize {
         match self {
             Self::Standard(_) => 8,
-            Self::Bf16 { .. } => 32,
-            Self::Q8 { .. } => 16,
+            Self::Tiled16 { .. } => 16,
+            Self::Tiled32 { .. } => 32,
         }
     }
 
-    /// Select the smallest tile that covers this group. Large
-    /// gate/up tiles take two rows per warp to fit in registers.
+    /// Select the smallest tile covering this group. Above
+    /// `half_after` a warp takes two output rows in place of four
+    /// to fit the extra accumulators in registers.
     fn tile(self, nt: u32) -> (F, u32) {
         let index = (nt.max(2).next_power_of_two().ilog2() - 1) as usize;
-        match self {
-            Self::Standard(kernels) => (kernels[index], 32),
-            Self::Bf16 { kernels, pair } => (kernels[index], if pair && nt > 8 { 16 } else { 32 }),
-            Self::Q8 { kernels, pair } => (kernels[index], if pair && nt > 4 { 16 } else { 32 }),
-        }
+        let (f, half_after) = match self {
+            Self::Standard(kernels) => (kernels[index], 8),
+            Self::Tiled16 { kernels, half_after } => (kernels[index], half_after),
+            Self::Tiled32 { kernels, half_after } => (kernels[index], half_after),
+        };
+        (f, if nt > half_after { 16 } else { 32 })
     }
 }
 
@@ -694,7 +696,7 @@ fn expert_down<const SLOTS: usize>(kinds: &[crate::ggml::GgmlType], planes: bool
     }
 }
 
-/// Compare every native BF16 and Q8 tile with individual steps. A gate
+/// Compare each native tile with individual steps. A gate
 /// has one value per token, output padding must stay untouched, and
 /// streamed weights can start eight bytes off a 16-byte boundary.
 #[test]
@@ -703,12 +705,14 @@ fn gb10_native_tiles_match_steps() {
     if !be.is_gb10() {
         return;
     }
-    for (name, width, ni) in [("bf", 32u32, 768u32), ("q8", 16, 1536)] {
+    for (name, width, ni) in [("bf", 32u32, 768u32), ("q8", 16, 1536), ("q4", 16, 3072)] {
         let (no, gs) = (37u32, 5u32);
         let ys = no + 3;
         let single = be.func(&format!("dmv_{name}")).unwrap();
         assert_eq!(be.mv_multi(name, false, 288).unwrap().width(), 8);
-        assert!(be.q8_sweep.get().is_none());
+        if name != "q4" {
+            assert!(be.q8_sweep.get().is_none());
+        }
         if name == "bf" {
             assert!(be.bf_sweep.get().is_none());
         }
@@ -723,6 +727,15 @@ fn gb10_native_tiles_match_steps() {
             let q = be.upload_bytes(data.as_ptr().cast(), data.len() * 2).unwrap();
             buffers.push(q);
             [q, q + 8].map(|q| Dw { q, ..Dw::default() })
+        } else if name == "q4" {
+            [(); 2].map(|_| {
+                let data: Vec<_> = (0..ni * no / 2).map(|_| (rnd() * 256.0) as i8).collect();
+                let scales: Vec<_> = (0..ni * no / 32).map(|_| half::f16::from_f32(rnd() * 0.01).to_bits()).collect();
+                let q = be.upload_bytes(data.as_ptr().cast(), data.len()).unwrap();
+                let s = be.upload_bytes(scales.as_ptr().cast(), scales.len() * 2).unwrap();
+                buffers.extend([q, s]);
+                Dw { q, s, ..Dw::default() }
+            })
         } else {
             [(); 2].map(|_| {
                 let values: Vec<_> = (0..ni * no).map(|_| (rnd() * 256.0) as i8).collect();
@@ -4773,14 +4786,14 @@ impl CudaBackend {
         let p = if pair { "p" } else { "" };
         let kernel = |nt| self.module_kernel(module, &format!("dmvk{nt}{p}_{name}"));
         Some(if name == "bf" {
-            MvMulti::Bf16 {
+            MvMulti::Tiled32 {
                 kernels: [kernel(2)?, kernel(4)?, kernel(8)?, kernel(16)?, kernel(32)?],
-                pair,
+                half_after: if pair { 8 } else { 32 },
             }
         } else {
-            MvMulti::Q8 {
+            MvMulti::Tiled16 {
                 kernels: [kernel(2)?, kernel(4)?, kernel(8)?, kernel(16)?],
-                pair,
+                half_after: if pair { 4 } else { 16 },
             }
         })
     }
@@ -4794,6 +4807,18 @@ impl CudaBackend {
             return Some(tiled);
         }
         let p = if pair { "p" } else { "" };
+        if self.is_gb10()
+            && name == "q4"
+            && n_in.is_multiple_of(1024)
+            && let Some(k8) = self.func(&format!("dmvk8{p}_q4"))
+            && let Some(k16) = self.func(&format!("dmvk16{p}_q4"))
+        {
+            let k4 = self.func(if pair { "dmvk4p_tiled_q4" } else { "dmvk4_q4" })?;
+            return Some(MvMulti::Tiled16 {
+                kernels: [self.func(&format!("dmvk2{p}_q4"))?, k4, k8, k16],
+                half_after: if pair { 2 } else { 16 },
+            });
+        }
         Some(MvMulti::Standard(if name.starts_with("q4") {
             [
                 self.func(&format!("dmvk2{p}_{name}"))?,
