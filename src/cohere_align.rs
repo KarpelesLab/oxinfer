@@ -545,22 +545,36 @@ impl<'a> Aligner<'a> {
 
     /// `[frames, h]` columns of a convolution of width `k` (dilation `dil`, "same" padding) over
     /// `x` (`[frames, ch]`), input channel-major then tap, as the weights are laid out.
-    fn unfold(x: &[f32], frames: usize, ch: usize, k: usize, dil: usize) -> Vec<f32> {
-        let half = (k / 2) as isize * dil as isize;
-        let mut cols = vec![0f32; frames * ch * k];
-        for_chunks(&mut cols, ch * k, frames > 1, |t, r| {
-            for j in 0..k {
-                let src = t as isize + j as isize * dil as isize - half;
-                if src < 0 || src as usize >= frames {
-                    continue;
+    fn unfold(x: &[f32], ch: usize, k: usize, dil: usize, cols: &mut [f32]) {
+        let frames = x.len() / ch;
+        debug_assert_eq!(cols.len(), frames * ch * k);
+        for_chunks(cols, ch * k, frames > 1, |t, r| {
+            // Both projections in the released head have five taps. Write
+            // consecutive outputs while walking the five input rows.
+            if k == 5 && dil <= t / 2 && dil <= (frames - 1 - t) / 2 {
+                let row = |j| &x[j * ch..(j + 1) * ch];
+                let (a, b, c, d, e) = (row(t - 2 * dil), row(t - dil), row(t), row(t + dil), row(t + 2 * dil));
+                for (i, tap) in r.as_chunks_mut::<5>().0.iter_mut().enumerate() {
+                    *tap = [a[i], b[i], c[i], d[i], e[i]];
                 }
-                let xr = &x[src as usize * ch..(src as usize + 1) * ch];
-                for (i, &v) in xr.iter().enumerate() {
-                    r[i * k + j] = v;
+                return;
+            }
+            for j in 0..k {
+                let src = if j < k / 2 {
+                    t.checked_sub((k / 2 - j).saturating_mul(dil))
+                } else {
+                    t.checked_add((j - k / 2).saturating_mul(dil))
+                };
+                if let Some(f) = src.filter(|&i| i < frames) {
+                    for (i, &v) in x[f * ch..(f + 1) * ch].iter().enumerate() {
+                        r[i * k + j] = v;
+                    }
+                } else {
+                    // Reusing the columns can leave an earlier layer's values here.
+                    r[j..].iter_mut().step_by(k).for_each(|v| *v = 0.);
                 }
             }
         });
-        cols
     }
 
     /// The word boundary head's `(start, end)` logits per valid spectrogram frame.
@@ -578,30 +592,33 @@ impl<'a> Aligner<'a> {
                 }
             }
         });
-        let cols = Self::unfold(&feats.data[..frames * self.mels], frames, self.mels, 5, 1);
-        let mut m = vec![0f32; frames * h];
-        linear(&self.mel_proj, h, self.mels * 5, &cols, frames, &mut m);
+        let mel_width = self.mels * 5;
+        let width = h * self.k;
+        let mut cols = vec![0f32; frames * width.max(mel_width)];
+        let mel = &mut cols[..frames * mel_width];
+        Self::unfold(&feats.data[..frames * self.mels], self.mels, 5, 1, mel);
+        let mut z = vec![0f32; frames * h];
+        linear(&self.mel_proj, h, mel_width, mel, frames, &mut z);
         for_chunks(&mut x, h, frames > 1, |f, r| {
-            for ((v, &a), &b) in r.iter_mut().zip(&m[f * h..(f + 1) * h]).zip(&self.mel_proj_b) {
+            for ((v, &a), &b) in r.iter_mut().zip(&z[f * h..(f + 1) * h]).zip(&self.mel_proj_b) {
                 *v += a + b;
             }
         });
         let mut y = vec![0f32; frames * h];
-        let mut z = vec![0f32; frames * h];
+        let cols = &mut cols[..frames * width];
         for b in &self.blocks {
             // Group norm (one group) over every channel and frame.
             let cnt = (frames * h) as f64;
             let mean = x.iter().map(|&v| v as f64).sum::<f64>() / cnt;
             let var = x.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / cnt;
             let (mean, inv) = (mean as f32, 1.0 / (var as f32 + GROUP_NORM_EPS).sqrt());
-            let mut normed = x.clone();
-            for_chunks(&mut normed, h, frames > 1, |_, r| {
-                for ((v, &w), &bb) in r.iter_mut().zip(&b.norm_w).zip(&b.norm_b) {
-                    *v = (*v - mean) * inv * w + bb;
+            for_chunks(&mut z, h, frames > 1, |f, r| {
+                for (((v, &a), &w), &bb) in r.iter_mut().zip(&x[f * h..]).zip(&b.norm_w).zip(&b.norm_b) {
+                    *v = (a - mean) * inv * w + bb;
                 }
             });
-            let cols = Self::unfold(&normed, frames, h, self.k, b.dilation);
-            linear(&b.conv, h, h * self.k, &cols, frames, &mut y);
+            Self::unfold(&z, h, self.k, b.dilation, cols);
+            linear(&b.conv, h, width, cols, frames, &mut y);
             for_chunks(&mut y, h, frames > 1, |_, r| {
                 for (v, &bb) in r.iter_mut().zip(&b.conv_b) {
                     *v = crate::bert::gelu_erf(*v + bb);
@@ -720,6 +737,29 @@ impl<'a> Aligner<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_columns_have_zero_padding_at_each_dilation() {
+        let ch = 7;
+        for frames in [1, 3, 9, 127] {
+            let x: Vec<f32> = (1..=frames * ch).map(|v| v as f32).collect();
+            for k in [1, 3, 5] {
+                let mut cols = vec![f32::NAN; frames * ch * k];
+                for dil in [1, 2, 4, 8] {
+                    Aligner::unfold(&x, ch, k, dil, &mut cols);
+                    for (i, &v) in cols.iter().enumerate() {
+                        let f = (i / (k * ch)) as isize + ((i % k) as isize - (k / 2) as isize) * dil as isize;
+                        let expected = if (0..frames as isize).contains(&f) {
+                            x[f as usize * ch + (i / k) % ch]
+                        } else {
+                            0.
+                        };
+                        assert_eq!(v, expected);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn ctc_compact_repeated_labels_and_split_frames() {
