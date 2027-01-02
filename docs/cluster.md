@@ -700,8 +700,10 @@ to check possible placements.
 `finish_seconds` includes an estimated wait or load and an answer of
 `horizon_tokens` tokens. Its inputs include estimated `device`, `tokens_per_sec`
 and the rate's `basis`. These fields can be null when the planner skips the
-estimate, for example on a split. The first row can have a slightly longer
-estimate when an idle GPU can start immediately. A live route can change as
+estimate, for example on a split. The first row can have a longer estimate
+when an idle GPU can start immediately. For small models the planner treats
+rates above 30 tokens/s as equally fast when choosing the nearest member.
+The preview uses the uncapped rate to estimate elapsed time. A live route can change as
 requests arrive or complete. Existing conversations, profiles, required
 adapters and user keys with download restrictions can narrow the choices.
 

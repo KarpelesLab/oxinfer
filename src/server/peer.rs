@@ -419,11 +419,28 @@ impl Drop for Peer {
 /// promote an idle GPU with a close estimate, so report the original time.
 #[derive(Clone, Copy, Debug)]
 struct AnswerEstimate {
-    seconds: f64,
+    score_seconds: f64,
+    ready_seconds: f64,
     speed: f64,
     device: &'static str,
     basis: place::Basis,
     gpu_chat: bool,
+}
+
+impl AnswerEstimate {
+    /// The planner treats two machines above `small_enough` as equally quick
+    /// on a small model. That tie-breaker does not cap actual throughput.
+    fn finish_seconds(self, candidate: &Cand) -> Option<f64> {
+        if !self.speed.is_finite() || self.speed <= 0.0 {
+            return None;
+        }
+        let per = place::POLICY.horizon_request / self.speed;
+        Some(if candidate.class == 1 {
+            self.ready_seconds + per
+        } else {
+            loaded_finish(candidate.requests, candidate.parallel, per)
+        })
+    }
 }
 
 /// A machine a request may run on, as [`Peers::plan`] ranks it.
@@ -535,11 +552,13 @@ fn rank_finish(cands: &mut [Cand]) {
     let queued = cands
         .iter()
         .filter(|c| c.class == 2 && !c.suspect && !c.draining && !c.never)
-        .filter_map(|c| c.estimate.map(|e| e.seconds))
+        .filter_map(|c| c.estimate.map(|e| e.score_seconds))
         .reduce(f64::min);
     for c in cands {
         let AnswerEstimate {
-            seconds: secs, gpu_chat, ..
+            score_seconds: secs,
+            gpu_chat,
+            ..
         } = c.estimate.unwrap();
         let time = match queued {
             Some(wait) if gpu_chat && c.class == 0 && c.requests == 0 && secs <= wait * 1.25 => wait.min(secs),
@@ -3028,7 +3047,7 @@ impl Peers {
                 json!({"id":id,"name":name,"local":c.at==0,"state":state,
                 "requests":c.requests,"parallel":c.parallel,"available":available,
                 "suspect":c.suspect,"draining":c.draining,"never":c.never,
-                "finish_seconds":c.estimate.map(|e|e.seconds),
+                "finish_seconds":c.estimate.and_then(|e|e.finish_seconds(c)),
                 "tokens_per_sec":c.estimate.map(|e|e.speed),
                 "device":c.estimate.map(|e|e.device),
                 "basis":c.estimate.map(|e|e.basis.as_str())})
@@ -3278,7 +3297,8 @@ impl Peers {
                 _ => loaded_finish(c.requests, c.parallel, per),
             };
             c.estimate = Some(AnswerEstimate {
-                seconds: t,
+                score_seconds: t,
+                ready_seconds: o.ready_s,
                 speed: o.speed,
                 device: o.device,
                 basis: o.basis,
@@ -4559,6 +4579,23 @@ mod tests {
         };
         // One whole round ahead on a busy GPU. A free session on a second
         // one gives the caller a first token now, at similar total latency.
+        let quick = AnswerEstimate {
+            score_seconds: place::POLICY.horizon_request / place::POLICY.small_enough,
+            ready_seconds: 1.25,
+            speed: 500.0,
+            device: "cuda",
+            basis: place::Basis::Observed,
+            gpu_chat: true,
+        };
+        assert_eq!(quick.finish_seconds(&c(0, 0, "1")), Some(4.0));
+        assert_eq!(quick.finish_seconds(&c(0, 1, "1")), Some(5.25));
+        assert_eq!(
+            quick.finish_seconds(&Cand {
+                requests: 1,
+                ..c(0, 2, "1")
+            }),
+            Some(8.0)
+        );
         let overflow = |other: Cand, seconds, gpu| {
             let mut v = vec![
                 Cand {
@@ -4569,7 +4606,8 @@ mod tests {
             ];
             for (c, (seconds, gpu_chat)) in v.iter_mut().zip([(10.0, true), (seconds, gpu)]) {
                 c.estimate = Some(AnswerEstimate {
-                    seconds,
+                    score_seconds: seconds,
+                    ready_seconds: 0.0,
                     speed: 20.0,
                     device: "cuda",
                     basis: place::Basis::Estimated,
