@@ -10,7 +10,7 @@ async function smoke(page, base) {
   const models = [
     { id: 'captions', kind: 'transcription', capabilities: ['audio-input', 'speech-to-text', 'translation'] },
     { id: 'tone', kind: 'transcription', capabilities: ['audio-input', 'embeddings', 'emotion-recognition'] },
-    { id: 'ocr', kind: 'ocr' },
+    { id: 'ocr', kind: 'ocr' }, { id: 'language', kind: 'chat', capabilities: ['text'] },
   ].map(model => ({ ...model, loaded: true }));
   const transcribe = '/v1/audio/transcriptions', translate = '/v1/audio/translations', ocr = '/v1/ocr';
   const hook = 'https://example.org/ready?secret=once';
@@ -44,7 +44,7 @@ async function smoke(page, base) {
       return send(batch);
     }
     assert.equal(req.headers().authorization, 'Bearer client');
-    if (pathname === '/api/web/status') return send({ role: 'user', models, downloads: [], job_callbacks: { enabled: true } });
+    if (pathname === '/api/web/status') return send({ role: 'user', models, response_storage: true, downloads: [], job_callbacks: { enabled: true } });
     if (pathname === '/v1/jobs') {
       queries.push(Object.fromEntries(searchParams));
       const data = [...rows.values()].filter(row => !searchParams.has('endpoint') || row.endpoint === searchParams.get('endpoint'))
@@ -186,6 +186,14 @@ async function smoke(page, base) {
   assert.equal(downloads.length, 1);
   const state = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, location.href, history.state]));
   assert.doesNotMatch(state, /signature=|secret=|job_|first\.wav|transcripts\.json/);
+  await open(5);
+  await button('Draft background reply').click();
+  assert.equal(await label('Prompt').inputValue(), markdown.text);
+  await link('Media jobs').click();
+  await open(1);
+  await button('Draft background reply').click();
+  await button('Append text').click();
+  assert.equal(await label('Prompt').inputValue(), markdown.text + '\n\n' + subtitle.text);
   assert.deepEqual(errors, []);
 }
 async function main() {

@@ -813,8 +813,9 @@ defineExpose({ newConversation, send, draft, messages, useTools });
           <button v-if="countAvailable && draft.trim()" type="button" class="link"
             title="Send the draft and history to the tokenizer. This may load the model."
             @click="counting ? resetCount() : checkContext()">{{ counting ? 'Cancel count' : 'Count tokens' }}</button>
-          <button v-if="background && draft.trim() && !attachments.length && !edit" type="button" class="link"
-            title="Review just this draft without the chat history or settings" @click="openText('responses', draft)">Draft background reply</button>
+          <button v-if="background && draft.trim() && !mismatch && !edit" type="button" class="link"
+            title="Review this draft and its attachments without the chat history or settings"
+            @click="openText('responses', draft, { model: modelName, files: attachments.map(a => a.file) })">Draft background reply</button>
           <template v-if="canAttach">
             <input ref="fileInput" class="sr-only" type="file" :accept="accepts" :multiple="!audioChat" tabindex="-1" aria-hidden="true" @change="attach($event.target.files); $event.target.value = ''" />
             <button type="button" class="quiet" :disabled="!session" :title="'Attach ' + mediaKinds.join(', ')" @click="fileInput.click()">{{ mediaKinds.length === 1 && mediaKinds[0] === 'text' ? 'Attach text…' : 'Attach…' }}</button>

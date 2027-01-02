@@ -174,8 +174,12 @@ default. Connect directly with a key or use a local client. For a
 cluster model, connect to the server that will run it.
 
 Open **Tools → Background replies** or choose **Draft background reply**
-beside a text draft in Chat. Chat sends only the draft to this page.
-Review the local model, instructions and settings before submitting.
+beside an unsent message in Chat. Chat copies the draft and its attachments
+to this page. Conversation history and settings stay in Chat. You can
+also draft a reply directly from an OCR result or a transcript. If a
+draft already exists, choose whether to append, replace or keep it.
+Review the local model, attachments, instructions and settings before
+submitting. Transferring a draft alone never uploads files.
 
 Under **Attachments**, choose UTF-8 text files or add images, audio
 and video on models that accept them. To reuse a temporary file, choose

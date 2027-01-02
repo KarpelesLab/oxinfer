@@ -161,10 +161,12 @@ async function open() {
 function reveal() {
   nextTick(() => result.value?.scrollIntoView({ block: 'nearest' }));
 }
-function fromChat(text) {
+function useDraft(text, { append, files = [], model: source }) {
   input.value = text;
+  attachments.value = append ? [...attachments.value, ...files] : files;
+  if (append) return;
   previous.value = '';
-  if (models.value.some(m => m.id === store.chosen.chat)) model.value = store.chosen.chat;
+  if (models.value.some(m => m.id === source)) model.value = source;
 }
 function reuseText(text) {
   if (working.value) return;
@@ -258,7 +260,7 @@ const statuses = { queued: 'Queued', in_progress: 'Writing', completed: 'Complet
             <p class="hint">The server stores prompts, attachments and replies in memory. A restart clears them. As space runs out the oldest finished replies expire first. Anyone sharing your key and an ID can read that reply. This tab keeps up to 32 jobs until reload.</p>
           </details>
         </section>
-        <DraftInsert target="responses" :draft="input" @insert="fromChat" />
+        <DraftInsert target="responses" :draft="input" :occupied="!!previous || attachments.length > 0" @insert="useDraft" />
         <div v-if="parent" class="continuing">
           <strong>Following up on {{ parent.id }}</strong>
           <p class="hint">The server includes the previous conversation. Check the current model, instructions and settings before submitting.</p>

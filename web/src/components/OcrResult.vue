@@ -59,7 +59,7 @@ function saveJson() {
     <div class="row">
       <button type="button" class="link" @click="copy">Copy</button>
       <button type="button" class="link" @click="save">{{ markdown ? 'Save Markdown' : 'Save text' }}</button>
-      <TextActions :text="text" />
+      <TextActions background :text="text" />
       <button v-if="page.lines" type="button" class="link" @click="saveJson">Save JSON with boxes</button>
       <span class="hint" role="status">{{ feedback }}</span>
     </div>

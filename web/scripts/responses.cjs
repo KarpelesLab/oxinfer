@@ -320,6 +320,42 @@ async function smoke(page, base) {
   const [fragment] = await Promise.all([page.waitForEvent('download'), button('Save text').click()]);
   assert.equal(fragment.suggestedFilename(), 'reply.txt');
   assert.equal(await require('node:fs/promises').readFile(await fragment.path(), 'utf8'), '{"large":');
+  // Moving a draft should not read or upload attachments. If the
+  // destination already has files, even a blank prompt needs a choice.
+  const link = name => page.getByRole('link', { name, exact: true });
+  const transfer = button('Draft background reply');
+  const before = started.length;
+  await page.goto(base + '?mode=chat');
+  await page.getByRole('combobox', { name: 'Chat model' }).selectOption('local');
+  await label('Message').fill('First question');
+  await page.locator('input[type=file]').setInputFiles(media('first.txt', 'text/plain'));
+  await transfer.click();
+  await button('Remove first.txt').waitFor();
+  await label('Prompt').clear();
+  await link('Chat').click();
+  await button('Remove first.txt').click();
+  await label('Message').fill('Second question');
+  await page.locator('input[type=file]').setInputFiles(media('second.txt', 'text/plain'));
+  await transfer.click();
+  await button('Keep draft').click();
+  await button('Remove first.txt').waitFor();
+  assert.equal(await label('Prompt').inputValue(), '');
+  await label('Prompt').fill('Notes');
+  await link('Chat').click();
+  await transfer.click();
+  await button('Append text and files').click();
+  await button('Remove second.txt').waitFor();
+  assert.equal(await label('Prompt').inputValue(), 'Notes\n\nSecond question');
+  await button('Count tokens').click();
+  await text('23 input tokens').waitFor();
+  assert.deepEqual(counted.input[0].content.map(p => p.type), ['input_file', 'input_file', 'input_text']);
+  await link('Chat').click();
+  await transfer.click();
+  await button('Replace draft').click();
+  assert.equal(await label('Prompt').inputValue(), 'Second question');
+  assert.equal(await button('Remove first.txt').count(), 0);
+  assert.equal(await button('Remove second.txt').count(), 1);
+  assert.equal(started.length, before);
   assert.deepEqual(errors, []);
 }
 

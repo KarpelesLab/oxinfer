@@ -270,10 +270,10 @@ provide('openingFile', openingFile);
 provide('openFile', openFile);
 const openingText = shallowRef(null);
 provide('openingText', openingText);
-provide('openText', (target, text) => {
+provide('openText', (target, text, { files, model } = {}) => {
   if (!text || !['chat', 'speak', 'compare', 'responses'].includes(target) || !modes.value.includes(target)) return;
   setMode(target);
-  openingText.value = { target, text };
+  openingText.value = { target, text, files, model };
 });
 // A chat's token IDs belong to its model's vocabulary. Transfer a
 // selection only on request, in memory, without sending it to the API.

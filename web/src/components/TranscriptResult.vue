@@ -60,7 +60,7 @@ function download() {
       <button type="button" class="link" @click="download">{{ result.emotions ? 'Download scores (JSON)' : 'Download' }}</button>
     </p>
     <div v-if="!result.emotions && result.text" class="row-actions wrap">
-      <TextActions :text="result.text" />
+      <TextActions background :text="result.text" />
     </div>
     <p v-if="copyStatus" role="status" class="hint">{{ copyStatus }}</p>
     <ol v-if="result.emotions" class="scores plain" aria-label="Emotion probabilities">
