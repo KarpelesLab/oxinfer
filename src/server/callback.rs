@@ -7,7 +7,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LIMIT: usize = 128;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -118,15 +118,37 @@ impl Destination {
         })
     }
 
-    fn address(&self, mut addrs: impl Iterator<Item = SocketAddr>) -> io::Result<SocketAddr> {
-        addrs
-            .find(|a| allowed(a.ip(), self.allow_local))
-            .ok_or_else(|| io::Error::other("no permitted callback address"))
+    // Some dual-stack receivers publish IPv6 on networks with only an
+    // IPv4 route (and vice versa). Share one connection budget between
+    // two permitted addresses. Once connected, never replay a handshake
+    // or a POST, even if the acknowledgement is lost.
+    fn dial<T>(
+        &self,
+        addrs: impl Iterator<Item = SocketAddr>,
+        mut connect: impl FnMut(&SocketAddr, Duration) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut eligible = addrs.filter(|a| allowed(a.ip(), self.allow_local));
+        let first = eligible.next().ok_or_else(|| io::Error::other("no permitted callback address"))?;
+        let mut second = None;
+        for addr in eligible {
+            if addr.ip().to_canonical().is_ipv4() != first.ip().to_canonical().is_ipv4() {
+                second = Some(addr);
+                break;
+            }
+            if addr != first && second.is_none() {
+                second = Some(addr);
+            }
+        }
+        let Some(second) = second else { return connect(&first, TIMEOUT) };
+        let start = Instant::now();
+        connect(&first, TIMEOUT / 2).or_else(|err| {
+            let left = TIMEOUT.saturating_sub(start.elapsed());
+            if left.is_zero() { Err(err) } else { connect(&second, left) }
+        })
     }
 
     fn connect(&self) -> io::Result<Https> {
-        let addr = self.address((self.host.as_str(), self.port).to_socket_addrs()?)?;
-        let tcp = TcpStream::connect_timeout(&addr, TIMEOUT)?;
+        let tcp = self.dial((self.host.as_str(), self.port).to_socket_addrs()?, TcpStream::connect_timeout)?;
         tcp.set_read_timeout(Some(TIMEOUT))?;
         tcp.set_write_timeout(Some(TIMEOUT))?;
         Https::verified(tcp, &self.host)
@@ -302,36 +324,51 @@ impl Delivery {
     }
 
     fn send(&self, mut stream: impl Read + Write) -> io::Result<()> {
+        // Https flushes each write as a TLS record. Build this small,
+        // bounded message once rather than sending each header separately.
+        let mut request = Vec::with_capacity(320 + self.dest.path.len() + self.dest.authority.len() + self.body.len());
         write!(
-            stream,
+            request,
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
             self.dest.path,
             self.dest.authority,
             self.body.len()
         )?;
         if let Some(mac) = &self.signature {
-            write!(stream, "X-Oxinfer-Signature: sha256={mac}\r\n")?;
+            write!(request, "X-Oxinfer-Signature: sha256={mac}\r\n")?;
         }
-        stream.write_all(b"\r\n")?;
-        stream.write_all(&self.body)?;
+        request.extend_from_slice(b"\r\n");
+        request.extend_from_slice(&self.body);
+        stream.write_all(&request)?;
         stream.flush()?;
-        // Only the status line is relevant. Do not follow redirects or
-        // allocate for a potentially unbounded reply.
-        let mut line = String::new();
-        BufReader::new(stream.take(1024)).read_line(&mut line)?;
-        let mut words = line.split_ascii_whitespace();
-        if line.ends_with('\n')
-            && matches!(words.next(), Some("HTTP/1.0" | "HTTP/1.1"))
-            && words
-                .next()
-                .and_then(|s| s.parse::<u16>().ok())
-                .is_some_and(|s| (200..300).contains(&s))
-        {
-            self.acknowledge();
-            Ok(())
-        } else {
-            Err(io::Error::other("callback was not acknowledged"))
+        // An intermediary can send informational responses (e.g. 103)
+        // before the final status. Bound the whole exchange, ignore the
+        // final response body and never follow a redirect or upgrade.
+        let mut reply = BufReader::new(stream.take(4096));
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            reply.read_until(b'\n', &mut line)?;
+            let mut words = line.split(|c| c.is_ascii_whitespace()).filter(|s| !s.is_empty());
+            if !line.ends_with(b"\n") || !matches!(words.next(), Some(b"HTTP/1.0" | b"HTTP/1.1")) {
+                break;
+            }
+            match words.next() {
+                Some([b'2', b'0'..=b'9', b'0'..=b'9']) => {
+                    self.acknowledge();
+                    return Ok(());
+                }
+                Some(b"100" | b"102" | b"103") => loop {
+                    line.clear();
+                    reply.read_until(b'\n', &mut line)?;
+                    if line.is_empty() || line == b"\r\n" || line == b"\n" {
+                        break;
+                    }
+                },
+                _ => break,
+            }
         }
+        Err(io::Error::other("callback was not acknowledged"))
     }
 }
 
@@ -431,9 +468,30 @@ mod tests {
             "[::ffff:10.0.0.1]:443",
             "[fe80::1]:443",
         ];
-        assert!(dest.address(bad.iter().map(|s| s.parse().unwrap())).is_err());
+        let simulate = |addr: &SocketAddr, _: Duration| Ok(*addr);
+        assert!(dest.dial(bad.iter().map(|s| s.parse().unwrap()), simulate).is_err());
         let good = "1.1.1.1:443".parse().unwrap();
-        assert_eq!(dest.address(bad.iter().map(|s| s.parse().unwrap()).chain([good])).unwrap(), good);
+        assert_eq!(
+            dest.dial(bad.iter().map(|s| s.parse().unwrap()).chain([good]), simulate).unwrap(),
+            good
+        );
+        let first = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let second = "[2606:4700:4700::1001]:443".parse().unwrap();
+        let mut attempts = Vec::new();
+        let addresses = [first, second, bad[0].parse().unwrap(), good];
+        let connected = dest
+            .dial(addresses.into_iter(), |addr, timeout| {
+                assert!(timeout > Duration::ZERO && timeout <= TIMEOUT);
+                attempts.push(*addr);
+                if *addr == first {
+                    Err(io::Error::other("no route"))
+                } else {
+                    Ok(*addr)
+                }
+            })
+            .unwrap();
+        assert_eq!(connected, good);
+        assert_eq!(attempts, [first, good]);
         let origins = Some("https://hooks.example, https://office:4443/");
         assert!(Destination::parse("https://office:4443/team", origins).is_ok());
         assert!(Destination::parse("https://office/team", origins).is_err());
@@ -494,6 +552,7 @@ mod tests {
         }
         impl Write for Wire<'_> {
             fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                assert!(self.1.is_empty(), "split POST");
                 self.1.write(b)
             }
             fn flush(&mut self) -> io::Result<()> {
@@ -508,6 +567,19 @@ mod tests {
         assert!(request.contains(&format!("X-Oxinfer-Signature: sha256={mac}\r\n")));
         assert!(!request.contains(secret) && !request.contains("private") && !request.contains("Authorization"));
         assert_eq!(request.split_once("\r\n\r\n").unwrap().1.as_bytes(), &delivery.body);
+        delivery
+            .send(Wire(
+                b"HTTP/1.1 103 Early Hints\r\nX-Info: hello\r\n\r\nHTTP/1.1 202 Accepted\r\n",
+                Vec::new(),
+            ))
+            .unwrap();
+        for reply in [
+            "HTTP/1.1 101 Switching Protocols\r\n",
+            "HTTP/1.1 2000\r\n",
+            "HTTP/1.1 100 Continue\r\n\r\n",
+        ] {
+            assert!(delivery.send(Wire(reply.as_bytes(), Vec::new())).is_err());
+        }
         assert!(
             delivery
                 .send(Wire(b"HTTP/1.1 307 Redirect\r\nLocation: https://localhost/\r\n", Vec::new()))
