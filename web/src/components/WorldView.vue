@@ -1,4 +1,5 @@
 <script setup>
+import MediaJobOption from './MediaJobOption.vue';
 // The viewer is a downloadable HTML document. Never insert it into this page.
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { fmtBytes, store } from '../lib/native.js';
@@ -16,12 +17,14 @@ const jump = ref(0.1);
 const backdrop = ref(true);
 const output = ref(null);
 const busy = ref(false);
+const background = ref(null);
 const error = ref('');
 const mesh = computed(() => format.value !== 'f32');
 const formats = { glb: 'GLB mesh', ply: 'PLY mesh', viewer: 'Offline HTML viewer', f32: 'Radial depth (float32)' };
 let controller;
 
 function reset() {
+  background.value?.detach();
   controller?.abort();
   controller = null;
   busy.value = false;
@@ -33,7 +36,7 @@ watch([() => props.model, image, depth, foreground, sky, format, stride, jump, b
 onBeforeUnmount(reset);
 
 async function run() {
-  if (busy.value || !image.value || !(props.model || depth.value)) return;
+  if (busy.value || background.value?.ready === false || !image.value || !(props.model || depth.value)) return;
   reset();
   controller = new AbortController();
   const { signal } = controller;
@@ -52,6 +55,13 @@ async function run() {
       if (format.value !== 'ply') body.backdrop = backdrop.value;
       if (sky.value) body.sky_mask = await files.dataUrl(sky.value, signal);
       for (const mask of foreground.value) (body.foreground_masks ??= []).push(await files.dataUrl(mask, signal));
+    }
+    if (background.value?.enabled) {
+      await background.value.submit(body, signal, v => {
+        const file = files.remember(v, { name });
+        output.value = { url: mediaUrl(file), size: file.size, name };
+      });
+      return;
     }
     const r = await store.api.raw('v1/images/world', { method: 'POST', json: body, signal });
     const file = await files.media(r, { name });
@@ -89,10 +99,11 @@ async function run() {
       <p class="hint">Use 0 to keep triangles across depth changes.</p>
       <label v-if="format !== 'ply'" class="inline"><input type="checkbox" v-model="backdrop" /> Show the panorama behind gaps</label>
     </details>
+    <MediaJobOption v-if="store.api.files.enabled" ref="background" endpoint="v1/images/world" :model="model" :disabled="busy" />
     <p v-if="!depth && !model" class="hint">Choose a Depth Pro model or supply a radial depth map.</p>
     <div>
       <button v-if="busy" type="button" class="quiet" @click="reset">Cancel</button>
-      <button v-else class="primary" :disabled="!image || (!depth && !model)">Build {{ formats[format] }}</button>
+      <button v-else class="primary" :disabled="!image || (!depth && !model) || background?.ready === false">Build {{ formats[format] }}</button>
     </div>
     <p v-if="busy" class="working" role="status">{{ depth ? 'Exporting…' : 'Combining depth from twelve views…' }}</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>

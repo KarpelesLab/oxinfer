@@ -1,4 +1,6 @@
 <script setup>
+import SegmentBoxes from './SegmentBoxes.vue';
+import MediaJobOption from './MediaJobOption.vue';
 import SettingsPanel from './SettingsPanel.vue';
 import FileSource from './FileSource.vue';
 import { appendMedia, mediaUrl, releaseUrl } from '../lib/files.js';
@@ -15,12 +17,13 @@ const limit = ref(12);
 const file = ref(null);
 const preview = ref('');
 const busy = ref(false);
+const background = ref(null);
 const error = ref('');
 const result = ref(null);
 const selected = ref([]);
 const canvas = ref(null);
 const mode = ref('Overlay');
-const ready = computed(() => model.value && file.value && prompt.value.trim() && !busy.value
+const ready = computed(() => model.value && file.value && prompt.value.trim() && !busy.value && background.value?.ready !== false
   && [threshold.value, maskThreshold.value].every((v) => Number.isFinite(v) && v >= 0 && v <= 1)
   && Number.isInteger(limit.value) && limit.value > 0 && limit.value <= 100);
 const openFile = inject('openFile');
@@ -42,6 +45,7 @@ let revision = 0;
 
 function clear() {
   stopTransfer();
+  background.value?.detach();
   controller?.abort();
   ++revision;
   error.value = '';
@@ -62,6 +66,15 @@ function choose(selected) {
   preview.value = file.value ? mediaUrl(file.value) : '';
 }
 
+function showMasks(data) {
+  const instances = data.instances.map((item, i) => ({
+    ...item, source: item.mask?.file_id ? item.mask : undefined,
+    mask: store.api.files.png(item.mask, `mask-${i + 1}.png`),
+  }));
+  result.value = { ...data, instances };
+  selected.value = instances.map((_, i) => i);
+}
+
 async function run() {
   if (!ready.value) return;
   clear();
@@ -77,16 +90,13 @@ async function run() {
   body.append('max_masks', limit.value);
   if (store.api.files.reference()) body.append('file_mode', 'reference');
   try {
+    if (background.value?.enabled) {
+      await background.value.submit(body, signal, showMasks);
+      return;
+    }
     const r = await store.api.raw('v1/images/segment', { method: 'POST', body, signal });
     const data = await r.json();
-    if (!signal.aborted) {
-      data.instances.forEach((item, i) => {
-        if (item.mask?.file_id) item.source = item.mask;
-        item.mask = store.api.files.png(item.mask, `mask-${i + 1}.png`);
-      });
-      result.value = data;
-      selected.value = data.instances.map((_, i) => i);
-    }
+    if (!signal.aborted) showMasks(data);
   } catch (e) {
     if (!signal.aborted) error.value = e.message;
   } finally {
@@ -230,6 +240,7 @@ async function save(view) {
         <label class="block">Objects to find
           <input v-model="prompt" class="field" type="text" placeholder="e.g. red bicycle" @keydown.enter="run" />
         </label>
+        <MediaJobOption v-if="store.api.files.enabled" ref="background" endpoint="v1/images/segment" :model="model" :disabled="busy" />
         <div class="actions">
           <button class="primary" type="button" :disabled="!ready" @click="run">{{ busy ? 'Finding objects…' : 'Find objects' }}</button>
           <button v-if="busy" type="button" @click="clear">Cancel</button>
@@ -243,6 +254,7 @@ async function save(view) {
             </label>
             <button type="button" :disabled="!selected.length" @click="save('Mask')">Save mask</button>
             <button type="button" :disabled="!selected.length" @click="save('Cutout')">Save cutout</button>
+            <SegmentBoxes :result="result" :selected="selected" />
           </div>
           <section v-if="editors.length" class="inpaint">
             <label class="block">Inpainting model

@@ -3,19 +3,29 @@ import { decodeBase64 } from './binary.js';
 
 // Image and video tools on the native server. Each request sends the original
 // file, preserving EXIF, resolution and the video container's filename.
-export async function inspect(api, kind, model, file, options, signal) {
-  const path = { ocr: 'v1/ocr', depth: 'v1/images/depth', video: 'v1/videos/depth' }[kind];
+export function visionForm(model, file, options) {
   const body = new FormData();
   body.append('model', model);
   appendMedia(body, 'file', file);
   for (const [k, v] of Object.entries(options)) {
     if (v !== '' && v != null) body.append(k, v);
   }
+  return body;
+}
+
+export async function inspect(api, kind, model, file, options, signal) {
+  const path = { ocr: 'v1/ocr', depth: 'v1/images/depth', video: 'v1/videos/depth' }[kind];
+  const body = visionForm(model, file, options);
   const binary = ['mp4', 'f32'].includes(options.response_format);
   if ((kind === 'depth' || binary) && api.files?.reference(binary)) body.append('file_mode', 'reference');
   const r = await api.raw(path, { method: 'POST', body, signal });
   if (binary) return api.files ? api.files.media(r, { name: 'depth.' + options.response_format }) : r.blob();
-  const data = await r.json();
+  return visionResult(api, kind, await r.json(), options.response_format);
+}
+
+export function visionResult(api, kind, body, format) {
+  const data = { ...body };
+  if (kind === 'video' && data.file_id) return api.files.remember(data, { name: 'depth.' + format });
   if (kind === 'depth' && api.files) {
     if (data.png) data.png = api.files.png(data.png, 'depth.png');
     if (data.png16) data.png16 = api.files.png(data.png16, 'inverse-depth.png');

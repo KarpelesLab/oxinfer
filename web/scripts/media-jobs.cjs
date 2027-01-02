@@ -1,0 +1,184 @@
+// Drive the embedded tools and job list without a live server.
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { chromium } = require('playwright');
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
+const source = { name: 'input.png', mimeType: 'image/png', buffer: png };
+const model = kind => ({ id: kind, kind, loaded: true, source: kind });
+const file = (id, content_type = 'image/png') => ({
+  file_id: 'file-' + id, content_type, bytes: 83, download_url: '/v1/files/file-' + id + '/content?signature=once',
+  expires_at: Math.floor(Date.now() / 1000) + 180, status: 'ready',
+});
+
+async function smoke(page, base) {
+  page.setDefaultTimeout(7000);
+  const errors = [], queries = [], requests = [];
+  const rows = new Map();
+  const models = ['depth', 'segmentation'].map(model);
+  const world = '/v1/images/world', depth = '/v1/images/depth', segment = '/v1/images/segment';
+  const id = n => 'job_' + n.toString(16).padStart(32, '0');
+  const output = {
+    [world]: file('world', 'application/vnd.oxinfer.viewer'),
+    [depth]: { seconds: 1.5, width: 1, height: 1, png: file('small'), png16: file('inverse'), depth: file('depth', 'application/octet-stream') },
+    [segment]: { width: 1, height: 1, instances: [{ area: 1, score: .98, bbox: [0, 0, 1, 1], mask: file('mask') }] },
+    '/v1/videos/depth': { width: 16, height: 16, frames: 2, fps: 5, seconds: 1.2, per_frame: [{}, {}] },
+  };
+  const hook = 'https://example.org/ready?private=123';
+  page.on('pageerror', e => errors.push(e.message));
+  await page.route(/\/(api|v1)\//, async route => {
+    const req = route.request();
+    const { pathname, searchParams } = new URL(req.url());
+    const send = (json, status = 200) => route.fulfill({ json, status });
+    if (pathname === '/api/web/info') return send({ oxinfer: true, features: { files: true, world: true, media: true } });
+    if (searchParams.has('signature')) {
+      assert(!req.headers().authorization);
+      if (pathname.includes('world')) errors.push('fetched offline viewer');
+      return route.fulfill({ contentType: 'image/png', body: png });
+    }
+    assert.equal(req.headers().authorization, 'Bearer client');
+    if (pathname === '/api/web/status') return send({ role: 'user', models, downloads: [] });
+    if (pathname === '/v1/jobs') {
+      queries.push(Object.fromEntries(searchParams));
+      const data = Array.from(rows.values()).reverse().filter(item => ['status', 'endpoint'].every(k => !searchParams.has(k) || searchParams.get(k) === item[k]));
+      return send({ object: 'list', data, has_more: false });
+    }
+    if (pathname.startsWith('/v1/jobs/')) {
+      const [, , , key, action] = pathname.split('/');
+      const row = rows.get(key);
+      if (!row) return send({ error: { message: 'Missing job' } }, 404);
+      if (action === 'cancel') {
+        assert.equal(req.method(), 'POST');
+        row.status = 'cancelled';
+      }
+      if (req.method() === 'DELETE') {
+        rows.delete(key);
+        return send({ id: key, deleted: true });
+      }
+      if (row.status === 'queued') row.status = 'completed';
+      return send({ ...row, result: row.status === 'completed' ? output[row.endpoint] : undefined });
+    }
+    if (output[pathname]) {
+      const body = req.headers()['content-type'].includes('multipart/form-data') ? Object.fromEntries(await new Response(req.postDataBuffer(),
+        { headers: { 'content-type': req.headers()['content-type'] } }).formData()) : req.postDataJSON();
+      requests.push(body);
+      const key = id(requests.length);
+      const row = { id: key, model: body.model ?? null, object: 'job', endpoint: pathname, status: 'queued', created_at: 1800000000 };
+      rows.set(key, row);
+      return send(row, 202);
+    }
+    errors.push(pathname);
+    return send({});
+  });
+  const label = name => page.getByLabel(name, { exact: true });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const link = name => page.getByRole('link', { name, exact: true });
+  const text = name => page.getByText(name, { exact: true });
+  const background = label('Run in background');
+  const recent = label('Recent jobs');
+  const openJobs = button('Open media jobs');
+  await page.goto(base + '?mode=depth#key=client');
+  await button('3D panorama').click();
+  await label('Panorama').setInputFiles(source);
+  await label('Radial depth map (optional)').setInputFiles({ name: 'radial.f32', mimeType: 'application/octet-stream', buffer: Buffer.alloc(4) });
+  await page.getByRole('combobox', { name: 'Export format' }).selectOption('viewer');
+  await background.check();
+  await label('Notify a service when this job ends').check();
+  const callback = label('Callback URL (optional)');
+  await callback.fill('http://example.org');
+  assert(await button('Build Offline HTML viewer').isDisabled());
+  await callback.fill(hook);
+  await button('Build Offline HTML viewer').click();
+  await text(id(1)).waitFor();
+  assert.equal(requests[0].model, undefined);
+  assert.equal(requests[0].async, true);
+  assert.equal(requests[0].file_mode, 'reference');
+  assert.equal(requests[0].callback_url, hook);
+  assert.equal(await callback.count(), 0);
+  await page.getByRole('link', { name: /Download world.html/ }).waitFor();
+  await openJobs.click();
+  await link('Download world.html').waitFor();
+  assert.equal(await page.locator('iframe, object').count(), 0);
+  assert.equal(queries.length, 0);
+  await link('Depth').click();
+  await label('Image file').setInputFiles(source);
+  await label('Include per-pixel distances').check();
+  await background.check();
+  await button('Estimate depth').click();
+  await text(id(2)).waitFor();
+  assert.equal(requests[1].async, 'true');
+  assert.equal(requests[1].file_mode, 'reference');
+  assert.equal(requests[1].callback_url, undefined);
+  await link('Save float32 depth').waitFor();
+  await openJobs.click();
+  await link('Download depth.f32').waitFor();
+  await link('Download inverse-depth.png').waitFor();
+  await button('Copy file ID for depth.png').waitFor();
+  await link('Segment').click();
+  await label('Image').setInputFiles(source);
+  await label('Objects to find').fill('cat');
+  await background.check();
+  await button('Find objects').click();
+  await text(id(3)).waitFor();
+  await text('1 of 1 selected').waitFor();
+  assert.equal(requests[2].prompt, 'cat');
+  await button('Find objects').click();
+  await text(id(4)).waitFor();
+  await label('Objects to find').fill('new input');
+  await openJobs.click();
+  await button('Cancel job').click();
+  await page.locator('strong[role=status]').filter({hasText:'Cancelled'}).waitFor();
+  await label('Jobs in this tab').selectOption(id(3));
+  await link('Download mask-1.png').waitFor();
+  await text('98% confidence').waitFor();
+  const next = page.waitForEvent('download');
+  await button('Save boxes as JSON').click();
+  const boxes = JSON.parse(await require('node:fs/promises').readFile(await (await next).path(), 'utf8'));
+  assert.deepEqual(boxes.instances, [{ area: 1, score: .98, bbox: [0, 0, 1, 1] }]);
+  await page.setViewportSize({ width: 340, height: 800 });
+  await text('Find recent jobs on this server').click();
+  await recent.waitFor();
+  await label('Task').selectOption(world);
+  await label('Status').selectOption('completed');
+  await recent.waitFor();
+  assert.deepEqual(queries.at(-1), { limit: '64', endpoint: world, status: 'completed' });
+  assert.equal(await recent.locator('option').count(), 2);
+  await recent.selectOption(id(1));
+  await link('Download world.html').waitFor();
+  assert(await page.locator('main').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  const state = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, location.href, history.state]));
+  assert.doesNotMatch(state, /signature=|private=|job_|input\.png/);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.reload();
+  await text('Find recent jobs on this server').click();
+  await recent.selectOption(id(2));
+  await link('Download depth.f32').waitFor();
+  page.once('dialog', d => d.accept());
+  await button('Delete job record').click();
+  await page.getByText(/No jobs in this list/).waitFor();
+  assert(!rows.has(id(2)));
+  await link('Depth').click();
+  await button('Video').click();
+  await label('Video file').setInputFiles({ name: 'scene.mp4', mimeType: 'video/mp4', buffer: Buffer.alloc(8) });
+  await page.locator('aside select').filter({ has: page.locator('option[value="json"]') }).selectOption('json');
+  await background.check();
+  await button('Estimate depth').click();
+  await text(id(5)).waitFor();
+  await openJobs.click();
+  await button('Save per-frame JSON').waitFor();
+  assert.deepEqual(errors, []);
+}
+
+async function main() {
+  const { preview } = await import('vite');
+  const vite = await preview({ root: path.resolve(__dirname, '..'), mode: 'native', base: '/', preview: { host: '127.0.0.1', port: 0 } });
+  let browser;
+  try {
+    browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
+    await smoke(await browser.newPage(), vite.resolvedUrls.local[0]);
+    console.log('Background media, signed files, callback opt-in, recent job filters and cancellation passed.');
+  } finally {
+    await browser?.close();
+    await vite.close();
+  }
+}
+main().catch(e => { console.error(e); process.exitCode = 1; });

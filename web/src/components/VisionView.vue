@@ -1,4 +1,5 @@
 <script setup>
+import MediaJobOption from './MediaJobOption.vue';
 import SettingsPanel from './SettingsPanel.vue';
 import WorldView from './WorldView.vue';
 import FileSource from './FileSource.vue';
@@ -7,7 +8,7 @@ import { mediaUrl, releaseUrl } from '../lib/files.js';
 // the input, model or settings detaches the previous request and its result.
 import { computed, inject, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
 import { store } from '../lib/native.js';
-import { inspect } from '../lib/vision.js';
+import { inspect, visionForm, visionResult } from '../lib/vision.js';
 import ModelPicker from './ModelPicker.vue';
 import DepthResult from './DepthResult.vue';
 import OcrResult from './OcrResult.vue';
@@ -45,10 +46,12 @@ const options = computed(() => {
 const result = shallowRef(null);
 const error = ref('');
 const busy = ref(false);
+const background = ref(null);
 if (ocr) watch(busy, (v) => emit('busy', v));
 let controller;
 
 function clear() {
+  background.value?.detach();
   controller?.abort();
   controller = null;
   busy.value = false;
@@ -66,13 +69,20 @@ watch([model, file, options], clear);
 onBeforeUnmount(clear);
 
 async function run() {
-  if (!file.value || !model.value || busy.value) return;
+  if (!file.value || !model.value || busy.value || background.value?.ready === false) return;
   clear();
   busy.value = true;
   controller = new AbortController();
   const { signal } = controller;
   try {
-    const data = await inspect(store.api, video.value ? 'video' : props.kind, model.value, file.value, options.value, signal);
+    const kind = video.value ? 'video' : props.kind;
+    if (background.value?.enabled) {
+      const form = visionForm(model.value, file.value, options.value);
+      const format = options.value.response_format;
+      await background.value.submit(form, signal, v => { result.value = visionResult(store.api, kind, v, format); });
+      return;
+    }
+    const data = await inspect(store.api, kind, model.value, file.value, options.value, signal);
     if (!signal.aborted) result.value = data;
   } catch (e) {
     if (!signal.aborted) error.value = e.message;
@@ -159,8 +169,10 @@ async function run() {
           </label>
           <FileSource :target="kind" :accept="video ? 'video' : 'image'" @pick="file = $event" />
           <p v-if="file?.file_id" class="hint">{{ file.name }}</p>
+          <MediaJobOption v-if="!ocr && store.api.files.enabled" ref="background" :model="model" :disabled="busy" :key="inputType"
+            :endpoint="video ? 'v1/videos/depth' : 'v1/images/depth'" />
           <div class="row">
-            <button class="primary" type="submit" form="vision-form" :disabled="!model || !file || busy || (focal !== '' && focal <= 0)">
+            <button class="primary" type="submit" form="vision-form" :disabled="!model || !file || busy || background?.ready === false || (focal !== '' && focal <= 0)">
               {{ busy ? 'Processing…' : ocr ? 'Read text' : 'Estimate depth' }}
             </button>
             <button v-if="busy" type="button" class="link" @click="clear">Cancel</button>

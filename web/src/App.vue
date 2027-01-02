@@ -10,6 +10,7 @@ import { WasmChat, HttpChat } from './lib/chat.js';
 import { HttpApi, detectBackend } from './lib/api.js';
 import { store, setup, refresh, startPolling, modelsOf, selectModelView } from './lib/native.js';
 import { systemPrompt } from './lib/tools.js';
+import MediaJobScope from './components/MediaJobScope.vue';
 import ChatView from './components/ChatView.vue';
 import ImageStudio from './components/ImageStudio.vue';
 import ModelPicker from './components/ModelPicker.vue';
@@ -30,6 +31,7 @@ function deferred(loader) {
   });
 }
 const TextTools = deferred(() => import('./components/TextTools.vue'));
+const MediaJobsView = deferred(() => import('./components/MediaJobsView.vue'));
 const ResponseJobs = deferred(() => import('./components/ResponseJobs.vue'));
 const CompareReplies = deferred(() => import('./components/CompareReplies.vue'));
 const FilesView = deferred(() => import('./components/FilesView.vue'));
@@ -61,14 +63,14 @@ const auto = params.get('auto') === '1';
 const WASM_MODES = ['chat', 'image'];
 const NATIVE_MODES = ALL_MODES;
 // What a user key may do (the server refuses it the rest): the models that are downloaded.
-const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'isolate', 'video', 'embed', 'rerank', 'segment', 'computer-use', 'depth', 'ocr', 'decide', 'perturb', 'connect', 'files', 'text', 'compare', 'responses'].includes(m));
+const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'isolate', 'video', 'embed', 'rerank', 'segment', 'computer-use', 'depth', 'ocr', 'decide', 'perturb', 'connect', 'files', 'jobs', 'text', 'compare', 'responses'].includes(m));
 const mode = ref(params.get('mode') || 'chat');
 // null while the backend is being detected.
 const backend = ref(null);
 const native = computed(() => backend.value?.native === true);
 const userKey = computed(() => native.value && store.status?.role === 'user');
 const modes = computed(() => (!native.value ? WASM_MODES : (userKey.value ? USER_MODES : NATIVE_MODES).filter((m) => {
-  if (m === 'files') return store.api?.files.enabled;
+  if (m === 'files' || m === 'jobs') return store.api?.files.enabled;
   if (m === 'responses') return !userKey.value || store.status?.response_storage;
   return true;
 })));
@@ -459,7 +461,7 @@ onMounted(async () => {
       <p v-if="store.error" class="banner error" role="alert">{{ store.error }}</p>
       <p v-else class="empty pad">Checking access…</p>
     </main>
-    <template v-else>
+    <MediaJobScope v-else :key="access">
       <p v-if="store.error" class="banner error" role="alert">{{ store.error }}</p>
       <KeepAlive :key="access">
         <ChatView
@@ -520,12 +522,13 @@ onMounted(async () => {
       <SegmentView v-else-if="mode === 'segment'" @manage="setMode('models')" />
       <EmbedView v-else-if="mode === 'embed' || mode === 'rerank'" :key="mode" :rerank="mode === 'rerank'" @manage="setMode('models')" />
       <TextTools v-else-if="mode === 'text'" @manage="setMode('models')" />
+      <MediaJobsView v-else-if="mode === 'jobs'" />
       <FilesView v-else-if="mode === 'files'" />
       <ConnectView v-else-if="mode === 'connect'" :initial-model="connectId" @manage="setMode('models')" />
       <StatusView v-else-if="mode === 'status'" />
       <ClusterView v-else-if="mode === 'cluster'" />
       <KeysView v-else-if="mode === 'keys'" />
-    </template>
+    </MediaJobScope>
   </template>
 
   <!-- ---------------------------------------------------------------- wasm in this tab -->

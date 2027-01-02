@@ -88,7 +88,7 @@ not download or load them.
 
 The pages are in two levels (`web/src/components/NavBar.vue`). The top row has six entries:
 **Models**, **Chat**, **Create** (Image, Video), **Audio** (Transcribe, Speak, Voice chat, Isolate),
-**Tools** (Files, Embed, Rerank, Segment, Depth, OCR, Text tools, Compare replies, Background replies, Decisions, Reports, Connect apps) and **Server** (Status, Cluster, API keys). Models and Chat are
+**Tools** (Files, Media jobs, Embed, Rerank, Segment, Depth, OCR, Computer use, Text tools, Compare replies, Background replies, Decisions, Reports, Connect apps) and **Server** (Status, Cluster, API keys). Models and Chat are
 pages; the four others are groups, and the pages of the group shown are a second row under the
 first, with the group and the page both marked. A group opens on the page last used in it (kept
 in the browser's session storage, so it holds across a reload of the tab), on its first page
@@ -102,7 +102,7 @@ before that.
 - A group with a single page for this backend and this key shows as that page: the wasm site has
   Chat and Image and no second row, and a user key has Chat, Create, Audio and Tools.
 - Every page has its address, `?mode=NAME`, with the names the flat row of tabs had (`models`,
-  `chat`, `image`, `video`, `transcribe`, `speak`, `voice`, `isolate`, `files`, `compare`, `responses`, `embed`, `rerank`, `segment`, `depth`, `ocr`, `text`, `decide`, `perturb`, `connect`, `status`,
+  `chat`, `image`, `video`, `transcribe`, `speak`, `voice`, `isolate`, `files`, `jobs`, `compare`, `responses`, `embed`, `rerank`, `segment`, `depth`, `ocr`, `computer-use`, `text`, `decide`, `perturb`, `connect`, `status`,
   `cluster`, `keys`): the entries are links to them, and the address follows the page shown.
   Without `mode`, an admin lands on Chat when a chat model is loaded and on Models otherwise; a
   name that is not a page of this backend and key gives the same page.
@@ -126,10 +126,11 @@ before that.
 | **Isolate** | [Separate voice and background](voice-isolation.md) from a recording, listen to each track, and download the two float32 WAVs. Choose an output sample rate or keep the original. Load the model with `mode=streaming` for the realtime checkpoint. |
 | **Video** | Start, follow, cancel or delete jobs and download the available video and audio tracks. The draft and active uploads stay in the tab while you use other tools. Check which worker ran a job, reuse its seed or choose *Run again* to submit the same inputs and settings without overwriting your draft. Replay keeps up to eight seeded requests within a 32 MiB budget. It needs the original model and unexpired inputs. The selected pipeline determines the settings. MiniMax-H3 offers motion guidance and Ref2VA inputs. LTX offers audio, retakes, guidance, conditioning videos and adapter options. MAGI-2 preview accepts an optional refinement size and, with an image encoder, a first frame or reference images. LongCat and Joi offer portrait and speech inputs. |
 | **Files** | Upload, retrieve, download, reuse and delete [temporary files](#temporary-files). Available when the server advertises file support for the current key. |
+| **Media jobs** | [Find recent jobs](#media-jobs), follow progress, cancel work or open a result by ID. Requires temporary files. |
 | **Connect apps** | [Model and MCP setup commands](#connecting-other-programs), local MCP installation and removal, and copy-paste configuration for other programs, with this server's address, API key (hidden until shown) and chat model ids: an `opencode.json` provider block (`@ai-sdk/openai-compatible`), Claude Code's environment (it speaks Anthropic's API, which the server answers at [`/v1/messages`](server.md#anthropic-messages-api)), curl for both APIs, `OPENAI_BASE_URL` / `OPENAI_API_KEY`, the `openai` Python and JavaScript SDKs, Aider, and notes for Continue, Open WebUI and other OpenAI-compatible clients; a copy button on each; a warning when the server listens on loopback only (other machines cannot reach it) |
 | **Embed** | Compare a query with up to 2,047 texts by cosine similarity and download [vectors](embeddings.md), including optional BGE-M3 sparse weights and ColBERT vectors. Select *Audio* and a [GigaAM](gigaam.md) transcription model to compare recordings or inspect one vector per frame. Download the float32 values for each recording. |
 | **Rerank** | Score up to 128 passages with [Qwen3-Reranker](server.md#document-reranking) or a [text embedding model](embeddings.md#ranking-documents). Set the task instruction and token limit for cross-encoders or the prompt names, dimensions and score weights for embeddings. Limit the results and save the ranking as JSON. |
-| **Segment** | Find objects from a text description and save a combined mask or cutout. Select an inpainting model and choose *Edit selection* or *Edit background* to open the picture and corresponding mask in Image. Enter a description there to repaint the white areas. The page combines multiple objects or inverts a selection locally. A single temporary mask and its source can both travel by ID. |
+| **Segment** | Find objects from a text description and save a combined mask, cutout or JSON with the selected bounding boxes, areas and scores. Select an inpainting model and choose *Edit selection* or *Edit background* to open the picture and corresponding mask in Image. Enter a description there to repaint the white areas. The page combines multiple objects or inverts a selection locally. A single temporary mask and its source can both travel by ID. |
 | **Depth** | Estimate [depth](depth.md) from a photo and save the color preview or 16-bit inverse depth PNG. Select *Include per-pixel distances* to measure distances on the preview and download float32 meters. Servers with `media` also accept video and return an MP4 preview, per-frame statistics or raw float32 depth. With `media`, choose *3D panorama* to export a 2:1 image as GLB, PLY, an offline HTML viewer or a radial float32 depth map. Supply masks to separate foreground and sky layers. An existing radial map lets you skip depth estimation. |
 | **Background replies** | [Run a text prompt in the background](#background-replies), track it by ID and continue a stored conversation. Requires response storage on this server. |
 | **Compare replies** | [Ask two chat models](#comparing-replies) the same question. Compare their answers, timings and cache reuse. |
@@ -501,6 +502,29 @@ Markdown headings, lists, tables and code blocks. **Plain text** shows
 the original response. Links, image references and raw HTML remain text.
 **Copy reply** copies the original response in either view. **Copy code**
 copies a single block without its fences.
+
+### Media jobs
+
+In **Depth** (including video and 3D panoramas) or **Segment**, choose
+**Run in background** to keep processing after leaving the tool. You can
+also request a one-time [HTTPS callback](server.md#https-job-callbacks).
+Stay on the page to work with the result there or go to **Tools → Media
+jobs**. This tab tracks up to 32 jobs until reload. It checks progress
+while visible.
+
+Use **Find recent jobs on this server** to search by task or status, or
+**Open by ID** to retrieve one known result. This works across clients
+using the same API key on the same server. It also covers [image
+jobs](#background-image-jobs) and jobs submitted through the
+[media API](server.md#background-media-jobs). Keep job IDs and signed
+links private. You can cancel an active job, save results or open a
+file in another tool. **Refresh job** renews download links while the
+files still exist.
+
+The server keeps up to 64 job records. Finished jobs expire after 30
+minutes or on restart. **Forget from tab** clears a local entry.
+**Delete job record** removes the server record. Outputs have separate
+expiry times. Delete them early in **Files**.
 
 ### Background image jobs
 

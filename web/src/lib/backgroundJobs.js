@@ -4,13 +4,13 @@ import { computed, markRaw, onBeforeUnmount, ref, watch } from 'vue';
 import { currentJob, running } from './jobs.js';
 
 export const responseId = id => typeof id === 'string' && /^resp_[a-f0-9]{32}$/.test(id);
-export const imageJobId = id => typeof id === 'string' && /^job_[a-zA-Z0-9_-]{1,160}$/.test(id);
+export const mediaJobId = id => typeof id === 'string' && /^job_[a-zA-Z0-9_-]{1,160}$/.test(id);
 
 export function useBackgroundJobs(api, type) {
-  const image = type === 'image';
-  const path = image ? 'v1/jobs/' : 'v1/responses/';
-  const validId = image ? imageJobId : responseId;
-  const object = image ? 'job' : 'response';
+  const media = type === 'media';
+  const path = media ? 'v1/jobs/' : 'v1/responses/';
+  const validId = media ? mediaJobId : responseId;
+  const object = media ? 'job' : 'response';
   function checked(data, id) {
     if (!validId(data?.id) || (id && data.id !== id) || data.object !== object ||
         !['queued', 'in_progress', 'completed', 'incomplete', 'cancelled', 'failed'].includes(data.status)) {
@@ -29,7 +29,7 @@ export function useBackgroundJobs(api, type) {
   function remember(data, input = '') {
     const { id } = checked(data);
     const summary = input.trim().slice(0, 100);
-    jobs.value.unshift({ id, summary, data: markRaw(currentJob(null, data)), error: '', operation: '', revision: 0 });
+    jobs.value.unshift({ id, summary, cancelling: !!data.cancel_requested, data: markRaw(currentJob(null, data)), error: '', operation: '', revision: 0 });
     selected.value = id;
     return jobs.value[0];
   }
@@ -58,7 +58,7 @@ export function useBackgroundJobs(api, type) {
         row.data = markRaw(currentJob(row.data, checked(result, row.id)));
         // Some pipelines can stop only between steps. An accepted
         // cancellation can still report in_progress for several polls.
-        if (operation === 'cancel') row.cancelling = running(row.data);
+        if (operation === 'cancel' || row.data.cancel_requested) row.cancelling = running(row.data);
       }
     } catch (e) {
       if (revision === row.revision && !signal.aborted) row.error = reason(e);
@@ -67,7 +67,7 @@ export function useBackgroundJobs(api, type) {
     }
   }
   function reason(e) {
-    return e.status === 404 ? (image ? 'Job' : 'Response') + ' not found. Check the server and API key. The job may have expired or been deleted.' : e.message;
+    return e.status === 404 ? (media ? 'Job' : 'Response') + ' not found. Check the server and API key. The job may have expired or been deleted.' : e.message;
   }
   async function resume(id) {
     if (!validId(id)) throw new Error('Enter a valid ' + object + ' ID.');

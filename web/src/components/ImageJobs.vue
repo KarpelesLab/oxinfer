@@ -3,7 +3,7 @@
 // job panel and in-flight IDs available while browsing other tools.
 import { computed, ref, watch } from 'vue';
 import { store } from '../lib/native.js';
-import { imageJobId, useBackgroundJobs } from '../lib/backgroundJobs.js';
+import { mediaJobId, useBackgroundJobs } from '../lib/backgroundJobs.js';
 import { callbackIssue, running, submissionError } from '../lib/jobs.js';
 import { imageFromJob } from '../lib/image.js';
 import CopyText from './CopyText.vue';
@@ -11,12 +11,13 @@ import JobCallback from './JobCallback.vue';
 
 const props = defineProps({ enabled: Boolean, busy: Boolean, model: String, shown: String });
 const emit = defineEmits(['busy', 'result']);
-const { jobs, job, selected, active, full, signal, remember, resume, update, forget } = useBackgroundJobs(store.api, 'image');
+const { jobs, job, selected, active, full, signal, remember, resume, update, forget } = useBackgroundJobs(store.api, 'media');
 const callback = ref(null);
 const lookup = ref('');
 const opening = ref(false);
 const error = ref('');
 const data = computed(() => job.value?.data);
+const otherJob = computed(() => data.value?.endpoint && !['/v1/images/generations', '/v1/images/edits'].includes(data.value.endpoint));
 const cancelling = computed(() => running(data.value) && (job.value.cancelling || job.value.operation === 'cancel'));
 const ready = computed(() => !opening.value && !full.value && !callbackIssue(callback.value));
 const statuses = { queued: 'Queued', in_progress: 'Running', completed: 'Complete', failed: 'Failed', cancelled: 'Cancelled' };
@@ -48,7 +49,7 @@ async function submit(session, replay, source, again) {
 defineExpose({ ready, submit });
 
 async function open() {
-  if (props.busy || opening.value || !imageJobId(lookup.value.trim())) return;
+  if (props.busy || opening.value || !mediaJobId(lookup.value.trim())) return;
   opening.value = true;
   error.value = '';
   try {
@@ -90,7 +91,7 @@ async function display(row) {
 // A late result should never replace a newer job, or an image the
 // user generated after turning background mode off.
 watch([data, () => props.enabled, () => props.busy], ([v, enabled, busy]) => {
-  if (v?.status !== 'completed' || !enabled || busy) return;
+  if (v?.status !== 'completed' || otherJob.value || !enabled || busy) return;
   const row = job.value;
   const missing = v.result?.data?.filter(file => file.status === 'unavailable').length;
   if (row.shown && props.shown === selected.value && row.missing !== missing) display(row);
@@ -109,7 +110,7 @@ watch([data, () => props.enabled, () => props.busy], ([v, enabled, busy]) => {
     <form class="lookup" @submit.prevent="open">
       <input aria-label="Image job ID" class="field" v-model="lookup" placeholder="Image job ID · job_…" autocomplete="off" autocapitalize="none"
         spellcheck="false" :disabled="opening" @input="error = ''" />
-      <button class="quiet" type="submit" :disabled="busy || opening || !imageJobId(lookup.trim())">{{ opening ? 'Opening…' : 'Open by ID' }}</button>
+      <button class="quiet" type="submit" :disabled="busy || opening || !mediaJobId(lookup.trim())">{{ opening ? 'Opening…' : 'Open by ID' }}</button>
     </form>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <p v-if="full" class="hint">This tab holds up to 32 jobs. Forget a job to start another.</p>
@@ -126,7 +127,8 @@ watch([data, () => props.enabled, () => props.busy], ([v, enabled, busy]) => {
             {{ cancelling ? 'Cancelling…' : 'Cancel job' }}
           </button>
         </template>
-        <button v-if="data.status === 'completed' && shown !== selected" type="button" class="quiet"
+        <p v-if="otherJob" class="hint">Use Tools → Media jobs to open results for this task.</p>
+        <button v-else-if="data.status === 'completed' && shown !== selected" type="button" class="quiet"
           :disabled="busy || job.showing" @click="display(job)">{{ job.showing ? 'Opening…' : 'Show result' }}</button>
       </div>
       <p v-if="job.error || job.displayError || data.error" role="alert" class="error">{{ job.error || job.displayError || data.error.message }}</p>
