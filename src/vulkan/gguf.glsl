@@ -100,11 +100,18 @@ void load_w(uint row, uint k0, uint lc, out float v8[8]) {
         float d = f16b(b) * float(sc);
         float m = f16b(b + 2u) * float(mn);
         uint q = b + (five ? 48u : 16u) + (g / 2u) * 32u + j;
-        for (uint i = 0u; i < 8u; i++) {
-            uint v = (u8b(q + i) >> (4u * (g % 2u))) & 15u;
-            if (five) v |= ((u8b(b + 16u + j + i) >> g) & 1u) << 4u;
-            precise float f = d * float(v);
-            v8[i] = f - m;
+        // Both formats have word-aligned rows and blocks. Unpack the
+        // four low nibbles and optional high bits together per word.
+        for (uint h = 0u; h < 2u; h++) {
+            uint bits = (w[(q >> 2u) + h] >> (4u * (g % 2u))) & 0x0f0f0f0fu;
+            if (five) {
+                uint hi = w[((b + 16u + j) >> 2u) + h];
+                bits |= ((hi >> g) & 0x01010101u) << 4u;
+            }
+            for (uint i = 0u; i < 4u; i++) {
+                precise float f = d * float((bits >> (8u * i)) & 255u);
+                v8[h * 4u + i] = f - m;
+            }
         }
     } else { // Q6_K
         uint b = start + block256 * 210u;

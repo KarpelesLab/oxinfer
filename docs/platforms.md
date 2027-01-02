@@ -2844,13 +2844,43 @@ matched across builds.
 These are medians of ten passes per build on a shared host, in two
 five-pass blocks with the order reversed. The 32-token case uses the same
 serial path in both builds. The benchmark excludes model loading, the
-first pass at each length and generation. For example, to measure Q4:
+first pass at each length and generation. Run this command to measure Q4.
 
 ```sh
 PASS_PROMPT=1 PASS_DEVICE=vulkan PASS_QUANT=q4 cargo run --profile ci \
   --no-default-features --features gpu --example pass_bench -- \
   /path/to/Qwen3.5-0.8B 10 32,128,256,512,1024 5
 ```
+
+The raw GGUF kernels unpack four Q4_K or Q5_K weights from each aligned
+32-bit load. The Q5_K kernel extracts four high bits together too. Both
+keep the same floating-point scale and offset operations. Rebuild the
+embedded shaders with `tools/vulkan_shaders.sh` after editing their source.
+
+To isolate a projection from routing, loading, and token sampling, run
+`device_matmul`. It times a resident weight including transfers of input
+and output rows. Use `metal` or `cuda` in place of `vulkan` to measure
+another backend. The last argument sets host threads.
+
+```sh
+cargo run --profile ci --no-default-features --features gpu --example device_matmul -- \
+  vulkan 4096 4096 1,3,8,16,32,64,128,256 33 Q4_K,Q5_K,Q6_K,Q8_0,IQ4_XS 10
+```
+
+On an RTX 5080, the median change in projection throughput over six
+matrix shapes was as follows. Actual model gains depend on the share of
+time spent in these formats and on which layers the backend accepts.
+
+| GGUF type | 1 token | 8 | 32 | 128 | 256 |
+|---|---:|---:|---:|---:|---:|
+| Q4_K | +9.8% | +24.0% | +6.2% | +3.8% | +3.0% |
+| Q5_K | +8.6% | +36.8% | +11.3% | +6.3% | +8.9% |
+
+Each shape used the ratio of median durations over four blocks per
+shader, 33 timed samples per block, in ABBA then BAAB order. Output ×
+input sizes were 1280 × 4096, 2048 × 2048, 2048 × 6144, 4096 × 4096,
+6144 × 2048 and 6400 × 2560. All 240 output hashes matched between
+shaders across the five formats and eight token counts above.
 
 `cargo test --lib vulkan::` runs the kernels in both memory modes against the exact (f64)
 product of the dequantized weights, the same product in the kernel's order of operations and the
