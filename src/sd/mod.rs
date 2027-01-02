@@ -663,22 +663,18 @@ impl Pipeline {
         if self.cancel.load(Relaxed) {
             bail!("cancelled");
         }
-        let t0 = Instant::now();
-        let guided = match kind {
-            Some(EditKind::Instruct) => p.guidance > 1.0 && image_guidance >= 1.0,
-            _ => p.guidance > 1.0,
-        };
         let computed;
-        let (cond, uncond) = match reuse {
-            Some(pair) => pair,
+        let ((cond, uncond), text) = match reuse {
+            Some(pair) => (pair, 0.),
             None => {
+                let t0 = Instant::now();
+                let guided = p.guidance > 1.0 && (kind != Some(EditKind::Instruct) || image_guidance >= 1.0);
                 computed = self.conditions(p, guided, width, height)?;
-                &computed
+                (&computed, t0.elapsed().as_secs_f64())
             }
         };
         let m = cond.ctx.len() / self.unet.cross_dim;
         dump_raw("text_cond.bin", &cond.ctx);
-        let text = t0.elapsed().as_secs_f64();
 
         let (timesteps, sigmas, init) = self.schedule.plan_for(steps, p.sampler);
 
