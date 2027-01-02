@@ -3458,9 +3458,20 @@ unsafe fn q4k_wide<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usiz
     for sb in 0..n_in / QK_K {
         prefetch_step(next, sb, tsz);
         let p = row.add(sb * tsz);
-        let (d, dmin, sc, mn) = k_factors(p);
-        let sc = _mm_cvtsi64_si128(sc as i64);
-        let mn = _mm_cvtsi64_si128(mn as i64);
+        // Expand the header once for every token sharing this row.
+        // As in k_factors, the low six bits give factors 0..4.
+        // Pair their high bits with the final nibbles for 4..8.
+        let head = _mm_loadu_si128(p.cast());
+        let dm = _mm_cvtph_ps(_mm_unpacklo_epi32(head, head));
+        let d = _mm_cvtss_f32(dm);
+        let dmin = _mm_cvtss_f32(_mm_shuffle_ps::<0x55>(dm, dm));
+        let sm = _mm_srli_si128::<4>(head);
+        let lo = _mm_and_si128(sm, _mm_set1_epi8(63));
+        let high = _mm_and_si128(_mm_srli_epi16::<2>(sm), _mm_set1_epi8(48));
+        let nibbles = _mm_unpackhi_epi32(sm, _mm_srli_epi16::<4>(sm));
+        let hi = _mm_or_si128(high, _mm_and_si128(nibbles, _mm_set1_epi8(15)));
+        let sc = _mm_unpacklo_epi32(lo, hi);
+        let mn = _mm_srli_si128::<8>(sc);
         let scales = _mm512_cvtepu8_epi32(_mm_unpacklo_epi64(sc, sc));
         let mins = _mm512_cvtepu8_epi32(_mm_unpacklo_epi16(mn, mn));
         let w = q4k_codes::<FIVE>(p);
