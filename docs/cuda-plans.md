@@ -1607,6 +1607,11 @@ a row to existing buffers. The latency gain came at the two capacity
 boundaries. An allocator able to grow the buffers in place can avoid
 those copies altogether.
 
+With eight sessions, 880-token prompts and 152 timed steps, the
+step appending token 1,025 took 81.2 / 82.0 ms before and 59.5 /
+59.8 ms after. The median across those runs stayed between 8.2
+and 8.3 ms. A single session saw no material change.
+
 Batched logits matched the solo logits at all 2,436 checked positions
 across 2, 8, 16 and 32 sessions, including the growth step. A unit
 test covers mixed FP32, FP16 and Q8 caches at a partial final block.
@@ -1644,6 +1649,12 @@ logits at all 1,456 positions across both formats.
 | Q4_K | 24 | 4332.8 / 4354.1 | 7288.4 / 7309.3 |
 | Q4_K | 32 | 4745.5 / 4731.6 | 8677.1 / 8786.7 |
 | Q4_K | 33 | 4184.2 / 4153.0 | 5193.6 / 5273.3 |
+
+Repeating the generated-weight check with the three-group sweep
+above raised the 24-session Q4_K rates from 7246.5 / 7240.7 to
+8138.0 / 8109.7 and Q8_0 from 4973.8 / 5227.1 to 5308.7 / 5263.5.
+At 32 sessions the changes were within 1% for both formats. All
+1,456 checked positions again matched solo logits.
 
 ## Single-token MXFP4 experts
 
