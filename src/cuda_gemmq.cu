@@ -321,8 +321,12 @@ __device__ __forceinline__ void gq_cp(void* dst, const void* src, bool ok) {
 
 // The blocks' shares: block g of G takes units [k0, k1) of tiles * ceil(n_in / 32 / ku), a unit
 // being `ku` 32-wide steps, over tiles of bm rows x bn outputs.
+__device__ __forceinline__ u64 gq_units(const GemmQ& p, u32 bm, u32 bn, u32 ku) {
+    u64 tiles = (u64)((p.n_out + bn - 1) / bn) * ((p.rows + bm - 1) / bm);
+    return tiles * ((p.n_in / 32 + ku - 1) / ku);
+}
 __device__ __forceinline__ void gq_range(const GemmQ& p, u32 g, u32 G, u32 bm, u32 bn, u32 ku, u64& k0, u64& k1) {
-    u64 tiles = (u64)((p.n_out + bn - 1) / bn) * ((p.rows + bm - 1) / bm), W = tiles * ((p.n_in / 32 + ku - 1) / ku);
+    u64 W = gq_units(p, bm, bn, ku);
     k0 = W * g / G;
     k1 = W * (g + 1) / G;
 }
@@ -417,18 +421,36 @@ __device__ __forceinline__ void gq_finish(const W& w, const W& w2, const GemmQ& 
     constexpr int BNE = PAIR ? BN / 2 : BN;
     u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, c4 = lane & 3;
     u32 wm = (warp / WNW) * RPW, wn = (warp % WNW) * (BN / WNW);
+    // A 256-row tile keeps 128 accumulators per thread. Bundling
+    // those values into vectors spills registers on paired projections.
+    constexpr bool vector_sums = BM <= 128;
     u32 g = blockIdx.x;
     if (part) {
-        float* f = fix + (u64)g * BM * BN;
+        if constexpr (vector_sums) {
+            // The block reading these sums owns the same MMA fragments.
+            // Store one float4 per thread in thread order so both transfers
+            // are contiguous. The scratch still holds exactly one tile.
+            static_assert(MT * NT * NTH * 4 == BM * BN);
+            float4* f = (float4*)(fix + (u64)g * BM * BN);
 #pragma unroll
-        for (int mt = 0; mt < MT; mt++)
+            for (int mt = 0; mt < MT; mt++)
 #pragma unroll
-            for (int nt = 0; nt < NT; nt++)
-#pragma unroll
-                for (int q = 0; q < 4; q++) {
-                    u32 lr = wm + 16 * mt + g8 + 8 * (q >> 1), lc = wn + 8 * nt + 2 * c4 + (q & 1);
-                    f[lr * BN + lc] = acc[mt][nt][q];
+                for (int nt = 0; nt < NT; nt++) {
+                    const float* a = acc[mt][nt];
+                    f[(mt * NT + nt) * NTH + tid] = make_float4(a[0], a[1], a[2], a[3]);
                 }
+        } else {
+            float* f = fix + (u64)g * BM * BN;
+#pragma unroll
+            for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+                for (int nt = 0; nt < NT; nt++)
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        u32 lr = wm + 16 * mt + g8 + 8 * (q >> 1), lc = wn + 8 * nt + 2 * c4 + (q & 1);
+                        f[lr * BN + lc] = acc[mt][nt][q];
+                    }
+        }
         __syncthreads();
         if (tid == 0) {
             __threadfence();
@@ -437,11 +459,11 @@ __device__ __forceinline__ void gq_finish(const W& w, const W& w2, const GemmQ& 
         return;
     }
     if (open) {
-        for (u32 h = g + 1; h < gridDim.x; h++) {
-            u64 h0, h1;
-            gq_range(p, h, gridDim.x, BM, BNE, KU, h0, h1);
-            if (h0 >= kend) break;
-            if (h1 <= h0) continue;
+        // floor(W * h / G) < kend iff W * h < kend * G. Only when
+        // W < G can a block own no units and publish no partial sum.
+        const u64 G = gridDim.x, W = gq_units(p, BM, BNE, KU);
+        for (u32 h = g + 1; h < G && W * h < kend * G; h++) {
+            if (W < G && W * h / G == W * (h + 1) / G) continue;
             if (tid == 0) {
                 u32 n = 0;
                 while (*(volatile u32*)(p.st + h) != p.seq)
@@ -451,17 +473,30 @@ __device__ __forceinline__ void gq_finish(const W& w, const W& w2, const GemmQ& 
                     }
             }
             __syncthreads();
-            const float* f = fix + (u64)h * BM * BN;
+            if constexpr (vector_sums) {
+                const float4* f = (const float4*)(fix + (u64)h * BM * BN);
 #pragma unroll
-            for (int mt = 0; mt < MT; mt++)
+                for (int mt = 0; mt < MT; mt++)
 #pragma unroll
-                for (int nt = 0; nt < NT; nt++)
-#pragma unroll
-                    for (int q = 0; q < 4; q++) {
-                        u32 lr = wm + 16 * mt + g8 + 8 * (q >> 1), lc = wn + 8 * nt + 2 * c4 + (q & 1);
-                        acc[mt][nt][q] += f[lr * BN + lc];
+                    for (int nt = 0; nt < NT; nt++) {
+                        float4 v = f[(mt * NT + nt) * NTH + tid];
+                        acc[mt][nt][0] += v.x;
+                        acc[mt][nt][1] += v.y;
+                        acc[mt][nt][2] += v.z;
+                        acc[mt][nt][3] += v.w;
                     }
-            if (h1 >= kend) break;
+            } else {
+                const float* f = fix + (u64)h * BM * BN;
+#pragma unroll
+                for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+                    for (int nt = 0; nt < NT; nt++)
+#pragma unroll
+                        for (int q = 0; q < 4; q++) {
+                            u32 lr = wm + 16 * mt + g8 + 8 * (q >> 1), lc = wn + 8 * nt + 2 * c4 + (q & 1);
+                            acc[mt][nt][q] += f[lr * BN + lc];
+                        }
+            }
         }
     }
 #pragma unroll

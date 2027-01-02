@@ -1104,6 +1104,37 @@ first chunk had 128 tokens, followed by 511, 2,048, 2,048, 319,
 target/ci/examples/parity_bench "$MODEL" device=cuda lookup=0 draft=none mtp=0 pp=160,512,2048 tg=0 reps=5
 ```
 
+## Combining partial int8 prompt tiles
+
+When several blocks compute one prompt tile, the block producing the
+final result adds the other blocks' partial sums in order. For 64 and
+128 rows, each thread now stores four adjacent accumulators together.
+The next block reads them in the same order. This makes both transfers
+contiguous. The 256-row tile retains its previous layout because the
+bundling 128 accumulators per thread increased register spills.
+Comparing the work bounds before division also saves two integer
+divisions per contributing block in a typical launch. The scratch
+size and summation order stay the same.
+
+The short prompts below used two runs per build in ABBA order on
+one DGX Spark. Each cell compares the average of two process medians
+in prompt tokens/s with seven timed repetitions per length.
+
+| Checkpoint | 64 tokens | 96 tokens | 128 tokens | 160 tokens | 256 tokens |
+|---|---:|---:|---:|---:|---:|
+| MiniCPM5-15B-A2.5B Q4_K_M | 1,366 → 1,377 | 1,837 → 1,831 | 2,239 → 2,287 | 2,541 → 2,539 | 3,437 → 3,481 |
+| Llama-3.2-1B-Instruct Q4_K_M | 6,743 → 6,869 | 8,390 → 8,783 | 10,593 → 11,160 | 11,088 → 10,899 | 15,736 → 15,806 |
+
+Qwen3.8-27B UD-Q4_K_M stayed close to its earlier throughput. With
+five repetitions in the same order, 128, 256, 512 and 2,048 tokens
+went from 471, 748, 811 and 869 to 476, 757, 813 and 869 tokens/s.
+Its hidden rows and logits matched byte for byte on the 7,102-token
+comparison above.
+
+```sh
+target/ci/examples/parity_bench "$MODEL" device=cuda lookup=0 draft=none mtp=0 pp=64,96,128,160,256 tg=0 reps=7
+```
+
 ## Longer prompts with GGUF experts on GB10
 
 With 2,048 hidden channels, a 512-column expert intermediate and at
