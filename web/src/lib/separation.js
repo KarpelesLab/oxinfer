@@ -34,3 +34,27 @@ export function separationResult(api, data, filename) {
   });
   return { tracks, rate: data.sample_rate, channels: data.channels, seconds: data.seconds, duration: data.duration };
 }
+
+// Follow the model's segment stride and evenly spaced shifts. Count the
+// passes of a fine-tuned bag even when requesting a subset of stems.
+export function estimateSeparation(duration, tracks, options, model) {
+  if (!duration || !tracks) return null;
+  const rate = model?.sample_rate || 44100;
+  const samples = Math.ceil(duration * rate);
+  const bytes = (44 + samples * 2 * (options.pcm16 ? 2 : 4)) * tracks;
+  const segment = Math.floor((options.segment || model?.segment || 7.8) * rate);
+  const stride = Math.max(1, Math.floor((1 - options.overlap) * segment));
+  const shifts = options.shifts;
+  const half = Math.floor(rate / 2);
+  let passes = 0;
+  let tooLong = false;
+  if (Number.isInteger(shifts) && shifts >= 0 && shifts <= 10) {
+    for (let i = 0; i < Math.max(1, shifts); ++i) {
+      const length = samples + (shifts ? half - Math.floor((2 * i + 1) * half / (2 * shifts)) : 0);
+      passes += options.split ? Math.ceil(length / stride) : 1;
+      if (!options.split && length > segment) tooLong = true;
+    }
+  }
+  if (/htdemucs[_-]ft/i.test(model?.source || model?.id)) passes *= 4;
+  return { bytes, passes, tooLong };
+}

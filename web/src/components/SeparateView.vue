@@ -5,9 +5,10 @@ import MediaJobOption from './MediaJobOption.vue';
 import ModelPicker from './ModelPicker.vue';
 import OpenWith from './OpenWith.vue';
 import SettingsPanel from './SettingsPanel.vue';
+import WavSection from './WavSection.vue';
 import { expired, mediaUrl, releaseUrl } from '../lib/files.js';
 import { fmtBytes, modelsOf, store } from '../lib/native.js';
-import { separationForm, separationResult, stemLabel } from '../lib/separation.js';
+import { estimateSeparation, separationForm, separationResult, stemLabel } from '../lib/separation.js';
 
 const emit = defineEmits(['manage', 'busy']);
 const model = computed({ get: () => store.chosen.separation || '', set: v => (store.chosen.separation = v) });
@@ -19,7 +20,9 @@ const sources = computed(() => {
   return /htdemucs[_-]6s|5c90dfd2/i.test([m?.source, m?.id].join(' ')) ? [...standard, 'guitar', 'piano'] : standard;
 });
 const limit = computed(() => info.value?.segment || 7.8);
-const file = shallowRef(null);
+const input = shallowRef(null);
+const selectedAudio = shallowRef(null);
+const file = computed(() => selectedAudio.value?.file);
 const duration = ref(0);
 const source = ref(null);
 const output = ref('all');
@@ -40,13 +43,20 @@ const options = computed(() => ({
   pcm16: pcm16.value, clip_mode: pcm16.value ? clip.value : undefined,
 }));
 const count = computed(() => output.value === 'all' ? sources.value.length : output.value === 'pair' ? 2 : selected.value.length);
-const estimate = computed(() => {
-  if (!duration.value || !count.value) return '';
-  const size = Math.ceil(duration.value * (info.value?.sample_rate || 44100)) * 2 * (pcm16.value ? 2 : 4) + 44;
-  return fmtBytes(size * count.value);
+const seconds = computed(() => selectedAudio.value?.duration || duration.value);
+const estimate = computed(() => estimateSeparation(seconds.value, count.value, options.value, info.value));
+const reduceSize = computed(() => {
+  const choices = [];
+  if (!pcm16.value) choices.push('16-bit PCM');
+  if (count.value > 1) choices.push('fewer stems');
+  choices.push('a shorter recording');
+  return new Intl.ListFormat('en', { type: 'disjunction' }).format(choices);
 });
 const issue = computed(() => {
   const f = file.value;
+  const rate = selectedAudio.value?.rate;
+  if (rate && (rate < 4000 || rate > 384000)) return 'Choose a recording at 4 to 384 kHz.';
+  if (seconds.value > 600) return 'Choose up to 10 minutes of audio.';
   if (f && !f.file_id && f.size === 0) return 'Choose a nonempty recording.';
   if (f?.file_id && expired(f)) return 'This recording has expired. Upload it again.';
   if (f && !f.file_id && store.api.files.maxBytes && f.size > store.api.files.maxBytes) {
@@ -58,8 +68,10 @@ const issue = computed(() => {
       return 'Choose a segment length from 0.25 to ' + limit.value + ' seconds.';
     }
     if (overlap.value === '' || overlap.value < 0 || overlap.value > .9) return 'Overlap must be between 0 and 0.9.';
-  } else if (duration.value > limit.value + .001) return 'Enable splitting for a recording longer than ' + limit.value + ' seconds.';
+  } else if (estimate.value?.tooLong) return 'Enable splitting to fit the recording and shifts into ' + limit.value + ' seconds.';
   if (!Number.isInteger(shifts.value) || shifts.value < 0 || shifts.value > 10) return 'Choose a whole number of shifts from 0 to 10.';
+  if (estimate.value?.bytes > 256 * 1024 * 1024) return 'This exceeds the 256 MiB output limit. Choose ' + reduceSize.value + '.';
+  if (estimate.value?.passes > 4096) return 'This exceeds 4,096 segments. Try a longer segment, less overlap or fewer shifts.';
   return '';
 });
 const request = shallowRef(null);
@@ -179,8 +191,10 @@ function finish() {
   stage.value = '';
 }
 function pick(f) {
+  if (input.value === f) return;
   source.value?.cancel();
-  file.value = f;
+  selectedAudio.value = null;
+  input.value = f;
 }
 </script>
 
@@ -222,17 +236,18 @@ function pick(f) {
         <h2>Separate music into stems</h2>
         <p v-if="!model" class="hint">Choose htdemucs for four stems or htdemucs_6s to include guitar and piano.</p>
         <div class="row-actions wrap">
-          <label class="quiet as-button">{{ file ? 'Change recording…' : 'Choose recording…' }}
+          <label class="quiet as-button">{{ input ? 'Change recording…' : 'Choose recording…' }}
             <input type="file" class="sr-only" aria-label="Audio file" :accept="store.info?.features?.media ? 'audio/*' : 'audio/wav,.wav'"
               @change="pick($event.target.files[0]); $event.target.value = ''" />
           </label>
           <FileSource ref="source" target="separation" accept="audio" @pick="pick" />
         </div>
-        <p class="hint">Choose {{ store.info?.features?.media ? 'a recording such as WAV or FLAC' : 'a WAV recording' }}. The server receives the original file.</p>
-        <div v-if="file" class="row-actions wrap">
-          <span>{{ file.name }}<template v-if="file.size"> · {{ fmtBytes(file.size) }}</template></span>
+        <p v-if="!input" class="hint">Choose {{ store.info?.features?.media ? 'a recording such as WAV or FLAC' : 'a WAV recording' }}. Separate up to 10 minutes at once. Select a range from a longer local WAV.</p>
+        <div v-if="input" class="row-actions wrap">
+          <span>{{ input.name }}<template v-if="input.size"> · {{ fmtBytes(input.size) }}</template></span>
           <button type="button" class="link" @click="pick(null)">Remove recording</button>
         </div>
+        <WavSection v-if="input" :input="input" @selection="selectedAudio = $event" />
         <label class="block">Output tracks
           <select class="field" v-model="output">
             <option value="all">All {{ sources.length }} stems</option>
@@ -247,7 +262,7 @@ function pick(f) {
           <label v-for="s of sources" :key="s" class="inline"><input type="checkbox" v-model="selected" :value="s" /> {{ stemLabel(s) }}</label>
         </div>
         <p v-else class="hint">{{ sources.map(stemLabel).join(' · ') }}</p>
-        <p v-if="estimate" class="plain">About {{ estimate }} total · {{ pcm16 ? '16-bit PCM' : '32-bit float' }} WAV</p>
+        <p v-if="estimate" class="plain">About {{ fmtBytes(estimate.bytes) }} total · {{ pcm16 ? '16-bit PCM' : '32-bit float' }} WAV</p>
         <MediaJobOption v-if="store.api.files.enabled" ref="background" endpoint="v1/audio/separations" :model="model" :disabled="!!request" />
         <div class="row-actions wrap">
           <button type="submit" class="primary" form="separate" :disabled="!ready">Separate stems</button>

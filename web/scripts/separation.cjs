@@ -135,6 +135,17 @@ async function smoke(page, base) {
   assert.equal(await page.locator('.track').count(), 6);
   assert.equal(await page.locator('audio').count(), 1);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await label('Use part of the WAV').check();
+  await label('Start (s)').fill('1.2');
+  await label('End (s)').fill('0.4');
+  assert.ok(await start.isDisabled());
+  await label('End (s)').fill('2.2');
+  await page.getByText(/Only the selected 1.00 seconds/).waitFor();
+  await start.click();
+  await link('Download Guitar WAV').waitFor();
+  assert.equal(requests[4].file.size, 44 + 44100 * 4);
+  assert.deepEqual(Buffer.from(await requests[4].file.arrayBuffer()), silence(1));
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   assert.deepEqual(errors, []);
 }
 

@@ -511,7 +511,13 @@ plus the rest of the mix. For example, select **One stem and the rest of the
 mix** and **Vocals** for a vocal track and an instrumental.
 
 Use a local recording or a temporary file. The server accepts WAV and,
-with media support, other audio formats such as FLAC. A minute of four
+with media support, other audio formats such as FLAC. For a local PCM or
+floating-point WAV, **Use part of the WAV** sets a start and end in seconds.
+The browser sends only the selected samples, preserving their channels,
+rate and bit depth. Leave the end empty to use the rest of the recording.
+
+Each request can process up to ten minutes and return up to 256 MiB of WAV
+data. Choose fewer stems or a shorter range if necessary. A minute of four
 stereo float32 tracks at 44.1 kHz takes about 85 MB. Choose 16-bit PCM to halve
 that size. With temporary files in automatic mode the browser uploads large
 inputs once and requests file IDs for outputs. Only the stem you play or
@@ -801,7 +807,7 @@ WebAssembly site still takes LoRA files when loading the model.
 
 Open **Tools → Files** on a native server to choose how this tab sends media.
 
-- **Automatic** sends inputs of 1 MiB or more through temporary uploads. It requests file references for video downloads and 3D exports. Smaller inputs travel with the request.
+- **Automatic** sends inputs of 1 MiB or more through temporary uploads. It requests file references for video downloads, 3D exports and music stems. Smaller inputs travel with the request.
 - **Temporary files** also uploads small media and requests signed results where supported. This includes generated images, speech, audio vectors, separated tracks, segmentation masks and depth maps.
 - **Inline** sends new media with each request. You can still choose an existing file by ID.
 
