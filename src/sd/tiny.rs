@@ -144,6 +144,17 @@ pub fn write_clip(dir: &Path, tok: &Path) -> Result<()> {
 /// [`write_clip`] of width `h` and (`proj`) a `text_projection` to that many values, as SDXL's
 /// second encoder (`CLIPTextModelWithProjection`).
 fn write_clip_with(dir: &Path, tok: &Path, h: usize, proj: Option<usize>) -> Result<()> {
+    write_clip_named(dir, tok, h, proj, "text_model.")
+}
+
+/// [`write_clip`] as transformers 5 saves a `CLIPTextModel`: without the `text_model.` level.
+/// The same weights.
+#[cfg(test)]
+pub(crate) fn write_clip_flat(dir: &Path, tok: &Path) -> Result<()> {
+    write_clip_named(dir, tok, CROSS, None, "")
+}
+
+fn write_clip_named(dir: &Path, tok: &Path, h: usize, proj: Option<usize>, p: &str) -> Result<()> {
     let (ff, pos) = (48, 8);
     let vocab = clip_vocab();
     let cfg = json!({
@@ -152,10 +163,9 @@ fn write_clip_with(dir: &Path, tok: &Path, h: usize, proj: Option<usize>) -> Res
         "vocab_size": vocab.len(), "hidden_act": "quick_gelu", "layer_norm_eps": 1e-5,
     });
     let mut t = Writer::new(0xc1);
-    let p = "text_model";
-    t.add(&format!("{p}.embeddings.token_embedding.weight"), &[vocab.len(), h], 0.5, 0.0);
-    t.add(&format!("{p}.embeddings.position_embedding.weight"), &[pos, h], 0.2, 0.0);
-    let l = format!("{p}.encoder.layers.0");
+    t.add(&format!("{p}embeddings.token_embedding.weight"), &[vocab.len(), h], 0.5, 0.0);
+    t.add(&format!("{p}embeddings.position_embedding.weight"), &[pos, h], 0.2, 0.0);
+    let l = format!("{p}encoder.layers.0");
     norm(&mut t, &format!("{l}.layer_norm1"), h);
     for n in ["q_proj", "k_proj", "v_proj", "out_proj"] {
         t.linear(&format!("{l}.self_attn.{n}"), h, h);
@@ -163,7 +173,7 @@ fn write_clip_with(dir: &Path, tok: &Path, h: usize, proj: Option<usize>) -> Res
     norm(&mut t, &format!("{l}.layer_norm2"), h);
     t.linear(&format!("{l}.mlp.fc1"), ff, h);
     t.linear(&format!("{l}.mlp.fc2"), h, ff);
-    norm(&mut t, &format!("{p}.final_layer_norm"), h);
+    norm(&mut t, &format!("{p}final_layer_norm"), h);
     if let Some(n) = proj {
         t.add("text_projection.weight", &[n, h], 0.3, 0.0);
     }
@@ -376,6 +386,56 @@ mod tests {
                     assert_eq!(events, 1);
                     pipe.generate(&params, &mut |_, _| {})?;
                 }
+            }
+            Ok(())
+        })
+    }
+
+    /// A text encoder saved without its `text_model.` level (transformers 5) is the same
+    /// encoder: the same image, also with a LoRA on it in PEFT's names and in kohya's.
+    #[test]
+    fn a_text_encoder_without_the_text_model_level_is_the_same() -> Result<()> {
+        use crate::sd::lora::LoraSpec;
+        crate::gpu::on_cpu(|| {
+            let dir = crate::testdir::TestDir::new("sd-flat-text-encoder");
+            write_pipeline(&dir)?;
+            let peft = dir.join("peft.safetensors");
+            write_lora(&peft)?;
+            let kohya = dir.join("kohya.safetensors");
+            let mut t = Writer::new(0xae);
+            let p = "lora_te_text_model_encoder_layers_0_self_attn_v_proj";
+            t.add(&format!("{p}.lora_down.weight"), &[2, CROSS], 0.5, 0.0);
+            t.add(&format!("{p}.lora_up.weight"), &[CROSS, 2], 0.5, 0.0);
+            t.write(&kohya)?;
+            let run = || -> Result<Vec<Vec<u8>>> {
+                [None, Some(&peft), Some(&kohya)]
+                    .into_iter()
+                    .map(|l| {
+                        let loras: Vec<LoraSpec> = l.into_iter().map(|p| LoraSpec::new(p, 1.0)).collect();
+                        let pipe = Pipeline::load_with_loras(&dir, &loras, &mut |_| {})?;
+                        let mut params = pipe.params("forest");
+                        params.steps = 2;
+                        params.seed = 3;
+                        Ok(pipe.generate(&params, &mut |_, _| {})?.0.rgb)
+                    })
+                    .collect()
+            };
+            let nested = run()?;
+            // (The LoRAs change the image: each is merged, not passed over.)
+            assert!(nested[0] != nested[1] && nested[0] != nested[2]);
+            write_clip_flat(&dir.join("text_encoder"), &dir.join("tokenizer"))?;
+            let flat = run()?;
+            assert!(nested == flat);
+            // The tokenizer as transformers 5 saves it too: `tokenizer.json` alone, its merges
+            // as pairs and then as lines.
+            let tok = dir.join("tokenizer");
+            let vocab: serde_json::Value = serde_json::from_slice(&std::fs::read(tok.join("vocab.json"))?)?;
+            std::fs::remove_file(tok.join("vocab.json"))?;
+            std::fs::remove_file(tok.join("merges.txt"))?;
+            for merges in [json!([["c", "a"]]), json!(["c a"])] {
+                let t = json!({"model": {"type": "BPE", "vocab": vocab, "merges": merges}});
+                std::fs::write(tok.join("tokenizer.json"), serde_json::to_vec(&t)?)?;
+                assert!(nested == run()?);
             }
             Ok(())
         })

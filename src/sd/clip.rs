@@ -49,16 +49,39 @@ fn bytes_to_unicode() -> [char; 256] {
 impl ClipTokenizer {
     pub fn load(dir: &Path) -> Result<Self> {
         let read = |n: &str| crate::fsx::read(&dir.join(n)).with_context(|| format!("tokenizer/{n}"));
-        let vocab: HashMap<String, u32> = serde_json::from_slice(&read("vocab.json")?).context("vocab.json")?;
-        let merges = String::from_utf8(read("merges.txt")?).context("merges.txt")?;
         let mut ranks = HashMap::new();
-        for line in merges.lines().filter(|l| !l.starts_with("#version") && !l.trim().is_empty()) {
-            let mut it = line.split_whitespace();
-            if let (Some(a), Some(b)) = (it.next(), it.next()) {
-                let r = ranks.len();
-                ranks.entry((a.to_string(), b.to_string())).or_insert(r);
+        let mut merge = |a: &str, b: &str| {
+            let r = ranks.len();
+            ranks.entry((a.to_string(), b.to_string())).or_insert(r);
+        };
+        let vocab: HashMap<String, u32> = if crate::fsx::exists(&dir.join("vocab.json")) || !crate::fsx::exists(&dir.join("tokenizer.json"))
+        {
+            let merges = String::from_utf8(read("merges.txt")?).context("merges.txt")?;
+            for line in merges.lines().filter(|l| !l.starts_with("#version") && !l.trim().is_empty()) {
+                let mut it = line.split_whitespace();
+                if let (Some(a), Some(b)) = (it.next(), it.next()) {
+                    merge(a, b);
+                }
             }
-        }
+            serde_json::from_slice(&read("vocab.json")?).context("vocab.json")?
+        } else {
+            // A folder saved by transformers 5 has the `tokenizers` file alone: the same
+            // vocabulary and merges in its BPE model (the merges as pairs, or as "a b").
+            let t: serde_json::Value = serde_json::from_slice(&read("tokenizer.json")?).context("tokenizer.json")?;
+            let model = &t["model"];
+            if model["type"] != "BPE" {
+                bail!("tokenizer.json: a {} model, not CLIP's BPE", model["type"]);
+            }
+            for m in model["merges"].as_array().context("tokenizer.json: no merges")? {
+                let pair = match m {
+                    serde_json::Value::String(s) => s.split_once(' '),
+                    m => m[0].as_str().zip(m[1].as_str()),
+                };
+                let (a, b) = pair.context("tokenizer.json: a merge that is not a pair")?;
+                merge(a, b);
+            }
+            serde_json::from_value(model["vocab"].clone()).context("tokenizer.json: vocab")?
+        };
         let cfg: serde_json::Value = read("tokenizer_config.json")
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -251,7 +274,13 @@ impl ClipText {
             "gelu" => Act::Gelu,
             other => bail!("text encoder activation {other} is not supported"),
         };
-        let p = "text_model.";
+        // transformers 5 saves a `CLIPTextModel` without the `text_model.` level its files had
+        // before (recent diffusers conversions: `text_encoder/` of alwyabdl/WAI_Illustrious_v170).
+        let p = if !t.has("text_model.embeddings.token_embedding.weight") && t.has("embeddings.token_embedding.weight") {
+            ""
+        } else {
+            "text_model."
+        };
         let te = format!("{p}embeddings.token_embedding.weight");
         let tok = t.shared_table(&te, || {
             Ok(match t.f16_bits(&te)? {

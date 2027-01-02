@@ -471,12 +471,18 @@ impl Loras {
             } else {
                 Vec::new()
             };
+            // (A text encoder saved without its `text_model.` level has kohya's names with it.)
+            let flat = part != Part::Unet && !base.has("text_model.embeddings.token_embedding.weight");
             sgm.into_iter()
-                .chain(
-                    base.names()
-                        .filter_map(|n| n.strip_suffix(".weight"))
-                        .map(|m| (m.replace('.', "_"), format!("{m}.weight"))),
-                )
+                .chain(base.names().filter_map(|n| n.strip_suffix(".weight")).map(|m| {
+                    let key = m.replace('.', "_");
+                    let key = if flat && m != "text_projection" {
+                        format!("text_model_{key}")
+                    } else {
+                        key
+                    };
+                    (key, format!("{m}.weight"))
+                }))
                 .collect()
         } else {
             HashMap::new()
@@ -492,9 +498,15 @@ impl Loras {
                 kohya.get(path).cloned()
             } else {
                 // Text-encoder keys saved from newer transformers lack the `text_model.` level.
-                [format!("{path}.weight"), format!("text_model.{path}.weight")]
-                    .into_iter()
-                    .find(|w| base.has(w) && (part != Part::Unet || !w.starts_with("text_model.")))
+                // (And those of transformers 5 lack it where the adapter has it.)
+                let flat = path.strip_prefix("text_model.").unwrap_or(path);
+                [
+                    format!("{path}.weight"),
+                    format!("text_model.{path}.weight"),
+                    format!("{flat}.weight"),
+                ]
+                .into_iter()
+                .find(|w| base.has(w) && (part != Part::Unet || !w.starts_with("text_model.")))
             };
             let Some(w) = w else {
                 m.state.store(1, Ordering::Relaxed);
