@@ -84,21 +84,30 @@ impl Vad {
 
     /// The speech probability of each step (`speech_probs`).
     pub fn speech_probs(&self, pcm: &[f32]) -> Result<Vec<f32>> {
-        if pcm.len() < self.features.min_samples() {
+        self.speech_probs_with(pcm, &mut |_, _| Ok(()))
+    }
+
+    /// Like [`Self::speech_probs`], reporting completed encoder windows.
+    /// The callback may stop work between windows by returning an error.
+    pub fn speech_probs_with(&self, pcm: &[f32], progress: &mut dyn FnMut(usize, usize) -> Result<()>) -> Result<Vec<f32>> {
+        let frames = self.features.frame_count(pcm.len());
+        if frames == 0 {
             return Ok(Vec::new());
         }
-        let feats = self.features.features(pcm);
         let sub = self.encoder.cfg.subsampling_factor;
         let step_samples = sub * self.features.cfg.hop_length;
         let window_steps = round_half_even(self.window_sec * SAMPLE_RATE as f64 / step_samples as f64) as usize;
-        let window = window_steps * sub;
-        let mut probs = Vec::new();
-        let mut start = 0;
-        while start < feats.frames {
-            let end = (start + window).min(feats.frames);
-            let enc = self.encoder.encode(&feats.slice(start, end), &EncodeOptions::default())?;
+        let window = window_steps
+            .checked_mul(sub)
+            .filter(|&n| n > 0)
+            .context("VAD: invalid encoder window")?;
+        let mut probs = Vec::with_capacity(frames.div_ceil(sub));
+        for (i, start) in (0..frames).step_by(window).enumerate() {
+            let end = start.saturating_add(window).min(frames);
+            let features = self.features.frame_range(pcm, start, end);
+            let enc = self.encoder.encode(&features, &EncodeOptions::default())?;
             probs.extend(self.head.logits(&enc).into_iter().map(sigmoid));
-            start = end;
+            progress(i + 1, frames.div_ceil(window))?;
         }
         Ok(probs)
     }
@@ -185,37 +194,39 @@ pub fn speech_timestamps(probs: &[f32], step_sec: f64, duration: f64, o: &Segmen
 
 /// Cuts of a long speech interval at least-probability steps (`_min_prob_cuts`).
 fn min_prob_cuts(start: f64, end: f64, probs: &[f32], sps: f64, limit: f64, margin: f64) -> Vec<f64> {
-    if end - start <= limit {
-        return Vec::new();
-    }
-    let parts = ((end - start) / limit).ceil() as i64;
-    let lo = ((start + margin) * sps - 1e-9).ceil() as i64;
-    let hi = ((end - margin) * sps - 1e-9).ceil() as i64;
-    let steps: Vec<i64> = (lo..hi)
-        .filter(|&k| {
+    // A continuous recording can need thousands of cuts. Keep the
+    // pending intervals on the heap and select the first minimum in
+    // step order, as in the recursive reference.
+    let mut pending = vec![(start, end)];
+    let mut out = Vec::new();
+    while let Some((start, end)) = pending.pop() {
+        if end - start <= limit || limit <= 0. || margin <= 0. {
+            continue;
+        }
+        let parts = ((end - start) / limit).ceil() as i64;
+        let lo = ((start + margin) * sps - 1e-9).ceil() as i64;
+        let hi = ((end - margin) * sps - 1e-9).ceil() as i64;
+        let mut best = None;
+        for k in lo..hi {
             let t = k as f64 / sps;
-            ((t - start) / limit).ceil() as i64 + ((end - t) / limit).ceil() as i64 == parts
-        })
-        .collect();
-    if steps.is_empty() {
-        return (1..parts).map(|q| start + (end - start) * q as f64 / parts as f64).collect();
-    }
-    let prob = |k: i64| -> f32 {
-        // (numpy indexing: negative from the end; past the end it would raise.)
-        let i = if k < 0 { probs.len() as i64 + k } else { k };
-        probs.get(i as usize).copied().unwrap_or(f32::INFINITY)
-    };
-    let mut best = steps[0];
-    for &k in &steps[1..] {
-        if prob(k) < prob(best) {
-            best = k;
+            if t <= start || t >= end || ((t - start) / limit).ceil() as i64 + ((end - t) / limit).ceil() as i64 != parts {
+                continue;
+            }
+            let i = if k < 0 { probs.len() as i64 + k } else { k };
+            let p = probs.get(i as usize).copied().unwrap_or(f32::INFINITY);
+            if best.is_none_or(|(_, prev)| p < prev) {
+                best = Some((t, p));
+            }
+        }
+        if let Some((cut, _)) = best {
+            out.push(cut);
+            pending.extend([(cut, end), (start, cut)]);
+        } else {
+            out.extend((1..parts).map(|q| start + (end - start) * q as f64 / parts as f64));
         }
     }
-    let cut = best as f64 / sps;
-    let mut v = min_prob_cuts(start, cut, probs, sps, limit, margin);
-    v.push(cut);
-    v.extend(min_prob_cuts(cut, end, probs, sps, limit, margin));
-    v
+    out.sort_unstable_by(f64::total_cmp);
+    out
 }
 
 /// The segments' boundaries (`segment_audio_file`) from the speech probabilities.
@@ -270,6 +281,37 @@ pub fn segment_boundaries(probs: &[f32], step_sec: f64, total: f64, o: &SegmentO
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(has_test_data)]
+    #[test]
+    fn speech_windows_match_whole_track_features() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/gigaam_tiny_vad.ckpt");
+        let mut v = Vad::from_checkpoint(load_ckpt(&path).unwrap()).unwrap();
+        // Check multi-window progress, a partial final window and cancellation.
+        v.window_sec = 0.12;
+        let pcm: Vec<f32> = (0..32123).map(|i| (i % 103) as f32 / 103.).collect();
+        let full = v.features.features(&pcm);
+        let mut want = Vec::new();
+        let step = 3 * v.encoder.cfg.subsampling_factor;
+        for i in (0..full.frames).step_by(step) {
+            let y = v.encoder.encode(&full.slice(i, i + step), &EncodeOptions::default()).unwrap();
+            want.extend(v.head.logits(&y).into_iter().map(sigmoid));
+        }
+        let mut n = 0;
+        let got = v
+            .speech_probs_with(&pcm, &mut |done, total| {
+                n += 1;
+                assert_eq!(done, n);
+                assert_eq!(total, full.frames.div_ceil(step));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(n, full.frames.div_ceil(step));
+        assert!(got == want);
+        assert!(v.speech_probs_with(&pcm, &mut |_, _| anyhow::bail!("stop")).is_err());
+        v.window_sec = 0.;
+        assert!(v.speech_probs(&pcm).is_err());
+    }
 
     #[test]
     fn hysteresis() {

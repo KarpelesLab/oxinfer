@@ -216,46 +216,64 @@ impl FeatureExtractor {
 
     /// The log-mel features of 16 kHz mono samples (empty when there are too few samples).
     pub fn features(&self, pcm: &[f32]) -> Features {
+        self.frame_range(pcm, 0, self.frame_count(pcm.len()))
+    }
+
+    pub(super) fn frame_count(&self, samples: usize) -> usize {
+        if samples < self.min_samples() {
+            return 0;
+        }
+        let n = self.cfg.n_fft;
+        let pad = if self.cfg.center { n / 2 } else { 0 };
+        (samples + 2 * pad - n) / self.cfg.hop_length + 1
+    }
+
+    /// Materialize only these frames. Reflect at the ends of the whole
+    /// recording, never at the boundaries between encoder windows.
+    pub(super) fn frame_range(&self, pcm: &[f32], start: usize, end: usize) -> Features {
+        debug_assert!(start <= end && end <= self.frame_count(pcm.len()));
         let c = &self.cfg;
         let (n_fft, hop, nm) = (c.n_fft, c.hop_length, c.n_mels);
         let n_freqs = n_fft / 2 + 1;
-        if pcm.len() < self.min_samples() {
+        if start == end {
             return Features::new(Vec::new(), nm);
         }
-        // The signal the frames are cut from (reflection-padded when centered).
-        let x: Vec<f32> = if c.center {
-            let p = n_fft / 2;
-            let n = pcm.len();
-            (0..n + 2 * p)
-                .map(|i| {
-                    let j = i as isize - p as isize;
-                    let j = if j < 0 {
-                        -j
-                    } else if j as usize >= n {
-                        2 * (n as isize - 1) - j
-                    } else {
-                        j
-                    };
-                    pcm[j as usize]
-                })
-                .collect()
+        let pad = if c.center { n_fft / 2 } else { 0 };
+        let lo = start * hop;
+        let hi = (end - 1) * hop + n_fft;
+        let padded;
+        let x = if lo >= pad && hi <= pcm.len() + pad {
+            &pcm[lo - pad..hi - pad]
         } else {
-            pcm.to_vec()
+            padded = (lo..hi)
+                .map(|i| {
+                    let j = i.abs_diff(pad);
+                    pcm[if j >= pcm.len() { 2 * (pcm.len() - 1) - j } else { j }]
+                })
+                .collect::<Vec<_>>();
+            &padded[..]
         };
-        let frames = (x.len() - n_fft) / hop + 1;
+        let frames = end - start;
         let off = (n_fft - c.win_length) / 2;
         let fft = crate::whisper::mel::Fft::new(n_fft);
         let mut data = vec![0f32; frames * nm];
-        for_chunks(&mut data, nm, frames > 16, |t, row| {
+        const GROUP: usize = 8;
+        for_chunks(&mut data, GROUP * nm, frames > 16, |group, rows| {
             let mut buf = vec![(0f64, 0f64); n_fft];
-            for (i, &w) in self.window.iter().enumerate() {
-                buf[off + i].0 = (x[t * hop + off + i] * w) as f64;
-            }
             let mut out = vec![(0f64, 0f64); n_fft];
-            fft.run(&buf, &mut out);
-            let power: Vec<f32> = out[..n_freqs].iter().map(|&(re, im)| (re * re + im * im) as f32).collect();
-            for (m, v) in row.iter_mut().enumerate() {
-                *v = dot(&self.fb[m * n_freqs..(m + 1) * n_freqs], &power).clamp(1e-9, 1e9).ln();
+            let mut power = vec![0f32; n_freqs];
+            for (j, row) in rows.chunks_mut(nm).enumerate() {
+                let t = group * GROUP + j;
+                for (i, &w) in self.window.iter().enumerate() {
+                    buf[off + i].0 = (x[t * hop + off + i] * w) as f64;
+                }
+                fft.run(&buf, &mut out);
+                for (p, &(re, im)) in power.iter_mut().zip(&out) {
+                    *p = (re * re + im * im) as f32;
+                }
+                for (m, v) in row.iter_mut().enumerate() {
+                    *v = dot(&self.fb[m * n_freqs..(m + 1) * n_freqs], &power).clamp(1e-9, 1e9).ln();
+                }
             }
         });
         Features::new(data, nm)
@@ -265,6 +283,23 @@ impl FeatureExtractor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windowed_extraction_keeps_the_original_boundaries() {
+        let pcm: Vec<_> = (0..48_001).map(|i| ((i * 41) % 173) as f32 / 173.).collect();
+        for (n_fft, center) in [(320, false), (400, true), (512, true), (512, false)] {
+            let cfg = serde_json::json!({"features":64,"win_length":320,"hop_length":160,"n_fft":n_fft,"center":center});
+            let fe = FeatureExtractor::new(FeatureConfig::from_json(&cfg).unwrap());
+            let all = fe.features(&pcm);
+            let mut pieces = Vec::new();
+            for start in (0..all.frames).step_by(33) {
+                let end = (start + 33).min(all.frames);
+                pieces.extend(fe.frame_range(&pcm, start, end).data);
+            }
+            assert_eq!(pieces.len(), all.data.len());
+            assert!(pieces == all.data);
+        }
+    }
 
     #[test]
     fn frame_counts_follow_the_reference() {
