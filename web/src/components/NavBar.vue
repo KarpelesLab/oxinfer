@@ -60,7 +60,7 @@ export const ALL_MODES = NAV.flatMap((e) => (e.items ? e.items.map((i) => i.mode
 // A group with one page among those available shows as that page (the browser-only site has
 // Chat and Image and no group); one with none is left out. A group opens on the page last used
 // in it (kept for the session).
-import { computed, reactive, watch } from 'vue';
+import { computed, nextTick, reactive, ref, watch } from 'vue';
 import { cacheJobRunning, store } from '../lib/native.js';
 
 const props = defineProps({
@@ -150,6 +150,51 @@ watch(
   { immediate: true },
 );
 
+// On phones the Tools group can otherwise take four rows. Scroll just
+// this list, without moving the page below it or stealing keyboard focus.
+const pages = ref(null);
+const overflow = ref(false);
+const earlier = ref(false);
+const later = ref(false);
+function edges() {
+  const rail = pages.value?.parentElement;
+  if (!rail) return;
+  earlier.value = rail.scrollLeft > 1;
+  later.value = rail.scrollWidth - rail.clientWidth - rail.scrollLeft > 1;
+}
+function reveal() {
+  const rail = pages.value?.parentElement;
+  const active = pages.value?.querySelector('a[aria-current]');
+  if (!rail || !active) return;
+  const { left, right } = active.getBoundingClientRect();
+  const box = rail.getBoundingClientRect();
+  if (left < box.left + 14 || right > box.right - 14) {
+    rail.scrollLeft += (left + right - box.left - box.right) / 2;
+  }
+  edges();
+}
+function nudge(direction) {
+  const rail = pages.value.parentElement;
+  rail.scrollLeft += direction * rail.clientWidth * .75;
+  edges();
+}
+watch(() => props.mode, reveal, { flush: 'post' });
+watch(pages, (list, _, cleanup) => {
+  if (!list) return;
+  const group = list.closest('.sub');
+  function size() {
+    overflow.value = list.scrollWidth > group.clientWidth + 1;
+    nextTick(reveal);
+  }
+  size();
+  if (typeof ResizeObserver !== 'undefined') {
+    const observer = new ResizeObserver(size);
+    observer.observe(list);
+    observer.observe(group);
+    cleanup(() => observer.disconnect());
+  }
+}, { flush: 'post' });
+
 // The address of a page: this one's, with its `mode`.
 function href(m) {
   const u = new URL(location.href);
@@ -176,13 +221,21 @@ function go(e, m) {
       </li>
     </ul>
     <div v-if="grouped && open" class="sub">
-      <ul v-if="open" :aria-label="open.label">
-        <li v-for="i in open.items" :key="i.mode">
-          <a :href="href(i.mode)" :aria-current="i.mode === mode ? 'page' : undefined" @click="go($event, i.mode)">
-            {{ i.label }}<span v-if="i.mark" :class="['mark', i.mark.kind]" :title="i.mark.text"><span class="sr-only"> ({{ i.mark.text }})</span></span>
-          </a>
-        </li>
-      </ul>
+      <button v-if="overflow" type="button" class="arrow" :disabled="!earlier" :aria-label="'Earlier ' + open.label + ' pages'" @click="nudge(-1)">
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 16 16"><path d="M10 3L5 8L10 13" /></svg>
+      </button>
+      <div class="rail" :class="{ earlier, later }" @scroll.passive="edges">
+        <ul ref="pages" :aria-label="open.label">
+          <li v-for="i in open.items" :key="i.mode">
+            <a :href="href(i.mode)" :aria-current="i.mode === mode ? 'page' : undefined" @click="go($event, i.mode)">
+              {{ i.label }}<span v-if="i.mark" :class="['mark', i.mark.kind]" :title="i.mark.text"><span class="sr-only"> ({{ i.mark.text }})</span></span>
+            </a>
+          </li>
+        </ul>
+      </div>
+      <button v-if="overflow" type="button" class="arrow" :disabled="!later" :aria-label="'More ' + open.label + ' pages'" @click="nudge(1)">
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 16 16"><path d="M6 3L11 8L6 13" /></svg>
+      </button>
     </div>
     <div class="aside"><slot /></div>
   </nav>
@@ -233,11 +286,29 @@ a {
   gap: .6rem;
 }
 .sub {
+  display: grid;
   grid-column: 1 / -1;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  min-width: 0;
   border-top: 1px solid var(--line);
   margin: .7rem 0 -.7rem;
 }
-.sub ul { gap: 0 1.15rem; justify-content: center; }
+.rail {
+  grid-column: 2;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: none;
+  mask-image: linear-gradient(to right, var(--start, black), black .85rem, black calc(100% - .85rem), var(--end, black));
+}
+.rail.earlier { --start: transparent; }
+.rail.later { --end: transparent; }
+.rail::-webkit-scrollbar { display: none; }
+.sub ul { gap: 0 1.15rem; justify-content: center; flex-wrap: nowrap; width: max-content; min-width: 100%; }
+.sub a:focus-visible { outline-offset: -2px; }
+.arrow { display: grid; place-items: center; min-width: 2.2rem; color: var(--verdigris-deep); border: 0; background: none; }
+.arrow:disabled { opacity: .3; }
+.arrow:not(:disabled):hover { background: var(--paper); }
+.arrow svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
 .sub a {
   padding: .48rem .05rem;
   border-bottom: 2px solid transparent;

@@ -111,8 +111,9 @@ before that.
 - A dot beside Models says that a download or a load is under way, one beside Cluster (and
   beside Server while another group is shown) that a member of the cluster does not answer
   (down, unreachable or incompatible). Both come from what the page already polls.
-- On a phone the top row takes two rows of three, the second row comes right under it, and the
-  page does not scroll sideways.
+- On narrow screens the pages of a group stay on one line. Swipe the list or use the
+  arrows to see more pages. The current page comes into view when you follow a link,
+  use Back or Forward, or rotate the device.
 
 | View | |
 |---|---|

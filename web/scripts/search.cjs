@@ -87,7 +87,29 @@ async function smoke(page, base) {
   assert(await button('Rank by similarity').isDisabled(), 'leave one slot for the query');
   await page.setViewportSize({ width: 340, height: 800 });
   assert(await page.locator('main').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  const rail = page.locator('nav .rail');
+  const more = button('More Tools pages');
+  const earlier = button('Earlier Tools pages');
+  await more.waitFor();
+  assert(await earlier.isDisabled());
+  assert(await rail.evaluate(el => el.clientHeight < 60));
+  await more.click();
+  assert(await earlier.isEnabled());
+  await earlier.click();
+  assert(await earlier.isDisabled());
+  await page.getByRole('link', { name: 'Rerank', exact: true }).click();
+  await page.getByRole('link', { name: 'Text tools', exact: true }).click();
+  await page.getByRole('heading', { name: 'Tokenize', exact: true }).waitFor();
+  await page.waitForFunction(() => {
+    const rail = document.querySelector('nav .rail');
+    const current = rail.querySelector('a[aria-current]').getBoundingClientRect();
+    const box = rail.getBoundingClientRect();
+    return current.left >= box.left && current.right <= box.right;
+  });
+  await page.goBack();
+  await page.getByRole('heading', { name: 'Rerank documents' }).waitFor();
   await page.setViewportSize({ width: 1280, height: 800 });
+  await more.waitFor({ state: 'hidden' });
 
   await page.goto(base + '?mode=rerank');
   await label('Read document file').setInputFiles(file(docs));
