@@ -544,6 +544,34 @@ greedy tokens and their top-five log probabilities matched bit for bit at
 each length and at 2,048 and 2,052. In a separate run all 8,708 hidden rows
 matched, including a four-token call crossing into sparse attention.
 
+**Block scoring on Metal, January 2027.** Four lanes share each
+128-wide key across the indexer's four query heads. They add their
+eight partial sums in the original order. Other head shapes still
+use one lane per block. This applies to single-token steps, prompt
+passes and decoding several requests together.
+
+On a 96 GiB M3 Ultra, the score kernel alone took 7–8 µs for
+1,024 complete blocks, down from 24–26 µs. A batch of 256 queries
+ending at 8,192 blocks took 0.59 ms, down from 0.93 ms. Scores
+matched bit for bit on the generated inputs. With UD-Q4_K_M,
+the ten scoring calls in a decode step after a 4,096-token prompt
+took 0.16 ms instead of 0.30 ms on the device (`OXINFER_DEC_PROFILE=8`).
+
+For full 128-token replies at that depth, UD-Q4_K_M rose from
+103.6 to 105.0 tok/s. IQ2_S varied by more than the change
+(113.7 to 112.1 tok/s). These are means of two medians, three
+runs per median in before/after/after/before order. Reply hashes
+matched on every run of each model. So did all last-position
+logit hashes at 2,051, 2,052, 4,096 and 8,192 tokens. To repeat
+on each build, set `MODEL` to the first GGUF shard.
+
+```sh
+target/ci/examples/parity_bench "$MODEL" device=metal lookup=0 draft=none mtp=0 \
+    pp= depth=4096 tg=128 reps=3 hash=1
+target/ci/examples/parity_bench "$MODEL" device=metal lookup=0 draft=none mtp=0 \
+    pp=2051,2052,4096,8192 tg=0 reps=1 logit_hash=1
+```
+
 llama.cpp on the Mac (Homebrew build 5780) does not load `qwen4exp`.
 
 ### CUDA decoding

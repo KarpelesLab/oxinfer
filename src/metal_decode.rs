@@ -4087,6 +4087,15 @@ struct QsaScoreParams {
     q_stride: u32,
 }
 
+/// The specialized score kernel reads a pair of key components per lane. Both
+/// one-token and multi-token plans dispatch the same number of lanes per block.
+fn qsa_scorer(nh: usize, d: usize) -> (&'static str, usize) {
+    match (nh, d) {
+        (4, 128) => ("dec_qsa_score4", 4),
+        _ => ("dec_qsa_score", 1),
+    }
+}
+
 /// Most key chunks a head's attention is split into (`AttnParams::nsplit`).
 const ATTN_MAX_SPLIT: usize = 64;
 
@@ -4445,6 +4454,7 @@ enum MOp {
     /// through the region, groups of tokens scored then selected between barriers.
     QsaScore {
         pipe: Id,
+        lanes: usize,
         q: usize,
         kv: usize,
         w: usize,
@@ -7706,8 +7716,10 @@ impl MetalBackend {
                         return None;
                     }
                     max_len = max_len.min(cap * ratio);
+                    let (scorer, lanes) = qsa_scorer(nh, d);
                     emit.push(MOp::QsaScore {
-                        pipe: self.named_pipeline("dec_qsa_score")?,
+                        pipe: self.named_pipeline(scorer)?,
+                        lanes,
                         q: byte(q),
                         kv,
                         w: cst(norm),
@@ -9893,6 +9905,7 @@ impl MetalPlan<'_> {
             }
             MOp::QsaScore {
                 pipe,
+                lanes,
                 q,
                 kv,
                 w,
@@ -9933,7 +9946,7 @@ impl MetalPlan<'_> {
                     e.buf(arena, *scores, 3);
                     e.bytes(&p, 4);
                     e.buf(arena, cs + g0 * 2 * p.half_rot as usize * 4, 5);
-                    e.dispatch_flat((pos + g1) / r, g1 - g0, 256);
+                    e.dispatch_flat((pos + g1) / r * lanes, g1 - g0, 256);
                     e.barrier();
                     e.pipe(topk);
                     e.buf(arena, *scores, 0);
@@ -11890,6 +11903,7 @@ impl MetalPlan<'_> {
             }
             MOp::QsaScore {
                 pipe,
+                lanes,
                 q,
                 kv,
                 w,
@@ -11910,7 +11924,7 @@ impl MetalPlan<'_> {
                     e.buf(arena, *scores, 3);
                     e.bytes(&p, 4);
                     e.bytes_slice(&cs[*c0..*c0 + 2 * p.half_rot as usize], 5);
-                    e.dispatch_flat(nb, 1, 256);
+                    e.dispatch_flat(nb * lanes, 1, 256);
                 }
             }
             MOp::QsaTopk {
@@ -12360,6 +12374,7 @@ impl MetalPlan<'_> {
             }
             MOp::QsaScore {
                 pipe,
+                lanes,
                 q,
                 kv,
                 w,
@@ -12391,7 +12406,7 @@ impl MetalPlan<'_> {
                         e.buf(arena, *scores + s * ss, 3);
                         e.bytes(&p, 4);
                         e.buf(arena, cs + j * 2 * p.half_rot as usize * 4, 5);
-                        e.dispatch_flat(nb(j), 1, 256);
+                        e.dispatch_flat(nb(j) * lanes, 1, 256);
                     }
                     e.barrier();
                     for (s, &j) in rows.iter().enumerate() {

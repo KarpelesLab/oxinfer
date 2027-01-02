@@ -3388,7 +3388,12 @@ mod qsa_gpu_tests {
     #[test]
     fn qsa_select_matches_cpu() {
         let Ok(be) = crate::metal::MetalBackend::new() else { return };
-        let (nh, d, r, top, half) = (4, 128, 4, 512, 32);
+        check_selection(&be, 4, 128); // Four lanes per block, the released Qwen models.
+        check_selection(&be, 3, 64); // Generic kernel, one lane per block.
+    }
+
+    fn check_selection(be: &crate::metal::MetalBackend, nh: usize, d: usize) {
+        let (r, top, half) = (4, 512, 32);
         let eps = 1e-6f32;
         let mut seed = 7u64;
         let qw: Vec<f32> = (0..d).map(|_| 1.0 + 0.5 * lcg(&mut seed)).collect();
