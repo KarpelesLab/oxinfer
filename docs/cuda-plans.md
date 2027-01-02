@@ -1417,6 +1417,42 @@ above matched again. Disabling the weight sweeps with
 `OXINFER_CUDA_MVQT=0` gave the same logits as solo steps on all
 273 tokens checked.
 
+## Three-plane Qwen4 projections with mixed GGUF formats
+
+On GB10, Q4_K, Q5_K and IQ4_XS can now use tensor cores for the
+three int8 planes of a decode row. The same weight tile feeds up to
+32 sessions. The kernel adds the three dots of each 32-value block
+before adding the result to that lane's sum. Both single and joined
+projections keep the solo order of additions.
+
+The default starts at six sessions. The input width must be a multiple
+of 1,024 from 1,024 to 8,192, with 16-byte aligned weight rows.
+Gate/up pairs keep their earlier sweep. `OXINFER_CUDA_PLANES_MMA=0`
+disables tensor-core plane sweeps, including those for Q8_0.
+
+Qwen4-35B-A3B GSQ-RCO IQ2_S aggregate tokens/s on a DGX Spark.
+Each run used 137-token prompts from different offsets in
+`tools/bench/corpus.txt`, two warmup steps and 40 timed steps.
+The second round reversed both build order and session counts.
+The earlier build already used the Q8_0 tensor-core sweeps.
+
+| Sessions | Earlier | Mixed-format sweeps |
+|---:|---:|---:|
+| 1 | 73.4 / 77.2 | 76.8 / 77.0 |
+| 4 | 156.3 / 168.2 | 166.3 / 168.1 |
+| 6 | 176.1 / 185.9 | 210.0 / 210.5 |
+| 8 | 186.8 / 201.1 | 238.1 / 238.8 |
+| 9 | 183.2 / 196.8 | 234.2 / 233.2 |
+| 12 | 199.6 / 211.3 | 252.0 / 249.9 |
+| 16 | 211.0 / 222.7 | 269.9 / 270.3 |
+| 17 | 199.7 / 213.9 | 263.8 / 263.2 |
+| 24 | 204.5 / 229.3 | 284.6 / 284.4 |
+| 32 | 210.6 / 233.2 | 300.3 / 299.9 |
+
+Batched logits matched the solo steps at all 745 positions after
+the corpus prompts. All 344 positions starting at 2,046 also matched,
+as did 344 with tensor-core plane sweeps off.
+
 ## Single-token MXFP4 experts
 
 For Nano's native packed 768- and 4096-input projections on GB10, a
