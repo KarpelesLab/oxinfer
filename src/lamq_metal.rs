@@ -607,12 +607,21 @@ fn hc_a(bd: &mut Build, pipes: &Pipes, ops: &[Op], byte: &dyn Fn(View) -> usize)
     else {
         return None;
     };
-    if *fx != *o0 || *fnn != n || n > 8192 || fold.perm.is_some() || fold.regular || fold.signs.len() != n || !n.is_multiple_of(fold.block)
+    if *fx != *o0
+        || *fnn != n
+        || n == 0
+        || n > 8192
+        || hc > 8
+        || !fold.block.is_power_of_two()
+        || fold.perm.is_some()
+        || fold.regular
+        || fold.signs.len() != n
+        || !n.is_multiple_of(fold.block)
     {
         return None;
     }
     let e = n / n.min(1024);
-    if e > 8 || !n.is_multiple_of(n.min(1024)) || !(h / e).is_multiple_of(32) {
+    if !n.is_multiple_of(n.min(1024)) || !h.is_multiple_of(e * 32) {
         return None;
     }
     if let Some((px, _, _, pn, phc)) = post
@@ -658,11 +667,7 @@ fn hc_a(bd: &mut Build, pipes: &Pipes, ops: &[Op], byte: &dyn Fn(View) -> usize)
     )];
     // More than a threadgroup's 1024 values: two stages (`lq_hca1`, `lq_hca2`), the transform's
     // stages within blocks of 1024 then across them.
-    if n > 1024
-        && n.is_multiple_of(1024)
-        && (fold.block <= 1024 || fold.block.is_multiple_of(1024))
-        && 1024usize.is_multiple_of(fold.block.min(1024))
-    {
+    if crate::lamq::split_hc_read(*h, n, fold.block) {
         let mut a1 = Access {
             rd: vec![(xo, xo + 4 * n)],
             wr: vec![(no, no + 4 * n), (fo, fo + 4 * n)],
@@ -4175,6 +4180,80 @@ mod tests {
             assert_eq!(rows.iter().map(|d| d.weight).collect::<Vec<_>>(), [3., 1., 4., 2.]);
             assert_eq!(rows.iter().map(|d| d.kinds[0]).collect::<Vec<_>>(), [0, 3, 3, 0]);
             assert_eq!(*base.add(960).cast::<u32>(), 1);
+        }
+    }
+
+    /// A narrow stream can end partway through a group of 1,024. Cover the
+    /// single-group fallback and both block sizes of the two-pass kernel.
+    #[test]
+    fn hc_read_matches_cpu() {
+        let Ok(be) = MetalBackend::new() else { return };
+        let be = Box::leak(Box::new(be));
+        let f = Fns::new(be);
+        let mut seed = 42u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / 8388608.0 - 1.0
+        };
+        let hc = 4;
+        let eps = 1e-5;
+        for (h, block, passes) in [(512, 2048, 1), (1536, 1024, 1), (2048, 2048, 2), (2048, 8192, 2)] {
+            let n = hc * h;
+            let fold = crate::hadamard::Fold {
+                block,
+                signs: (0..n).map(|_| sample().signum()).collect(),
+                perm: None,
+                regular: false,
+            };
+            let weights: Vec<_> = (0..n).map(|_| sample()).collect();
+            let x = View { buf: 0, off: 0 };
+            let xn = x.at(n);
+            let xf = xn.at(n);
+            let y = xf.at(n);
+            let inj = y.at(h);
+            let inputs: Vec<_> = (0..inj.off + hc).map(|_| sample()).collect();
+            for post in [false, true] {
+                let mut bd = Build::new(be);
+                let mut ops = Vec::new();
+                if post {
+                    ops.push(Op::HcPost { x, y, inj, n: h, hc });
+                }
+                for (s, w) in weights.chunks_exact(h).enumerate() {
+                    ops.push(Op::norm(x.at(s * h), xn.at(s * h), w, h, eps));
+                }
+                ops.push(Op::Fold {
+                    x: xn,
+                    out: xf,
+                    n,
+                    fold: &fold,
+                });
+                let (used, plan) = hc_a(&mut bd, pipes(be).unwrap(), &ops, &|v| v.off * 4).unwrap();
+                assert_eq!((used, plan.len()), (ops.len(), passes));
+                let dispatches: Vec<_> = plan.into_iter().map(|(op, _)| op).collect();
+                let arena = bd.owned.buffer(inputs.len() * 4).unwrap();
+                let ptr = f.contents(arena).cast::<f32>();
+                // SAFETY: the arena holds all five disjoint slices, initialized
+                // before the command buffer runs and read after it completes.
+                unsafe { std::ptr::copy_nonoverlapping(inputs.as_ptr(), ptr, inputs.len()) };
+                run_ops(be, &f, &bd, &dispatches, arena);
+                let got = unsafe { std::slice::from_raw_parts(ptr, 3 * n) };
+
+                let mut want = inputs[..3 * n].to_vec();
+                let (streams, rest) = want.split_at_mut(n);
+                let (normed, folded) = rest.split_at_mut(n);
+                if post {
+                    let gates: Vec<_> = inputs[inj.off..].iter().map(|v| 2.0 / (1.0 + (-v / hc as f32).exp())).collect();
+                    crate::qwen4exp::combine(streams, &inputs[y.off..inj.off], &gates, 1, h, hc);
+                }
+                crate::qwen4exp::grouped_norm(streams, &weights, h, eps, normed);
+                fold.apply(normed, n, folded);
+                for (i, (&a, b)) in got.iter().zip(want).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 2e-5 * (1. + b.abs()),
+                        "h={h}, block={block}, post={post}, i={i}: got {a}, want {b}"
+                    );
+                }
+            }
         }
     }
 

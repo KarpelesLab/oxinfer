@@ -1226,6 +1226,7 @@ fn hc_a(bd: &mut Build, fns: &Funcs, ops: &[Op], byte: &dyn Fn(View) -> u64) -> 
         rows: 1,
         add: false,
         eps: e2,
+        pre: 1.0,
         w: Some(w),
         ..
     }) = ops.get(at + hc)
@@ -1246,11 +1247,12 @@ fn hc_a(bd: &mut Build, fns: &Funcs, ops: &[Op], byte: &dyn Fn(View) -> u64) -> 
     else {
         return None;
     };
-    if *fx != *o0 || *fnn != n || n > 8192 || n <= 1024 || !n.is_multiple_of(1024) || fold.perm.is_some() || fold.regular {
-        return None;
-    }
-    if fold.signs.len() != n
-        || !(fold.block <= 1024 && 1024usize.is_multiple_of(fold.block) || fold.block.is_multiple_of(1024) && fold.block <= n)
+    if *fx != *o0
+        || *fnn != n
+        || fold.perm.is_some()
+        || fold.regular
+        || fold.signs.len() != n
+        || !crate::lamq::split_hc_read(*h, n, fold.block)
     {
         return None;
     }

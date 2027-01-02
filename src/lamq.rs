@@ -86,6 +86,28 @@ pub(crate) fn matvec_groups(n_out: usize, n_in: usize) -> usize {
     1 << stripes.ilog2()
 }
 
+/// Each first-pass group of the fused hyper-connection read normalizes
+/// one stream and rotates 1,024 values from it. A group that straddles
+/// two streams would use the wrong RMS and index beyond the update vector.
+/// The second pass holds at most eight groups in registers.
+#[cfg(any(
+    test,
+    all(
+        feature = "gpu",
+        any(
+            all(any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"),
+            not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))
+        )
+    )
+))]
+pub(crate) fn split_hc_read(width: usize, n: usize, block: usize) -> bool {
+    (1025..=8192).contains(&n)
+        && width.is_multiple_of(1024)
+        && n.is_multiple_of(width)
+        && block.is_power_of_two()
+        && n.is_multiple_of(block)
+}
+
 /// The file that marks a packed checkpoint.
 pub const MANIFEST: &str = "manifest.json";
 

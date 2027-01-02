@@ -1784,6 +1784,20 @@ fn device_cache_options_are_per_pack_and_independent_of_host_budget() {
 }
 
 #[test]
+fn split_hc_groups_stay_in_one_stream() {
+    assert!(split_hc_read(2048, 8192, 8192));
+    assert!(split_hc_read(1024, 3072, 512));
+    assert!(split_hc_read(4096, 8192, 2048));
+    // A multiple of 1,024 across the streams does not imply aligned streams.
+    assert!(!split_hc_read(512, 2048, 2048));
+    assert!(!split_hc_read(1536, 6144, 1024));
+    assert!(!split_hc_read(1024, 1024, 1024));
+    assert!(!split_hc_read(2048, 16384, 8192));
+    assert!(!split_hc_read(2048, 6144, 4096));
+    assert!(!split_hc_read(2048, 6144, 3072));
+}
+
+#[test]
 fn packed_matvec_assigns_complete_rows_to_each_block() {
     assert_eq!(matvec_groups(128, 768), 2);
     assert_eq!(matvec_groups(128, 1536), 4);
