@@ -22,9 +22,10 @@ sparse batches use matrix-vector products instead.
 Each projection bank must fit in a single device buffer. A layer that
 doesn't fit keeps the host path. The CPU copy remains mapped. Inspect
 the expert submission count with `--profile`. Set `OXINFER_VULKAN_MOE`
-to `0` for CPU experts, `prompt` for batched prompts on the GPU or `1`
-for both prompts and decode on the GPU. These settings leave individual
-dense projections unchanged. See [platforms](platforms.md#vulkan) for
+to `0` to disable expert banks, `prompt` to use them for batched prompts
+only or `1` to try them for both prompts and decode. Outside a bank,
+individual expert projections can still run on the GPU if they meet
+the matrix size threshold. See [platforms](platforms.md#vulkan) for
 limits and automatic selection.
 
 ### Discrete GPUs
@@ -57,6 +58,14 @@ are repeatable within a setting but can differ across settings.
 | Off | 2,097,152 | 29.6 | 0.006209 | 92/96 |
 | On | 2,097,152 | 47.1 | 0.006727 | 89/96 |
 | On | 524,288 | 55.8 | 0.000233 | 94/96 |
+
+With the new minimum, a 128-token prompt and 16 greedy decode steps on
+the same model, the automatic setting and `1` produced matching prompt
+and decode hashes. Both submitted 432 expert layers during the final
+16 steps (27 per token). The `prompt` setting matched the prompt hash
+and submitted no expert layers during those steps. Without the bank,
+individual projections brought the total for those steps to 9,153
+Vulkan submissions, compared with 2,241 with the bank.
 
 To measure throughput and compare distributions on a local file, run
 
