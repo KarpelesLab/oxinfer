@@ -1576,6 +1576,41 @@ Across the five session counts in the first table, batched logits
 matched solo steps at 456 positions with Qwen3.8 and 570 with
 Llama-3.2-1B-Instruct Q8_0.
 
+## Host cache growth during batched CUDA decode
+
+When at least four layer caches fill on the same step, the caller
+can allocate the next buffers and let the CPU pool copy independent
+layers. It uses this path for one-token appends with at least four
+decode threads and less than 4 MiB per key or value buffer. Batches
+of up to eight layers bound live copies of the old data at 64 MiB.
+Larger caches keep their usual growth path. Allocation and release
+stay on the caller's thread. Allocating on the workers left room
+stranded in separate allocator arenas and increased peak RSS.
+
+A DGX Spark decoded 32 Llama-3.2-1B-Instruct Q8_0 sessions from
+different offsets in the benchmark corpus. The 217-token prompts
+used two warmup steps and 50 timed steps. The 441-token prompts
+used two warmup steps and 82 timed steps. The table gives the
+full duration of the step that appended the 257th or 513th token
+and the peak process RSS from `/usr/bin/time`. The second run
+reverses build order. These runs used `rows_bench` with the CLI's
+allocator and per-step timing, and `OXINFER_CUDA_DECODE_TRACE=1`.
+
+| Appended token | Earlier ms | Parallel ms | Earlier MiB | Parallel MiB |
+|---:|---:|---:|---:|---:|
+| 257 | 157.9 / 148.3 | 79.2 / 76.7 | 2299.7 / 2300.1 | 2296.2 / 2296.1 |
+| 513 | 206.1 / 201.2 | 129.1 / 125.1 | 2888.4 / 2888.2 | 2886.1 / 2887.5 |
+
+Median step time across each run was 9.1–9.3 ms at the shorter
+prompt and 10.7–10.9 ms at the longer one. Most steps only appended
+a row to existing buffers. The latency gain came at the two capacity
+boundaries. An allocator able to grow the buffers in place can avoid
+those copies altogether.
+
+Batched logits matched the solo logits at all 2,436 checked positions
+across 2, 8, 16 and 32 sessions, including the growth step. A unit
+test covers mixed FP32, FP16 and Q8 caches at a partial final block.
+
 ## Glimmer with independent Q8_0 or Q4_K rows
 
 On GB10, resident Glimmer GGUFs with unquantized MLP inputs and a
