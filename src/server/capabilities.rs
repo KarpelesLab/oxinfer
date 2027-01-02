@@ -51,7 +51,7 @@ impl Transcription {
             Some(crate::nemotron::SPEECHLM) => Some(Self::Nemotron),
             Some("whisper") => Some(Self::Whisper),
             Some(crate::cohere_asr::MODEL_TYPE) => Some(Self::cohere()),
-            _ if repo.starts_with("openai/whisper-") => Some(Self::Whisper),
+            _ if repo.starts_with("openai/whisper-") || repo.starts_with("distil-whisper/") => Some(Self::Whisper),
             _ if repo == "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B" => Some(Self::Nemotron),
             _ if repo == "CohereLabs/cohere-transcribe-2.0" => Some(Self::cohere()),
             _ => None,
