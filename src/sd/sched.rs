@@ -1,5 +1,9 @@
-//! Euler, Euler ancestral and latent consistency (LCM) samplers over the
-//! model's training noise schedule from `scheduler/scheduler_config.json`.
+//! Stable Diffusion samplers over the model's training noise schedule from
+//! `scheduler/scheduler_config.json`. Use [`Schedule::plan_for`] and a fresh
+//! [`Schedule::solver`] per image to include multistep history and midpoint calls.
+
+mod solver;
+pub use solver::Solver;
 
 use super::ops::Rng;
 use anyhow::{Result, bail};
@@ -17,23 +21,47 @@ pub enum Sampler {
     EulerAncestralTrailing,
     /// Latent consistency model sampling, for a base pipeline with an LCM-LoRA.
     Lcm,
+    /// DPM-Solver++(2M), deterministic midpoint method.
+    Dpmpp2m,
+    /// DPM-Solver++(2M) on the Karras noise schedule.
+    Dpmpp2mKarras,
+    /// DPM-Solver++(2M) SDE on the Karras schedule, eta = 1.
+    Dpmpp2mSdeKarras,
+    /// Unified predictor–corrector, order two, BH2.
+    UniPc,
+    /// Deterministic DDIM (eta = 0).
+    Ddim,
+    /// DPM2 with a second evaluation at the geometric midpoint.
+    Kdpm2,
 }
 
 impl Sampler {
-    /// `euler`, `euler_a` (or `euler_ancestral`), either with `_trailing`, or `lcm`.
+    /// Accept canonical names and common UI or Diffusers spellings.
     pub fn parse(name: &str) -> Option<Self> {
-        Some(match name {
+        let key: String = name
+            .chars()
+            .filter(|c| !matches!(c, '_' | '-') && !c.is_ascii_whitespace())
+            .map(|c| if c == '+' { 'p' } else { c.to_ascii_lowercase() })
+            .collect();
+        Some(match key.as_str() {
             "lcm" => Self::Lcm,
             "euler" => Self::Euler,
-            "euler_a" | "euler_ancestral" => Self::EulerAncestral,
-            "euler_trailing" => Self::EulerTrailing,
-            "euler_a_trailing" | "euler_ancestral_trailing" => Self::EulerAncestralTrailing,
+            "eulera" | "eulerancestral" => Self::EulerAncestral,
+            "eulertrailing" => Self::EulerTrailing,
+            "euleratrailing" | "eulerancestraltrailing" => Self::EulerAncestralTrailing,
+            "dpms" | "dpmpp2m" | "dpmsolverpp2m" | "dpmsolvermultistepscheduler" => Self::Dpmpp2m,
+            "dpmpp2mkarras" | "dpmsolverpp2mkarras" => Self::Dpmpp2mKarras,
+            "dpmpp2msdekarras" | "dpmsolverpp2msdekarras" => Self::Dpmpp2mSdeKarras,
+            "unipc" | "unipc2" | "unipcmultistepscheduler" => Self::UniPc,
+            "ddim" | "ddimscheduler" => Self::Ddim,
+            "kdpm2" | "dpm2" | "kdpm2discretescheduler" => Self::Kdpm2,
             _ => return None,
         })
     }
 
-    /// The names [`Sampler::parse`] takes, for messages.
-    pub const NAMES: &'static str = "euler, euler_a, euler_trailing, euler_a_trailing or lcm";
+    /// Canonical sampler names, for messages.
+    pub const NAMES: &'static str =
+        "euler, euler_a, euler_trailing, euler_a_trailing, lcm, dpmpp_2m, dpmpp_2m_karras, dpmpp_2m_sde_karras, unipc, ddim or kdpm2";
 
     /// Canonical spelling for recording a reproducible request.
     pub fn name(self) -> &'static str {
@@ -43,6 +71,12 @@ impl Sampler {
             Self::EulerAncestral => "euler_a",
             Self::EulerTrailing => "euler_trailing",
             Self::EulerAncestralTrailing => "euler_a_trailing",
+            Self::Dpmpp2m => "dpmpp_2m",
+            Self::Dpmpp2mKarras => "dpmpp_2m_karras",
+            Self::Dpmpp2mSdeKarras => "dpmpp_2m_sde_karras",
+            Self::UniPc => "unipc",
+            Self::Ddim => "ddim",
+            Self::Kdpm2 => "kdpm2",
         }
     }
 
@@ -65,7 +99,8 @@ pub enum Prediction {
 pub struct Schedule {
     /// sigma for each training timestep (index = timestep).
     train_sigmas: Vec<f64>,
-    spacing: String,
+    spacing: Option<String>,
+    set_alpha_to_one: bool,
     // LCM-LoRA's original inference grid and discrete boundary scaling.
     lcm_steps: usize,
     lcm_scale: f64,
@@ -111,8 +146,9 @@ impl Schedule {
             train_sigmas,
             lcm_steps: cfg["original_inference_steps"].as_u64().unwrap_or(50).clamp(1, n as u64) as usize,
             lcm_scale: cfg["timestep_scaling"].as_f64().filter(|s| s.is_finite() && *s > 0.).unwrap_or(10.),
-            // diffusers' Euler schedulers default to "linspace" when the config predates the key.
-            spacing: cfg["timestep_spacing"].as_str().unwrap_or("linspace").to_string(),
+            // Old configs lack this key. DDIM defaults to leading, the others to linspace.
+            spacing: cfg["timestep_spacing"].as_str().map(str::to_owned),
+            set_alpha_to_one: cfg["set_alpha_to_one"].as_bool().unwrap_or(true),
             steps_offset: cfg["steps_offset"].as_u64().unwrap_or(0) as usize,
             prediction,
             ancestral: cfg["_class_name"].as_str().is_some_and(|c| c.contains("Ancestral")),
@@ -122,7 +158,7 @@ impl Schedule {
     /// Timesteps and sigmas (one extra trailing 0) for `steps` inference steps, and the noise
     /// scale of the initial latent.
     pub fn plan(&self, steps: usize) -> (Vec<f64>, Vec<f64>, f64) {
-        self.plan_spaced(steps, &self.spacing)
+        self.plan_spaced(steps, self.spacing.as_deref().unwrap_or("linspace"))
     }
 
     /// The size of the distillation grid for LCM-LoRA (normally 50).
@@ -154,7 +190,60 @@ impl Schedule {
             let init = (1. + sigmas[0] * sigmas[0]).sqrt();
             return (timesteps, sigmas, init);
         }
-        self.plan_spaced(steps, if sampler.trailing() { "trailing" } else { &self.spacing })
+        match sampler {
+            Sampler::Dpmpp2m | Sampler::Dpmpp2mKarras | Sampler::Dpmpp2mSdeKarras | Sampler::UniPc | Sampler::Ddim => {
+                self.plan_discrete(steps, sampler)
+            }
+            _ if sampler.trailing() => self.plan_spaced(steps, "trailing"),
+            _ => self.plan(steps),
+        }
+    }
+
+    // DPM-Solver and UniPC divide the grid into steps + 1 points and omit the
+    // lowest one. DDIM uses steps points, including the lowest. Both start with
+    // unit Gaussian noise in x_t coordinates (before dividing by sqrt(alpha)).
+    fn plan_discrete(&self, steps: usize, sampler: Sampler) -> (Vec<f64>, Vec<f64>, f64) {
+        let n = self.train_sigmas.len();
+        let mut ts = Vec::with_capacity(steps);
+        let mut sigmas = Vec::with_capacity(steps + 1);
+        if matches!(sampler, Sampler::Dpmpp2mKarras | Sampler::Dpmpp2mSdeKarras) {
+            // Karras et al., rho = 7. Retain continuous sigmas for the solver.
+            let hi = self.train_sigmas[n - 1].powf(1. / 7.);
+            let lo = self.train_sigmas[0].powf(1. / 7.);
+            for i in 0..steps {
+                let fraction = i as f64 / (steps.max(2) - 1) as f64;
+                let sigma = (hi + fraction * (lo - hi)).powi(7);
+                ts.push(self.timestep(sigma).round_ties_even());
+                sigmas.push(sigma);
+            }
+        } else {
+            let ddim = sampler == Sampler::Ddim;
+            let points = steps + usize::from(!ddim);
+            let spacing = self.spacing.as_deref().unwrap_or(if ddim { "leading" } else { "linspace" });
+            for i in 0..steps {
+                let index = points - 1 - i;
+                let t = match spacing {
+                    "trailing" => ((steps - i) as f64 * n as f64 / steps as f64).round_ties_even() - 1.,
+                    "leading" => (index * (n / points)).saturating_add(self.steps_offset) as f64,
+                    _ => (index as f64 * (n - 1) as f64 / (points.max(2) - 1) as f64).round_ties_even(),
+                };
+                let t = (t as usize).min(n - 1);
+                ts.push(t as f64);
+                sigmas.push(self.train_sigmas[t]);
+            }
+        }
+        sigmas.push(0.);
+        let init = sigmas[0].hypot(1.);
+        (ts, sigmas, init)
+    }
+
+    /// Invert the training grid by linear interpolation in log sigma.
+    fn timestep(&self, sigma: f64) -> f64 {
+        let grid = &self.train_sigmas;
+        let hi = grid.partition_point(|&s| s < sigma).clamp(1, grid.len() - 1);
+        let lo = hi - 1;
+        let frac = (sigma / grid[lo]).ln() / (grid[hi] / grid[lo]).ln();
+        lo as f64 + frac.clamp(0., 1.)
     }
 
     fn plan_spaced(&self, steps: usize, spacing: &str) -> (Vec<f64>, Vec<f64>, f64) {
@@ -198,7 +287,9 @@ impl Schedule {
         (1.0 / (sigma * sigma + 1.0).sqrt()) as f32
     }
 
-    /// One step from `sigma` to `next`, given the model output for the scaled input.
+    /// One Euler or LCM step given the model output for the scaled input.
+    /// For other samplers use [`Self::solver`]. A single output without the
+    /// grid, history or a callback can perform only the first-order update.
     pub fn step(&self, x: &mut [f32], model_out: &[f32], sigma: f64, next: f64, sampler: Sampler, rng: &mut Rng) {
         if sampler == Sampler::Lcm {
             return self.lcm_step(x, model_out, sigma, next, || rng.normal());
@@ -260,8 +351,25 @@ mod tests {
         assert_eq!(Sampler::parse("euler_ancestral"), Some(Sampler::EulerAncestral));
         assert_eq!(Sampler::parse("euler_trailing"), Some(Sampler::EulerTrailing));
         assert_eq!(Sampler::parse("euler_a_trailing"), Some(Sampler::EulerAncestralTrailing));
-        assert_eq!(Sampler::parse("ddim"), None);
-        for name in ["euler", "euler_a", "euler_trailing", "euler_a_trailing", "lcm"] {
+        assert_eq!(Sampler::parse("unknown"), None);
+        assert_eq!(Sampler::parse("DPMS"), Some(Sampler::Dpmpp2m));
+        assert_eq!(Sampler::parse("DPM++ 2M Karras"), Some(Sampler::Dpmpp2mKarras));
+        assert_eq!(Sampler::parse("DPM++2MSDEKarras"), Some(Sampler::Dpmpp2mSdeKarras));
+        assert_eq!(Sampler::parse("UniPC"), Some(Sampler::UniPc));
+        assert_eq!(Sampler::parse("K-DPM-2"), Some(Sampler::Kdpm2));
+        for name in [
+            "euler",
+            "euler_a",
+            "euler_trailing",
+            "euler_a_trailing",
+            "lcm",
+            "dpmpp_2m",
+            "dpmpp_2m_karras",
+            "dpmpp_2m_sde_karras",
+            "unipc",
+            "ddim",
+            "kdpm2",
+        ] {
             assert_eq!(Sampler::parse(name).unwrap().name(), name);
         }
     }
