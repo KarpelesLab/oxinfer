@@ -595,6 +595,7 @@ impl Pipeline {
             bail!("a batch needs at least one image");
         }
         self.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.schedule.validate_steps(p.steps.max(1), p.sampler)?;
         if let Some(h) = p.hires_fix {
             if e.is_some() {
                 bail!("hires_fix requires text-to-image without a starting image");
@@ -639,9 +640,6 @@ impl Pipeline {
         let lc = self.vae.latent_channels;
         let sf = self.vae.scaling_factor;
         let steps = p.steps.max(1);
-        if p.sampler == Sampler::Lcm && steps > self.schedule.lcm_steps() {
-            bail!("LCM accepts at most {} steps", self.schedule.lcm_steps());
-        }
         let strength = match kind {
             Some(EditKind::Img2Img) => e.and_then(|e| e.strength).unwrap_or(DEFAULT_STRENGTH),
             Some(EditKind::Inpaint | EditKind::InpaintBlend) => e.and_then(|e| e.strength).unwrap_or(1.0),

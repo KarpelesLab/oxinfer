@@ -1,7 +1,7 @@
 //! Two-pass SD 1.x generation. The second pass is an ordinary img2img edit
 //! of the decoded and resized first image, with a fresh RNG and solver.
 
-use super::{EditInput, Image, Params, Pipeline, RgbImage, Sampler, Timings};
+use super::{EditInput, Image, Params, Pipeline, RgbImage, Timings};
 use crate::clock::Instant;
 use anyhow::{Result, ensure};
 use std::sync::atomic::Ordering::Relaxed;
@@ -91,13 +91,9 @@ impl Pipeline {
         let Some(h) = p.hires_fix else { return Ok(None) };
         ensure!(self.hires_supported(), "hires_fix requires an SD 1.x text-to-image model");
         h.check()?;
-        if p.sampler == Sampler::Lcm {
-            ensure!(
-                h.steps <= self.schedule.lcm_steps(),
-                "hires_steps exceeds the LCM maximum of {}",
-                self.schedule.lcm_steps()
-            );
-        }
+        self.schedule
+            .validate_steps(h.steps, p.sampler)
+            .map_err(|e| anyhow::anyhow!("hires_steps: {e}"))?;
         let m = self.size_multiple();
         let side = |v: usize| -> Result<usize> {
             ensure!(
@@ -180,7 +176,7 @@ impl Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sd::{compel::PromptSyntax, lora::LoraSpec, tiny};
+    use crate::sd::{compel::PromptSyntax, lora::LoraSpec, sched::Sampler, tiny};
     use crate::testdir::TestDir;
 
     #[test]

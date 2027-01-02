@@ -134,12 +134,9 @@ impl Settings {
             return Err(ApiError::bad("guidance must be finite").param("guidance"));
         }
         let steps = job.steps.unwrap_or(steps);
-        if sampler == Sampler::Lcm && steps > pipe.schedule.lcm_steps() {
-            return Err(ApiError::bad(format!("LCM accepts at most {} steps", pipe.schedule.lcm_steps())).param("steps"));
-        }
-        if steps == 0 {
-            return Err(ApiError::bad("Stable Diffusion needs at least one step").param("steps"));
-        }
+        pipe.schedule
+            .validate_steps(steps, sampler)
+            .map_err(|e| ApiError::bad(e.to_string()).param("steps"))?;
         if let Some(s) = strength
             && (!(s > 0. && s <= 1.) || steps as f64 * s as f64 + 1e-4 < 1.)
         {
@@ -352,6 +349,7 @@ mod tests {
             ("target_size", json!([512, 512])),
             ("guidance", json!("NaN")),
             ("steps", json!(0)),
+            ("steps", json!(1_000_000_000usize)),
         ] {
             let mut bad = v.clone();
             bad[key] = value;

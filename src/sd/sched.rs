@@ -183,6 +183,20 @@ impl Schedule {
         self.lcm_steps
     }
 
+    /// Reject invalid requests before allocating or running a partial schedule.
+    pub(crate) fn validate_steps(&self, steps: usize, sampler: Sampler) -> Result<()> {
+        let n = self.train_sigmas.len();
+        let limit = match sampler {
+            Sampler::Lcm => self.lcm_steps(),
+            Sampler::Dpmpp2m | Sampler::UniPc if self.spacing.as_deref() != Some("trailing") => n - 1,
+            _ => n,
+        };
+        if !(1..=limit).contains(&steps) {
+            bail!("{} accepts 1 to {limit} steps", sampler.name());
+        }
+        Ok(())
+    }
+
     /// [`Schedule::plan`] using the requested sampling scheme. LCM uses at
     /// most [`Self::lcm_steps`] distinct steps. The pipeline rejects larger requests.
     pub fn plan_for(&self, steps: usize, sampler: Sampler) -> (Vec<f64>, Vec<f64>, f64) {
