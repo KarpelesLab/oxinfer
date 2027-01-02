@@ -7,7 +7,7 @@
 //     -> { width, height, rgb } or { width, height, url, layers?, ...metadata }
 // image / mask: { width, height, rgb, url } as ImageStudio decodes them (url: a PNG data URL).
 
-import { appendMedia } from './files.js';
+import { appendMedia, linkExpired } from './files.js';
 import { readSse } from './api.js';
 
 export const sizeFields = [
@@ -156,7 +156,9 @@ export class HttpImage {
 
   /// Streamed (`stream: true`): `onStep(i, n)` after each denoising step, `onStage(event)` while
   /// the request waits for the model or it loads.
-  async generate(p, onStep, onStage) {
+  /// In background mode only submit the request. Pass the completed
+  /// result to imageFromJob after polling by the returned ID.
+  async generate(p, onStep, onStage, background = null) {
     const layered = p.layers != null;
     if (layered && (!p.image || !Number.isInteger(p.layers) || p.layers < 1 || p.layers > 8)) {
       throw new Error('Choose an image and a layer count from 1 to 8.');
@@ -184,6 +186,11 @@ export class HttpImage {
       if (key === 'image_guidance' && !p.image) continue;
       Object.assign(settings, opt(key, value));
     }
+    if (background) {
+      settings.async = true;
+      settings.file_mode = 'reference';
+      Object.assign(settings, opt('callback_url', background.callback));
+    } else settings.stream = true;
     let r;
     if (p.image) {
       const f = new FormData();
@@ -194,7 +201,6 @@ export class HttpImage {
       if (p.mask && !layered && !p.scale) await appendImage(f, 'mask', p.mask);
       if (p.control) appendMedia(f, 'control_image', p.control);
       f.append('response_format', 'b64_json');
-      f.append('stream', 'true');
       if (!layered && !p.scale) Object.assign(settings, opt('strength', p.strength));
       for (const [k, v] of Object.entries(settings)) {
         f.append(k, String(v));
@@ -215,10 +221,14 @@ export class HttpImage {
           ...settings,
           n: count,
           response_format: 'b64_json',
-          stream: true,
         },
         signal,
       });
+    }
+    if (background) {
+      const job = await r.json();
+      signal.throwIfAborted();
+      return job;
     }
     const images = new Map();
     let failure = null;
@@ -249,22 +259,52 @@ export class HttpImage {
     });
     if (failure) throw new Error(failure);
     if (images.size !== count) throw new Error(layered ? `Received ${images.size} of ${count} layers.` : 'The server returned no image.');
-    const files = [];
-    const urls = Array.from({ length: count }, (_, i) => {
-      const v = images.get(i);
-      if (!v.file_id) return 'data:image/png;base64,' + v.b64_json;
-      const file = this.api.files.remember(v, { name: `image-${i + 1}.png`, type: 'image/png' });
-      files.push({ ...file });
-      return file.download_url;
-    });
-    const size = await imageSize(urls[0]);
-    signal.throwIfAborted();
-    const item = (url, i) => ({ ...size, ...details(images.get(i), p.seed), url });
-    if (layered) return { ...size, ...details(images.get(0), p.seed), layers: urls, files };
-    return { ...item(urls[0], 0), files, ...(count > 1 ? { batch: urls.map(item) } : {}) };
+    return imageResult(images, layered, p.seed, this.api.files, signal);
   }
 
   stop() {
     this.ctl?.abort();
   }
+}
+
+
+// Unstreamed jobs carry the same per-image metadata as individual
+// completion events. Validate a whole batch before using any file link.
+export async function imageFromJob(result, files, signal) {
+  const rows = result?.data;
+  if (!Array.isArray(rows) || !rows.length || rows.length > 10) throw new Error('This job has no image result.');
+  const images = new Map();
+  const layered = rows.some(v => v?.layer_index != null);
+  for (const [i, v] of rows.entries()) {
+    const index = layered ? v?.layer_index : v?.image_index ?? i;
+    if (!v?.file_id || !Number.isInteger(index) || index < 0 || index >= rows.length || images.has(index)
+        || (v.n != null && v.n !== rows.length)
+        || (layered && (v.layers !== rows.length || v.layer_order !== 'back_to_front'))) {
+      throw new Error('Unexpected image or layer sequence from the server.');
+    }
+    images.set(index, v);
+  }
+  for (const [i, v] of images) {
+    if (!linkExpired(v)) continue;
+    const next = await files.lookup(v.file_id, signal);
+    if (next.file_id !== v.file_id) throw new Error('The file ID changed while refreshing the image.');
+    images.set(i, { ...v, ...next });
+  }
+  return imageResult(images, layered, null, files, signal);
+}
+
+async function imageResult(images, layered, seed, store, signal) {
+  const files = [];
+  const urls = Array.from({ length: images.size }, (_, i) => {
+    const v = images.get(i);
+    if (!v.file_id) return 'data:image/png;base64,' + v.b64_json;
+    const file = store.remember(v, { name: `image-${i + 1}.png`, type: 'image/png' });
+    files.push({ ...file });
+    return file.download_url;
+  });
+  const size = await imageSize(urls[0]);
+  signal.throwIfAborted();
+  const item = (url, i) => ({ ...size, ...details(images.get(i), seed), url });
+  if (layered) return { ...size, ...details(images.get(0), seed), layers: urls, files };
+  return { ...item(urls[0], 0), files, ...(urls.length > 1 ? { batch: urls.map(item) } : {}) };
 }

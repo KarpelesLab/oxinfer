@@ -4,7 +4,7 @@ import { callbackIssue } from '../lib/jobs.js';
 
 // A null value closes the control. Never persist a receiver with a draft.
 const address = defineModel({ type: String, default: null });
-defineProps({ disabled: Boolean, video: Boolean });
+defineProps({ disabled: Boolean, video: Boolean, image: Boolean });
 const issue = computed(() => callbackIssue(address.value));
 const clear = () => { address.value = null; };
 onMounted(() => window.addEventListener('pagehide', clear));
@@ -26,7 +26,7 @@ onDeactivated(clear);
       <p id="callback-hint" class="hint">Use an HTTPS address. Public destinations are allowed by default.
         The server sends one JSON POST with job details, status and {{ video ? 'paths to check the job and fetch a successful result' : 'a path to check the job' }}.
         It omits the prompt, generated content and API credentials. Leave blank to skip.
-        <template v-if="video"> <strong>Run again</strong> skips notifications.</template>
+        <template v-if="video || image"> <strong>Run again</strong> skips notifications.</template>
       </p>
       <p v-if="issue" class="error" role="alert">{{ issue }}</p>
     </template>

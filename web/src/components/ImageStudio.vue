@@ -27,7 +27,7 @@ const props = defineProps({
   log: { type: Function, required: true },
   native: { type: Boolean, default: false },
 });
-const emit = defineEmits(['storage', 'manage', 'busy']);
+const emit = defineEmits(['storage', 'manage', 'busy', 'jobs']);
 
 const WASM_URL = `${import.meta.env.BASE_URL}oxinfer.wasm`;
 // Presets carry their own sampling defaults: the LCM-LoRA makes SD 1.5 a 4-step model without
@@ -88,6 +88,16 @@ const seed = ref(params.get('seed') ?? '42');
 const randomSeed = ref(params.get('seed') === null);
 const step = reactive({ i: 0, n: 0 });
 const result = ref(null);
+const ImageJobs = defineAsyncComponent(() => import('./ImageJobs.vue'));
+const background = ref(false);
+const jobsOpened = ref(false);
+const jobs = ref(null);
+const stage = ref(null);
+watch(background, enabled => {
+  if (!enabled) return;
+  jobsOpened.value = true;
+  stage.value.scrollTop = 0;
+});
 const recent = ref([]);
 const comparisonId = ref('');
 const split = ref(50);
@@ -137,6 +147,11 @@ function showResult(item) {
   resultError.value = '';
   if (item?.layers && !item.layout) item.layout = initialLayout(item.layers);
   if (item) renew(item);
+}
+function showJob(entry) {
+  const existing = recent.value.find(item => item.jobId === entry.jobId);
+  if (!existing) recent.value = addImageResult(recent.value, { ...entry, id: ++serial });
+  showResult(existing || recent.value[0]);
 }
 function dismissResult() {
   recent.value = recent.value.filter(item => item !== result.value);
@@ -511,7 +526,7 @@ watch([inputImg, usesMask], ([image, allowed]) => {
 });
 const usesImageGuidance = computed(() => !props.native && editKind.value === 'instruct' && guidance.value > 1);
 const validImageGuidance = computed(() => !usesImageGuidance.value || (Number.isFinite(imageGuidance.value) && imageGuidance.value >= 0));
-const ready = computed(() => session.value && phase.value === 'ready' && !reading.value && validImageGuidance.value && (!needsPrompt.value || promptText.value.trim())
+const ready = computed(() => (!background.value || jobs.value?.ready) && session.value && phase.value === 'ready' && !reading.value && validImageGuidance.value && (!needsPrompt.value || promptText.value.trim())
   && (!type.value || control.value) && validLayers.value && validSeed.value && validLoras.value && (!needsImage.value || inputImg.value) && (!inpaint.value || maskImg.value));
 // Image-to-image runs the last steps * strength steps of the schedule: at least one.
 const runSteps = computed(() =>
@@ -596,6 +611,14 @@ async function generate(previous = null) {
       }),
     };
     const replay = props.native ? previous?.replay || imageReplay(input) : null;
+    if (props.native && background.value) {
+      await jobs.value.submit(active, replay, source, !!previous);
+      if (session.value === active) {
+        phase.value = 'ready';
+        stage.value.scrollTop = 0;
+      }
+      return;
+    }
     const img = await active.generate(
       replay?.request || input,
       (i, n) => {
@@ -903,7 +926,9 @@ onMounted(async () => {
       @apply="selectImage($event, true, true)" @close="painting = false" />
 
     <section class="canvas-pane" aria-label="Image">
-      <div class="stage">
+      <div ref="stage" class="stage">
+        <ImageJobs v-if="native && jobsOpened" ref="jobs" :enabled="background" :model="nativeModel" :busy="busy || reading"
+          :shown="result?.jobId" @result="showJob" @busy="emit('jobs', $event)" />
         <div v-if="native && (recent.length > 1 || compareOptions.length)" class="history">
           <label v-if="recent.length > 1">Recent results
             <select class="field" aria-label="Recent results" :disabled="busy" :value="result.id"
@@ -943,7 +968,7 @@ onMounted(async () => {
         </template>
         <ImageLayers v-else-if="result?.layers" :key="result.id" :entry="result" v-model:layout="result.layout"
           :renew="renew" :check-download="checkDownload" :disabled="busy || reading" :editable="features.edit" @use="useInput" />
-        <p v-if="!result && phase !== 'generating'" class="empty">
+        <p v-if="!result && !background && phase !== 'generating'" class="empty">
           <template v-if="phase !== 'ready'">{{ native ? 'Set up an image model, then describe a picture.' : 'Load an image model, then describe a picture.' }}</template>
           <template v-else-if="layered">Choose a picture, then press Separate layers.</template>
           <template v-else-if="features.upscale">Choose a picture, then press Upscale.</template>
@@ -978,7 +1003,7 @@ onMounted(async () => {
           </template>
           <span v-if="result.generation != null">{{ result.generation.toFixed(2) }} s generating</span>
           <span v-if="result.elapsed != null">{{ result.elapsed.toFixed(2) }} s on server</span>
-          <span v-else>{{ result.secs.toFixed(1) }} s</span>
+          <span v-else-if="result.secs != null">{{ result.secs.toFixed(1) }} s</span>
           <span v-if="result.seed != null">{{ result.batchSeed && result.batch ? 'Batch seed' : 'Seed' }} {{ result.seed }}</span>
           <span v-for="lora in result.loras" :key="lora.id">LoRA {{ lora.id }} × {{ lora.scale }}</span>
           <button v-if="native && result.loras?.length && result.loras.every(l => features.loraIds.includes(l.id))"
@@ -1018,6 +1043,9 @@ onMounted(async () => {
         ></textarea>
         <div class="actions">
           <button type="submit" class="primary" :disabled="!ready">{{ layered ? 'Separate layers' : features.upscale ? 'Upscale' : editing || needsImage ? 'Edit' : 'Generate' }}</button>
+          <label v-if="native && store.api.files.enabled" class="inline" title="Let the server finish after you leave, or retrieve an existing job by ID">
+            <input type="checkbox" v-model="background" :disabled="busy" /> Run in background
+          </label>
           <button v-if="native && phase === 'generating'" class="link" type="button" @click="session.stop()">Cancel</button>
         </div>
       </form>

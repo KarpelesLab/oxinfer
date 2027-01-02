@@ -119,7 +119,7 @@ before that.
 |---|---|
 | **Models** | this computer (memory, the memory budget, one line per accelerator: the CPU with its SIMD features, each GPU with its memory, unified or not, and whether it runs prefill and decode, or that there is none, and the Neural Engine on Apple systems), the cache's disk (free and total), the models in use with their load state, the downloads, the [catalog](cli.md#what-runs-on-this-machine) grouped by kind (chat, vision-language, images, speech to text, text to speech, embeddings, video) with the download size, the memory of the recommended precision, whether it fits this machine, the accelerator it uses here (`GPU (Metal) prefill + decode`, `GPU (CUDA) prefill, CPU decode`, `CPU`, ...) and its estimated speed, whether it is downloaded and the notes; any other model by its spec; the downloaded models with size, kind, last use, `catalog` / `in use` / `downloading` / `incomplete` marks, *Load…* and *Delete* (after a confirmation; refused while the model is loaded or downloading) |
 | **Chat** | Stream replies, attach images, audio and video, set a system prompt, and enable the browser’s date or sandboxed JavaScript tools. Open *Sampling and output* for top-k, min-p, repetition penalty, seed, stop sequences, reasoning history and structured JSON replies. Select *Inspect token probabilities* for [candidate scores](#token-probabilities). Janus and BAGEL accept text and pictures here and also appear in the Image picker. |
-| **Image** | Generate, edit, inpaint, upscale or make a panorama, depending on the selected model. Follow [progress](server.md#image-progress) through download, load and generation. The result shows dimensions, worker, steps, timing and seed when available. For Stable Diffusion, [mix LoRAs](#stable-diffusion-loras) per request. Choose *Reuse seed* to keep the exact seed for the next run. With [Qwen-Image-Layered](qwen-image.md#serve-qwen-image-layered), separate an input into transparent layers, toggle their visibility, save individual PNGs or use a layer as input. Request up to ten images in a batch. Choose additional references on multi-image editors. Configured Qwen ControlNet and FLUX control pipelines accept control images. *Pipeline settings* includes Stable Diffusion prompt syntax, Qwen transparency, MOSS-Image sampling and Nemotron generation options. |
+| **Image** | Generate, edit, inpaint, upscale or make a panorama, depending on the selected model. Follow [progress](server.md#image-progress) through download, load and generation or [run in the background](#background-image-jobs). The result shows dimensions, worker, steps, timing and seed when available. For Stable Diffusion, [mix LoRAs](#stable-diffusion-loras) per request. Choose *Reuse seed* to keep the exact seed for the next run. With [Qwen-Image-Layered](qwen-image.md#serve-qwen-image-layered), separate an input into transparent layers, toggle their visibility, save individual PNGs or use a layer as input. Request up to ten images in a batch. Choose additional references on multi-image editors. Configured Qwen ControlNet and FLUX control pipelines accept control images. *Pipeline settings* includes Stable Diffusion prompt syntax, Qwen transparency, MOSS-Image sampling and Nemotron generation options. |
 | **Transcribe** | Choose a file (including video) or record a 16 kHz WAV in the page. Transcribe or, when supported, translate into English. View timed segments. Copy or download plain text, SRT or WebVTT. Options include language, word timings, temperature, beam size and an initial prompt. For [GigaAM Emo](gigaam.md), view the predicted label and probabilities for the whole recording, copy the label or download the scores as JSON. |
 | **Speak** | For [ZONOS3-Small](zonos.md#http-mcp-and-the-web-ui), describe a voice, add reference clips or generate a sound. The model also appears in **Chat** for questions and captions and in **Transcribe** with a translation target. Select a [named voice](server.md#spoken-replies-lfm3-omni-haru) or give a voice reference on supported models. Supply the reference transcript when prompted. Drama and compatible Orpheus checkpoints take up to 16 reference clips. Speech models can generate up to 64 clips at once with one line per clip and a shared reference or individual voice IDs. ZONOS3 also exposes speaker conditioning and speaking rate. LFM3-Omni produces one clip per request. |
 | **Voice chat** | Ask for a spoken reply from [LFM3-Omni or Haru](server.md#spoken-replies-lfm3-omni-haru). Start with a recording. LFM3-Omni also accepts typed questions, images and a visual token budget. For Haru, set a character card, optional voice reference, longest answer and silence cutoff. Both offer sampling controls and [live playback](#listening-while-a-model-generates-speech). Copy the transcript, download a WAV or open the recording in another tool. |
@@ -501,6 +501,28 @@ Markdown headings, lists, tables and code blocks. **Plain text** shows
 the original response. Links, image references and raw HTML remain text.
 **Copy reply** copies the original response in either view. **Copy code**
 copies a single block without its fences.
+
+### Background image jobs
+
+In **Create → Image**, choose **Run in background** for a long generation
+or edit. This option needs [temporary files](#temporary-files) on the
+server. The server saves outputs as temporary files regardless of the
+transport selected in Files. You can request a one-time
+[HTTPS callback](server.md#https-job-callbacks). **Run again** skips
+notifications.
+
+After submitting, copy the job ID before you leave. The server continues
+when you close this tab. To check progress, cancel the job or retrieve
+a result later, open the same server with the same key, choose **Run in
+background** and use **Open by ID**. Keep the ID private. Save your images
+before the files expire. **Delete job record** leaves the files available.
+Use **Files** to delete them.
+
+The tab tracks up to 32 jobs until reload. A completed image, batch or
+set of layers opens in the regular results view. Choose **Show result**
+to switch back to an older job. Pending jobs share 8 MiB for replay
+inputs. Opening a job by ID after a reload restores its result without
+the local draft or replay inputs.
 
 ### Comparing images
 

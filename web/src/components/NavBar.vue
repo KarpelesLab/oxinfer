@@ -90,7 +90,7 @@ const MOVING = ['queued', 'waiting', 'downloading', 'loading'];
 const marks = computed(() => {
   const out = {};
   if (store.running.videoJobs && props.mode !== 'video') out.video = { kind: 'busy', text: 'video jobs in progress' };
-  if (store.running.image && props.mode !== 'image') out.image = { kind: 'busy', text: 'generating an image' };
+  if ((store.running.image || store.running.imageJobs) && props.mode !== 'image') out.image = { kind: 'busy', text: 'generating an image' };
   if (store.running.speech && props.mode !== 'speak') out.speak = { kind: 'busy', text: 'generating audio' };
   if (store.running.transcription && props.mode !== 'transcribe') out.transcribe = { kind: 'busy', text: 'processing a recording' };
   if (store.running.ocr && props.mode !== 'ocr') out.ocr = { kind: 'busy', text: 'recognizing text' };

@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue';
 import { modelsOf, store } from '../lib/native.js';
 import { callbackIssue, running, submissionError } from '../lib/jobs.js';
-import { responseId, useResponseJobs } from '../lib/responseJobs.js';
+import { responseId, useBackgroundJobs } from '../lib/backgroundJobs.js';
 import CopyText from './CopyText.vue';
 import DraftInsert from './DraftInsert.vue';
 import JobCallback from './JobCallback.vue';
@@ -12,7 +12,7 @@ import TextActions from './TextActions.vue';
 import TokenProbabilities from './TokenProbabilities.vue';
 
 const emit = defineEmits(['manage', 'busy']);
-const { jobs, job, selected, active, full, signal, remember, resume, update, forget } = useResponseJobs(store.api);
+const { jobs, job, selected, active, full, signal, remember, resume, update, forget } = useBackgroundJobs(store.api, 'response');
 const models = computed(() => modelsOf('responses'));
 const model = computed({ get: () => store.chosen.responses || '', set: id => { store.chosen.responses = id; } });
 const current = computed(() => models.value.find(m => m.id === model.value));

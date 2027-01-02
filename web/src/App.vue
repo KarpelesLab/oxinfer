@@ -495,7 +495,7 @@ onMounted(async () => {
         </ChatView>
         <ResponseJobs v-else-if="mode === 'responses' && store.status.response_storage" @manage="setMode('models')" @busy="store.running.responseJobs = $event" />
         <CompareReplies v-else-if="mode === 'compare'" @manage="setMode('models')" @busy="store.running.compare = $event" />
-        <ImageStudio v-else-if="mode === 'image'" :device="device" :log="log" native @manage="setMode('models')" @busy="store.running.image = $event" />
+        <ImageStudio v-else-if="mode === 'image'" :device="device" :log="log" native @manage="setMode('models')" @busy="store.running.image = $event" @jobs="store.running.imageJobs = $event" />
         <SpeechView v-else-if="mode === 'speak'" @manage="setMode('models')" @busy="store.running.speech = $event" />
         <TranscribeView v-else-if="mode === 'transcribe'" @manage="setMode('models')" @busy="store.running.transcription = $event" />
         <VisionView v-else-if="mode === 'ocr'" key="ocr" kind="ocr" @manage="setMode('models')" @busy="store.running.ocr = $event" />
