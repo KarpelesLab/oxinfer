@@ -55,6 +55,11 @@ STEM` (`STEM.wav` and `no_STEM.wav`, the sum of the other stems), `--shifts N`, 
 clip is scaled down as a whole; float32 output is written as it is), `--device`, `--threads`,
 `--cache-dir`.
 
+Selecting a subset with `--stems` (or `Demucs::separate_selected_with` in Rust) runs
+only the bag members that contribute to those stems. For example, `htdemucs_ft --stems vocals`
+uses one network per segment. Asking for the voice and the remainder with `--two-stems vocals`
+still runs all four, since the remainder is the sum of the three other predictions.
+
 Library:
 
 ```rust

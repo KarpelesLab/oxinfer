@@ -2634,6 +2634,48 @@ impl Demucs {
         o: &SeparateOptions,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<Stems> {
+        self.separate_selected_with(channels, rate, o, &self.info.sources, progress)
+    }
+
+    /// Like [`Self::separate_with`], returning just the requested sources in
+    /// the given order. Only run bag members that contribute to these stems.
+    /// Use all sources for a complementary mix with [`Stems::without`].
+    pub fn separate_selected_with(
+        &self,
+        channels: &[Vec<f32>],
+        rate: u32,
+        o: &SeparateOptions,
+        sources: &[String],
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<Stems> {
+        if sources.is_empty() {
+            bail!("select at least one stem");
+        }
+        let mut selected = Vec::with_capacity(sources.len());
+        for name in sources {
+            let index = self
+                .info
+                .sources
+                .iter()
+                .position(|s| s == name)
+                .with_context(|| format!("unknown stem {name:?}, choose from {}", self.info.sources.join(", ")))?;
+            if selected.contains(&index) {
+                bail!("duplicate stem {name:?}");
+            }
+            selected.push(index);
+        }
+        let mut plans = Vec::new();
+        for (net, weights) in self.nets.iter().zip(&self.weights) {
+            let mut plan = Plan::new(net, o)?;
+            for (target, &source) in selected.iter().enumerate() {
+                if weights[source] != 0.0 {
+                    plan.outputs.push((target, source, weights[source]));
+                }
+            }
+            if !plan.outputs.is_empty() {
+                plans.push((net, plan));
+            }
+        }
         self.cancel.store(false, Ordering::Relaxed);
         // The segments' temporaries are reused from one to the next.
         let _scratch = ScratchScope::open();
@@ -2647,20 +2689,21 @@ impl Demucs {
         let normed: Vec<Vec<f32>> = mix.iter().map(|c| c.iter().map(|v| (v - mean) / std).collect()).collect();
 
         let offsets = self.shift_offsets(o)?;
-        let plans: Vec<Plan> = self.nets.iter().map(|n| Plan::new(n, o)).collect::<Result<_>>()?;
         let max_shift = (0.5 * self.sample_rate() as f64) as usize;
         let total: usize = plans
             .iter()
-            .map(|p| match &offsets {
+            .map(|(_, p)| match &offsets {
                 Some(offs) => offs.iter().map(|off| p.segments(length + max_shift - off)).sum(),
                 None => p.segments(length),
             })
             .sum();
         let mut done = 0;
-        let ns = self.info.sources.len();
-        let mut out = vec![vec![0f32; length]; ns * ch];
+        let ns = sources.len();
+        // Move the first contributing model's channels straight into the
+        // result. The released bags all have one contributor per stem.
+        let mut out = vec![Vec::new(); ns * ch];
         let mut totals = vec![0f32; ns];
-        for ((net, plan), w) in self.nets.iter().zip(&plans).zip(&self.weights) {
+        for (net, plan) in &plans {
             let mut tick = || {
                 done += 1;
                 progress(done, total);
@@ -2679,7 +2722,7 @@ impl Demucs {
                             v
                         })
                         .collect();
-                    let mut acc = vec![vec![0f32; length]; ns * ch];
+                    let mut acc = vec![vec![0f32; length]; plan.outputs.len() * ch];
                     for &off in offs {
                         let r = self.apply(net, plan, &padded, off, length + max_shift - off, &mut tick)?;
                         for (a, r) in acc.iter_mut().zip(&r) {
@@ -2693,11 +2736,20 @@ impl Demucs {
                     acc
                 }
             };
-            for k in 0..ns {
-                totals[k] += w[k];
-                for c in 0..ch {
-                    for (v, &x) in out[k * ch + c].iter_mut().zip(&res[k * ch + c]) {
-                        *v += w[k] * x;
+            let mut channels = res.into_iter();
+            for &(k, _, weight) in &plan.outputs {
+                totals[k] += weight;
+                for dst in &mut out[k * ch..(k + 1) * ch] {
+                    let mut src = channels.next().unwrap();
+                    if dst.is_empty() {
+                        if weight != 1.0 {
+                            src.iter_mut().for_each(|x| *x *= weight);
+                        }
+                        *dst = src;
+                    } else {
+                        for (v, x) in dst.iter_mut().zip(src) {
+                            *v += weight * x;
+                        }
                     }
                 }
             }
@@ -2715,7 +2767,7 @@ impl Demucs {
             })
             .collect();
         Ok(Stems {
-            sources: self.info.sources.clone(),
+            sources: sources.to_vec(),
             sample_rate: self.sample_rate(),
             stems,
             mix,
@@ -2749,7 +2801,8 @@ impl Demucs {
         length: usize,
         tick: &mut dyn FnMut(),
     ) -> Result<Vec<Vec<f32>>> {
-        let n_out = net.cfg.sources.len() * net.cfg.audio_channels;
+        let ch = net.cfg.audio_channels;
+        let n_out = plan.outputs.len() * ch;
         let total = buf[0].len();
         // A piece of `len` samples at `off` of the view, padded to `valid` around its middle
         // with what `buf` holds there (zeros beyond it), separated and trimmed again.
@@ -2772,8 +2825,18 @@ impl Demucs {
                     v
                 })
                 .collect();
-            let y = net.forward(&padded, None)?;
-            Ok(y.into_iter().map(|c| c[delta / 2..delta / 2 + len].to_vec()).collect())
+            let mut y = net.forward(&padded, None)?;
+            let mut piece = Vec::with_capacity(n_out);
+            for &(_, source, _) in &plan.outputs {
+                for c in &mut y[source * ch..(source + 1) * ch] {
+                    piece.push(if delta == 0 {
+                        std::mem::take(c)
+                    } else {
+                        c[delta / 2..delta / 2 + len].to_vec()
+                    });
+                }
+            }
+            Ok(piece)
         };
         if !plan.split {
             let valid = plan
@@ -2831,6 +2894,8 @@ impl Demucs {
 
 /// How one model cuts a track for the given options.
 struct Plan {
+    /// (Index in the result, source channel group in this model, bag weight).
+    outputs: Vec<(usize, usize, f32)>,
     split: bool,
     seg_len: usize,
     stride: usize,
@@ -2863,6 +2928,7 @@ impl Plan {
             bail!("the segment is too short");
         }
         Ok(Self {
+            outputs: Vec::new(),
             split: o.split,
             seg_len,
             stride,
@@ -3272,6 +3338,34 @@ pub(crate) mod tests {
                 .fold(0f32, |m, (x, y)| m.max((x - y).abs()))
         };
         assert!(diff(&base, &b) < 1e-6, "{}", diff(&base, &b));
+        // Request both outputs of just the second network, in reverse order.
+        // The shift passes and progress count should also omit the first one.
+        let names = vec![b.sources[3].clone(), b.sources[1].clone()];
+        for shifts in [0, 2] {
+            let o = SeparateOptions {
+                shifts,
+                ..Default::default()
+            };
+            let mut all = 0;
+            let mut some = 0;
+            let full = two.separate_with(&x, 44100, &o, &mut |done, _| all = done).unwrap();
+            let picked = two
+                .separate_selected_with(&x, 44100, &o, &names, &mut |done, total| {
+                    assert!(done <= total);
+                    assert_eq!(2 * total, all);
+                    some = done;
+                })
+                .unwrap();
+            assert_eq!(some * 2, all);
+            assert_eq!(picked.sources, names);
+            assert_eq!(picked.stems, [full.stems[3].clone(), full.stems[1].clone()]);
+        }
+        for invalid in [vec![], vec!["unknown".into()], vec![names[0].clone(); 2]] {
+            assert!(
+                two.separate_selected_with(&x, 44100, &Default::default(), &invalid, &mut |_, _| panic!())
+                    .is_err()
+            );
+        }
         // Shifts: deterministic, the delays spread over the half second; close to the plain run
         // but not it.
         let mut o = SeparateOptions {

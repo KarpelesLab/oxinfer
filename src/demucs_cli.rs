@@ -110,11 +110,17 @@ pub fn run(args: &[String]) -> Result<()> {
         use std::io::IsTerminal;
         std::io::stderr().is_terminal()
     };
-    let out = dm.separate_with(&channels, rate, &o, &mut |done, total| {
-        if tty {
-            eprint!("\r\x1b[K  segment {done}/{total}");
-        }
-    })?;
+    let out = dm.separate_selected_with(
+        &channels,
+        rate,
+        &o,
+        stems.as_deref().unwrap_or(&info.sources),
+        &mut |done, total| {
+            if tty {
+                eprint!("\r\x1b[K  segment {done}/{total}");
+            }
+        },
+    )?;
     if tty {
         eprint!("\r\x1b[K");
     }
@@ -136,9 +142,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         None => {
             for (name, stem) in out.sources.iter().zip(&out.stems) {
-                if stems.as_ref().is_none_or(|l| l.contains(name)) {
-                    put(name, stem)?;
-                }
+                put(name, stem)?;
             }
         }
     }
