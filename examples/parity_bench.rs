@@ -6,7 +6,11 @@
 //! (other options are `EngineOptions` keys, e.g. `device=cpu`, `lookup=0`, `draft=none`;
 //! `start_over=1` starts each run as a server's request that shares nothing with its session's
 //! does (`Engine::start_over`: the session's buffers kept), not in a new session;
-//! `chain_ab=1` measures decoding with the greedy chain off and on, run by run alternated;
+//! `chain_ab=1` alternates device chains off and on, including at each requested depth.
+//! `temperature=0.7 top_k=40 top_p=0.95 min_p=0 repetition_penalty=1.05 seed=42`
+//! selects sampled decoding, reseeded before each run. Defaults match the engine.
+//! `hash=1` lists the distinct token hashes after each decode timing, as in `dec_ab`.
+//!
 //! `depth=8192,32768` measures decoding of G tokens after a prompt of each length instead;
 //! `pp_depth=16384,65536` measures prompt processing of each N tokens appended after a prompt of
 //! each length instead (llama-bench `-p N -d D`);
@@ -14,7 +18,7 @@
 //! `OXINFER_BENCH_CARD_MB=N` measures on a CUDA card of N MiB, `oxinfer::cuda::set_card`).
 
 use anyhow::{Context, ensure};
-use oxinfer::engine::{Engine, EngineOptions, Family, Flow};
+use oxinfer::engine::{Engine, EngineOptions, Family, Flow, SamplingParams};
 
 /// The CLI's allocator (large buffers on transparent huge pages, Linux), so the tool measures
 /// what the CLI runs.
@@ -49,6 +53,8 @@ fn main() -> anyhow::Result<()> {
     let mut depths: Vec<usize> = Vec::new();
     let mut pp_depths: Vec<usize> = Vec::new();
     let mut chain_ab = false;
+    let mut sampling = SamplingParams::default();
+    let mut hash = false;
     let mut start_over = false;
     let mut text: Option<String> = None;
     for kv in args {
@@ -78,11 +84,28 @@ fn main() -> anyhow::Result<()> {
             }
             "reps" => reps = v.parse()?,
             "chain_ab" => chain_ab = v == "1",
+            "temperature" => sampling.temperature = v.parse()?,
+            "top_k" => sampling.top_k = v.parse()?,
+            "top_p" => sampling.top_p = v.parse()?,
+            "min_p" => sampling.min_p = v.parse()?,
+            "repetition_penalty" => sampling.repetition_penalty = v.parse()?,
+            "seed" => sampling.seed = v.parse()?,
+            "hash" => hash = v == "1",
             "start_over" => start_over = v == "1",
             "text" => text = Some(v.to_string()),
             _ => opts.set(k, v)?,
         }
     }
+    ensure!(
+        sampling.temperature.is_finite() && sampling.temperature >= 0.0,
+        "invalid temperature"
+    );
+    ensure!((0.0..=1.0).contains(&sampling.top_p), "invalid top_p");
+    ensure!((0.0..=1.0).contains(&sampling.min_p), "invalid min_p");
+    ensure!(
+        sampling.repetition_penalty.is_finite() && sampling.repetition_penalty > 0.0,
+        "invalid repetition_penalty"
+    );
     ensure!(reps > 0, "reps must be positive");
     ensure!(pp_depths.is_empty() || !pps.is_empty(), "pp_depth needs pp lengths");
     ensure!(depths.is_empty() || tg > 0, "depth needs tg > 0");
@@ -108,16 +131,25 @@ fn main() -> anyhow::Result<()> {
         ids.push(e.tokenizer().token_to_id("<bos>").context("missing Gemma BOS")?);
     }
     ids.extend(body.iter().copied().cycle().take(longest - ids.len()));
-    let run = |e: &mut Engine, prompt: &[u32], max: usize| -> anyhow::Result<(usize, f64, usize, f64)> {
+    let run = |e: &mut Engine, prompt: &[u32], max: usize| -> anyhow::Result<(usize, f64, usize, f64, u64)> {
         if start_over {
             e.start_over();
         } else {
             e.reset();
         }
         e.config_mut().max_tokens = max;
-        e.complete_ids(prompt, &mut |_| Flow::Continue)?;
+        e.set_sampling(sampling);
+        let reply = e.complete_ids(prompt, &mut |_| Flow::Continue)?;
+        let digest = if hash {
+            reply
+                .tokens
+                .iter()
+                .fold(0xcbf29ce484222325u64, |h, &t| (h ^ t as u64).wrapping_mul(0x100000001b3))
+        } else {
+            0
+        };
         let s = e.stats();
-        Ok((s.prompt_tokens, s.prefill_tok_s(), s.generated_tokens, s.decode_tok_s()))
+        Ok((s.prompt_tokens, s.prefill_tok_s(), s.generated_tokens, s.decode_tok_s(), digest))
     };
     run(&mut e, &ids[..64], 4)?;
     let stat = |mut v: Vec<f64>| {
@@ -157,52 +189,55 @@ fn main() -> anyhow::Result<()> {
         // (A profile covers the measured passes only.)
         oxinfer::gpu::pf_reset();
         for _ in 0..reps {
-            let (t, r, _, _) = run(&mut e, p, 1)?;
+            let (t, r, _, _, _) = run(&mut e, p, 1)?;
             toks = t;
             v.push(r);
         }
         println!("pp{n} ({toks} tok): {}", stat(v));
     }
     // Decoding at depth (llama-bench `-d D -n G`): G tokens after a prompt of D tokens.
-    for &d in &depths {
-        let p = &ids[..d];
-        run(&mut e, p, 2)?;
-        let mut v = Vec::new();
-        let mut g = 0;
-        for _ in 0..reps {
-            let (_, _, n, r) = run(&mut e, p, tg)?;
-            g = n;
-            v.push(r);
+    let modes: &[Option<bool>] = if chain_ab { &[Some(false), Some(true)] } else { &[None] };
+    for d in depths
+        .iter()
+        .copied()
+        .map(Some)
+        .chain((depths.is_empty() && tg > 0).then_some(None))
+    {
+        let p = &ids[..d.unwrap_or(16)];
+        if d.is_some() {
+            run(&mut e, p, 2)?;
         }
-        println!("tg{tg} @ d{d} ({g} tok): {}", stat(v));
-    }
-    if !depths.is_empty() {
-        // (depth runs replace the short-prompt decode)
-    } else if tg > 0 && chain_ab {
-        let p = &ids[..16];
-        let (mut off, mut on) = (Vec::new(), Vec::new());
-        let mut g = 0;
+        let mut rows: Vec<_> = modes.iter().map(|_| (0, Vec::new(), std::collections::BTreeSet::new())).collect();
         for _ in 0..reps {
-            for chain in [false, true] {
-                oxinfer::gpu::set_decode_chain(Some(chain));
-                let (_, _, n, r) = run(&mut e, p, tg)?;
-                g = n;
-                if chain { on.push(r) } else { off.push(r) }
+            for (&mode, (tokens, rates, hashes)) in modes.iter().zip(&mut rows) {
+                if chain_ab {
+                    oxinfer::gpu::set_decode_chain(mode);
+                }
+                let (_, _, n, r, digest) = run(&mut e, p, tg)?;
+                *tokens = n;
+                rates.push(r);
+                if hash {
+                    hashes.insert(format!("{digest:016x}"));
+                }
             }
         }
-        oxinfer::gpu::set_decode_chain(None);
-        println!("tg{tg} ({g} tok) chain off: {}", stat(off));
-        println!("tg{tg} ({g} tok) chain on: {}", stat(on));
-    } else if tg > 0 {
-        let p = &ids[..16];
-        let mut v = Vec::new();
-        let mut g = 0;
-        for _ in 0..reps {
-            let (_, _, n, r) = run(&mut e, p, tg)?;
-            g = n;
-            v.push(r);
+        if chain_ab {
+            oxinfer::gpu::set_decode_chain(None);
         }
-        println!("tg{tg} ({g} tok): {}", stat(v));
+        let depth = d.map_or(String::new(), |v| format!(" @ d{v}"));
+        for (&mode, (tokens, rates, hashes)) in modes.iter().zip(rows) {
+            let suffix = match mode {
+                Some(true) => " chain on",
+                Some(false) => " chain off",
+                None => "",
+            };
+            let digest = if hash {
+                format!(" tokens {}", hashes.into_iter().collect::<Vec<_>>().join(" "))
+            } else {
+                String::new()
+            };
+            println!("tg{tg}{depth} ({tokens} tok){suffix}: {}{digest}", stat(rates));
+        }
     }
     if std::env::var_os("OXINFER_PF_PROFILE").is_some() {
         oxinfer::gpu::pf_report();
