@@ -30,6 +30,7 @@ use super::decode::{
     FastEnc, Fns, MvFmt, MvMode, MvParams, MvWeight, MvkPipe, begin_enc, encode_mv, end_commit, end_timed, mv_short, run_concurrent,
     wait_timed,
 };
+use super::sampling::{CapP, SampPick};
 use super::{GGUF_GPU_TYPES, Id, MetalBackend, MetalWeight, MsgNewBufLen, MsgVoid};
 use crate::generate::Chain;
 use crate::ggml::GgmlType;
@@ -511,6 +512,7 @@ pub(crate) fn shader_src(mma: bool, units: bool) -> String {
             super::MMA_SHADER_SRC
         );
     }
+    s.push_str(super::sampling::SRC);
     match std::env::var_os("OXINFER_INKLING_METAL").and_then(|f| std::fs::read_to_string(f).ok()) {
         Some(src) => s.push_str(&src),
         None => s.push_str(SRC),
@@ -728,39 +730,12 @@ struct MvfP {
     np: u32,
     eps: f32,
 }
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct CapP {
-    v: u32,
-    u: u32,
-    x: u32,
-    out: u32,
-    cap: f32,
-    am: u32,
-    inv_t: f32,
-    seen: u32,
-    pen: f32,
-    _p: [u32; 3],
-}
 /// What the last pass of a chain picks into the token slot `tok` ([`InkMetal::enc_final`]): the
 /// argmax of the capped logits, or with `samp` a choice of the device's sampling.
 #[derive(Clone, Copy)]
 struct Pick {
     tok: usize,
     samp: Option<SampPick>,
-}
-/// A device sampling's pick ([`crate::sampler::DeviceSampling`]): `inv_t` 0 for the argmax (of
-/// penalized logits), else a draw from the uniform in slot `uni`, with the cuts `cut` (top-k,
-/// top-p, min-p: `ink_fsamp`, which sets slot `fl` when the host must choose) or over the
-/// whole vocabulary (`ink_samp`); `pen` the repetition penalty (1: none) over the bit set
-/// [`Bufs::seen`], where the chosen token is marked.
-#[derive(Clone, Copy)]
-struct SampPick {
-    inv_t: f32,
-    uni: usize,
-    fl: usize,
-    cut: Option<(u32, f32, f32)>,
-    pen: f32,
 }
 /// An expert's projection in the address tables (`IXT`).
 #[repr(C)]
@@ -3185,45 +3160,17 @@ impl InkMetal {
             };
             if let Some(pk) = amax {
                 e.barrier();
-                let n = self.unpadded.div_ceil(256) as u32;
-                match samp {
-                    Some(s) if s.inv_t > 0.0 => {
-                        let base = [
-                            n,
-                            b.amp as u32,
-                            pk.tok as u32,
-                            s.uni as u32,
-                            b.capped as u32,
-                            self.unpadded as u32,
-                            s.inv_t.to_bits(),
-                            seen,
-                        ];
-                        e.buf(c.a, 0, 0);
-                        match s.cut {
-                            None => {
-                                e.pipe(self.p.samp);
-                                e.bytes(&base, 1);
-                            }
-                            Some((k, top_p, min_p)) => {
-                                e.pipe(self.p.fsamp);
-                                let mut p = [0u32; 16];
-                                p[..8].copy_from_slice(&base);
-                                p[8] = k;
-                                p[9] = top_p.to_bits();
-                                p[10] = min_p.to_bits();
-                                p[11] = if min_p > 0.0 { -min_p.ln() } else { 0.0f32 }.to_bits();
-                                p[12] = s.fl as u32;
-                                p[13] = crate::inkling::device_sample_cap() as u32;
-                                e.bytes(&p, 1);
-                            }
-                        }
-                    }
-                    _ => {
-                        e.pipe(self.p.amax);
-                        e.buf(c.a, 0, 0);
-                        e.bytes(&[n, b.amp as u32, pk.tok as u32, seen], 1);
-                    }
-                }
+                let sample = samp.unwrap_or_default();
+                e.pipe(if sample.inv_t == 0.0 {
+                    self.p.amax
+                } else if sample.cut.is_some() {
+                    self.p.fsamp
+                } else {
+                    self.p.samp
+                });
+                e.buf(c.a, 0, 0);
+                let params = sample.params(self.unpadded, b.amp, pk.tok, b.capped, seen, crate::inkling::device_sample_cap());
+                e.bytes(&params, 1);
                 e.dispatch((1, 1), 1024);
             }
         }
@@ -5190,17 +5137,7 @@ impl InkMetal {
             return None;
         }
         // The device's sampling, if not the plain argmax.
-        let sp = samp.as_ref().map(|(ds, _)| SampPick {
-            inv_t: if ds.temperature > 0.0 { 1.0 / ds.temperature } else { 0.0 },
-            uni: 0,
-            fl: 0,
-            cut: (ds.temperature > 0.0 && !ds.whole(self.unpadded)).then_some((
-                ds.top_k.min(u32::MAX as usize) as u32,
-                ds.top_p,
-                ds.min_p.max(0.0),
-            )),
-            pen: ds.repetition_penalty,
-        });
+        let sp = samp.as_ref().map(|(ds, _)| SampPick::new(ds, self.unpadded));
         if sp.is_some_and(|s| s.inv_t > 0.0 && (!s.inv_t.is_finite() || self.unpadded.div_ceil(256) > 1024)) {
             return None;
         }
@@ -5232,10 +5169,7 @@ impl InkMetal {
             // SAFETY: no pass of this arena is in flight; the bit set's words are 32 bits.
             let words =
                 unsafe { std::slice::from_raw_parts_mut((self.f.contents(c.a) as *mut u32).add(c.b.seen), self.unpadded.div_ceil(32)) };
-            for (i, w) in words.iter_mut().enumerate() {
-                let d = ds.seen.get(i / 2).copied().unwrap_or(0);
-                *w = (d >> (32 * (i % 2))) as u32;
-            }
+            super::sampling::fill_seen(words, ds);
         }
         let steps = self.plan.len() + 1;
         let parts: Vec<std::ops::Range<usize>> = std::iter::once(0..2.min(steps))
@@ -6039,6 +5973,14 @@ mod samp_tests {
             (
                 "peaked",
                 (0..u).map(|i| normal(&mut s) + if i == 777 { 24.0 } else { 0.0 }).collect(),
+            ),
+            // All the best tokens sit together in the last, partial block.
+            // One maximum per block is only a bound on the cut.
+            (
+                "one block",
+                (0..u)
+                    .map(|i| if i < u / 256 * 256 { -8.0 } else { 18.0 - (u - i) as f32 * 0.03 })
+                    .collect(),
             ),
             ("flat", (0..u).map(|_| normal(&mut s) * 0.3).collect()),
             ("ties", (0..u).map(|i| if i % 4001 == 13 { 10.0 } else { normal(&mut s) }).collect()),

@@ -73,6 +73,8 @@ pub(crate) mod mistral5;
 mod onnx;
 #[path = "metal_prefill.rs"]
 mod prefill;
+#[path = "metal_sampling.rs"]
+mod sampling;
 #[path = "metal_unet.rs"]
 mod unet;
 #[path = "metal_vi.rs"]
