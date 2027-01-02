@@ -244,6 +244,21 @@ You can also enter IDs directly under **Complete raw prompts → Use token IDs**
 Separate them with commas or spaces. For several prompts, choose **One prompt
 per line** and enter up to 32 groups of IDs or 32 lines of text.
 
+### Prompt and reply token IDs
+
+In native **Chat**, open **Sampling and output** and select **Show prompt
+and reply token IDs**. The answer arrives all at once. The browser shows
+total time without an estimated first-token time or decode speed. Each
+tool round has its own prompt and reply. The prompt includes cached tokens
+and placeholders for media. The IDs may reveal system text and reasoning.
+Keep exported files private. The page releases older snapshots as the
+conversation passes two million stored IDs. It always keeps the latest
+complete turn.
+
+Choose a range and select **Decode these IDs** or **Complete these IDs**
+to open Text tools with that model. Review the IDs before submitting.
+Turn off the option to resume streaming.
+
 ### Token probabilities
 
 In **Chat**, open *Sampling and output* and enable *Inspect token probabilities*
@@ -310,7 +325,7 @@ with its original media. After a successful change, **Show original** and
 **Show revision** switch between versions locally, including any later turns
 and tool results. The tab keeps one alternative until you continue the
 conversation or make another change. Your draft stays in the composer.
-Each reply shows the time to the first token and total elapsed time as seen
+Each streamed reply shows the time to the first token and total elapsed time as seen
 by the browser, including network and upload time. **Last reply** counts
 only new prompt tokens toward the prefill rate when the server reports
 cache reuse. It shows a decode rate from the second token onward. A reply

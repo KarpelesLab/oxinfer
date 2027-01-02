@@ -88,6 +88,25 @@ function fmtStage(p) {
   }
 }
 
+// Token IDs are available on complete replies. Normalize the message
+// into the same shape as a streamed reply, keeping IDs out of history.
+async function chatWithIds(api, body, hooks, signal) {
+  hooks.onStage?.('Waiting for the complete reply and token IDs…');
+  const response = await api.post('v1/chat/completions', { ...body, stream: false }, { signal });
+  signal.throwIfAborted();
+  const choice = response.choices?.[0];
+  if (!choice?.message) throw new Error('The model returned no chat message.');
+  const { content, reasoning_content, tool_calls } = choice.message;
+  const prompt = response.prompt_token_ids;
+  const reply = choice.token_ids;
+  if (Array.isArray(prompt) && Array.isArray(reply)) hooks.onIds?.({ prompt, reply });
+  return {
+    content: content || '', reasoning: reasoning_content || '',
+    usage: response.usage, finish: choice.finish_reason, logprobs: choice.logprobs?.content,
+    toolCalls: (tool_calls || []).map(({ id, function: f }) => ({ id, name: f.name, arguments: f.arguments })),
+  };
+}
+
 /// A model of the native backend through /v1/chat/completions. The conversation is kept here and
 /// sent whole each turn; the server reuses its cache for the part it has seen.
 export class HttpChat {
@@ -196,11 +215,17 @@ export class HttpChat {
       for (let round = 0; !this.stopped; round++) {
         content = '';
         reasoning = '';
-        pending = true;
         this.ctl = new AbortController();
-        const r = await this.api.chatStream(
-          this.request(s, previous, turn, round),
-          {
+        const body = this.request(s, previous, turn, round);
+        let r;
+        if (body.return_token_ids) {
+          r = await chatWithIds(this.api, body, hooks, this.ctl.signal);
+          content = r.content;
+          reasoning = r.reasoning;
+          hooks.onText(content, reasoning);
+        } else {
+          pending = true;
+          r = await this.api.chatStream(body, {
             progress: (p) => hooks.onStage?.(fmtStage(p)),
             delta: (d) => {
               if (!firstAt) firstAt = performance.now();
@@ -209,9 +234,8 @@ export class HttpChat {
               tokens++;
               hooks.onText(content, reasoning);
             },
-          },
-          this.ctl.signal,
-        );
+          }, this.ctl.signal);
+        }
         pending = false;
         finish = r.finish;
         // Each tool round can have its own visible assistant message.
@@ -275,7 +299,7 @@ export class HttpChat {
       firstTokenMs: firstAt ? firstAt - t0 : null,
       elapsedMs: t2 - t0,
       committed: turn.length > 1,
-      prefill: fresh / Math.max(1e-3, (t1 - t0) / 1e3),
+      prefill: firstAt ? fresh / Math.max(1e-3, (t1 - t0) / 1e3) : 0,
       tokens: generated,
       // The first token already arrived at t1. A one-token reply has
       // no inter-token interval from which to estimate the decode rate.

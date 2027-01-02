@@ -7,7 +7,7 @@ import { mediaUrl, releaseUrl } from '../lib/files.js';
 // chat session (lib/chat.js): the wasm engine of this tab or a model of the native backend. The
 // model section of the side column comes from the parent (slot "model"), and more sections can
 // follow (slot "after").
-import { computed, inject, markRaw, nextTick, onBeforeUnmount, onDeactivated, ref, shallowRef, watch } from 'vue';
+import { computed, defineAsyncComponent, inject, markRaw, nextTick, onBeforeUnmount, onDeactivated, ref, shallowRef, watch } from 'vue';
 import { modelsOf, store } from '../lib/native.js';
 import DraftInsert from './DraftInsert.vue';
 import TextActions from './TextActions.vue';
@@ -40,6 +40,7 @@ const props = defineProps({
 });
 const emit = defineEmits(['busy', 'error', 'reset-system', 'tools']);
 const openText = inject('openText');
+const ChatTokenIds = defineAsyncComponent(() => import('./ChatTokenIds.vue'));
 const compare = computed(() => props.native && modelsOf('chat').length > 1);
 
 const messages = ref([]); // { role: 'user' | 'model' | 'tool', text, thinking, media, name, args, result, running }
@@ -73,6 +74,7 @@ const budget = ref(50);
 const history = ref('');
 const sampling = ref({});
 const inspect = ref(false);
+const returnIds = ref(false);
 const topLogprobs = ref(3);
 const stops = ref('');
 const format = ref('');
@@ -156,6 +158,7 @@ watch(
     detail.value = false;
     imageTokens.value = '';
     toolChoice.value = '';
+    returnIds.value = false;
     caption.value = false;
     attachmentError.value = '';
     dragDepth.value = 0;
@@ -218,6 +221,7 @@ function nativeOptions(media, captioning) {
       thinking_budget: thinkingOn.value && budget !== '' ? budget : undefined,
     };
   }
+  if (returnIds.value) options.return_token_ids = true;
   if (inspect.value) {
     if (!Number.isInteger(topLogprobs.value) || topLogprobs.value < 0 || topLogprobs.value > 20) {
       throw new Error('Choose a whole number of top candidates from 0 to 20.');
@@ -288,6 +292,22 @@ async function send() {
   await submit(draft.value.trim());
 }
 
+// Repeated prompt snapshots grow quadratically with the number of
+// turns. Keep the most recent complete turn and up to 2M IDs in total.
+function attachIds(reply, rounds) {
+  reply.rounds = markRaw(rounds);
+  let remaining = 2 * 1024 * 1024;
+  for (let i = messages.value.length - 1; i >= 0; --i) {
+    const m = messages.value[i];
+    if (!m.rounds?.length) continue;
+    for (const r of m.rounds) remaining -= r.prompt.length + r.reply.length;
+    if (remaining < 0 && m !== reply) {
+      delete m.rounds;
+      m.idsReleased = true;
+    }
+  }
+}
+
 async function submit(text, index = null) {
   const session = props.session;
   const original = index == null ? null : messages.value[index];
@@ -323,6 +343,7 @@ async function submit(text, index = null) {
   let reply = messages.value[messages.value.length - 1];
   await scrollDown();
   if (!current()) return;
+  const rounds = [];
   let n = 0;
   try {
     const st = await session.send(
@@ -338,6 +359,9 @@ async function submit(text, index = null) {
         },
         onStage(s) {
           if (current()) stage.value = s;
+        },
+        onIds(ids) {
+          if (current()) rounds.push(ids);
         },
         onLogprobs(entries) {
           if (current()) reply.logprobs = markRaw(entries);
@@ -376,12 +400,14 @@ async function submit(text, index = null) {
         } else releaseMedia(replacing.slice(1));
         replacing = null;
       }
+      if (options?.return_token_ids && !st.stopped) attachIds(reply, rounds);
       stats.value = st;
       reply.stats = st;
     }
     const cache = st.cachedTokens == null ? '' : ` (${st.cachedTokens} cached)`;
     const speed = st.decode ? ` at ${st.decode.toFixed(1)} tok/s` : '';
-    props.log(`[prefill ${st.promptTokens} tok${cache} at ${st.prefill.toFixed(1)} tok/s | decode ${st.tokens} tok${speed}]`);
+    const prefill = st.prefill ? ` at ${st.prefill.toFixed(1)} tok/s` : '';
+    props.log(`[prefill ${st.promptTokens} tok${cache}${prefill} | decode ${st.tokens} tok${speed}]`);
     if (props.auto) props.log(`[output] ${reply.text.replace(/\n/g, '\\n')}`);
   } catch (e) {
     if (!current()) return;
@@ -606,6 +632,8 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         <label class="inline">Seed <input v-model="sampling.seed" class="num" type="number" placeholder="random" /></label>
         <label class="block">Stop sequences, one per line<textarea v-model="stops" class="field" rows="2"></textarea></label>
         <template v-if="fullSampling">
+          <label class="inline"><input v-model="returnIds" type="checkbox" /> Show prompt and reply token IDs</label>
+          <p v-if="returnIds" class="hint">Wait for the complete reply. This turns off streaming and includes the full prompt, even cached tokens, in each response.</p>
           <label class="inline"><input v-model="inspect" type="checkbox" /> Inspect token probabilities</label>
           <template v-if="inspect">
             <label class="inline">Top candidates per token <input v-model="topLogprobs" class="num" type="number" min="0" max="20" /></label>
@@ -698,6 +726,8 @@ defineExpose({ newConversation, send, draft, messages, useTools });
               </p>
               <p v-if="m.stats?.hostFallback" class="fallback">Part of this reply ran on the CPU because device memory was short. {{ m.stats.hostFallback }}</p>
               <TokenProbabilities v-if="m.logprobs" :scores="m.logprobs" />
+              <ChatTokenIds v-if="m.rounds" :rounds="m.rounds" :model="modelName" />
+              <p v-else-if="m.idsReleased" class="hint">Older token IDs were released to save memory.</p>
             </template>
           </article>
         </template>

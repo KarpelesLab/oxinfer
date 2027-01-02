@@ -268,6 +268,14 @@ provide('openText', (target, text) => {
   setMode(target);
   openingText.value = { target, text };
 });
+// A chat's token IDs belong to its model's vocabulary. Transfer a
+// selection only on request, in memory, without sending it to the API.
+provide('openIds', (model, action, text) => {
+  if (!text || !modelsOf('language').some(m => m.id === model)) return;
+  store.chosen.language = model;
+  setMode('text');
+  openingText.value = { target: 'text', action, text };
+});
 function openFile({ route, file, mask }) {
   if (store.running[route.kind]) return;
   if (route.kind === 'chat' && chatModel.value && chatModel.value !== route.model.id &&

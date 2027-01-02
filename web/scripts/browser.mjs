@@ -274,6 +274,24 @@ for (const stop of [true, false]) {
   restore();
   assert.deepEqual(http.messages, history);
 }
+// A non-streaming request has no partial message to retain on cancel.
+{
+  const chat = new HttpChat({
+    async post(_, body, { signal }) {
+      assert.equal(body.return_token_ids, true);
+      assert.equal(body.stream, false);
+      chat.stop();
+      signal.throwIfAborted();
+    },
+  }, 'm');
+  chat.messages = [{ role: 'user', content: 'first' }, { role: 'assistant', content: 'done' }];
+  const st = await chat.send('retry', { from: 0, options: { return_token_ids: true } }, {});
+  assert.equal(st.stopped, true);
+  assert.equal(st.committed, false);
+  assert.equal(chat.messages[1].content, 'done');
+  assert.equal(st.firstTokenMs, null);
+  assert.equal(st.decode, 0);
+}
 for (const cached of [null, 0, 9, 10, 11, -1, '4']) {
   const chat = new HttpChat({
     async chatStream(_, hooks) {

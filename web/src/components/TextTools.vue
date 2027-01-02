@@ -1,6 +1,6 @@
 <script setup>
 import SettingsPanel from './SettingsPanel.vue';
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
+import { computed, inject, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { store } from '../lib/native.js';
 import ModelPicker from './ModelPicker.vue';
 import TokenList from './TokenList.vue';
@@ -66,6 +66,12 @@ function selectIds(target, selection) {
     idSuffix.value = '';
   }
   action.value = target;
+}
+
+const incoming = inject('openingText', null);
+if (incoming?.value?.target === 'text') {
+  selectIds(incoming.value.action, incoming.value.text);
+  incoming.value = null;
 }
 
 function request() {

@@ -1,7 +1,7 @@
 <script setup>
 // Keep the table bounded. Tokenize can return over a million IDs, and
 // constructing the full text representation is only useful on demand.
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { saveBlob } from '../lib/native.js';
 import { writeClipboard } from '../lib/clipboard.js';
 
@@ -16,6 +16,12 @@ const valid = computed(() => Number.isInteger(first.value) && Number.isInteger(l
 const size = 24;
 const offset = ref(0);
 const rows = computed(() => props.data.tokens.slice(offset.value, offset.value + size));
+watch(() => props.data, () => {
+  first.value = 1;
+  last.value = count.value;
+  offset.value = 0;
+  copied.value = '';
+});
 
 function chosen() {
   return props.data.tokens.slice(first.value - 1, last.value).join(', ');
@@ -54,7 +60,7 @@ function save() {
       <button type="button" class="link" :disabled="!valid" @click="copy">Copy IDs</button>
       <span v-if="copied" class="hint" role="status">{{ copied }}</span>
     </div>
-    <p class="hint">The server returns vocabulary spellings. A character can span several tokens. Decode the IDs together to recover the text.</p>
+    <p v-if="data.token_strs" class="hint">The server returns vocabulary spellings. A character can span several tokens. Decode the IDs together to recover the text.</p>
     <div v-if="count > size" class="row-actions wrap">
       <button type="button" class="link" :disabled="!offset" @click="offset -= size">Previous</button>
       <span>{{ offset + 1 }}–{{ offset + rows.length }} of {{ count }}</span>
@@ -62,12 +68,12 @@ function save() {
       <button type="button" class="link" :disabled="!valid" @click="offset = first - 1 - (first - 1) % size">Go to selection</button>
     </div>
     <table>
-      <thead><tr><th>#</th><th>Token ID</th><th>Vocabulary spelling</th></tr></thead>
+      <thead><tr><th>#</th><th>Token ID</th><th v-if="data.token_strs">Vocabulary spelling</th></tr></thead>
       <tbody>
         <tr v-for="(id, i) in rows" :key="i" :class="{ outside: valid && (offset + i + 1 < first || offset + i + 1 > last) }">
           <th scope="row">{{ offset + i + 1 }}</th>
           <td>{{ id }}</td>
-          <td class="mono">{{ JSON.stringify(data.token_strs?.[offset + i]) }}</td>
+          <td v-if="data.token_strs" class="mono">{{ JSON.stringify(data.token_strs[offset + i]) }}</td>
         </tr>
       </tbody>
     </table>
