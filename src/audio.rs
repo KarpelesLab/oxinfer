@@ -171,40 +171,95 @@ pub fn resample_kaiser(x: &[f32], from: usize, to: usize, lowpass_filter_width: 
     let taps = 2 * width + orig;
     let i0b = bessel_i0(beta);
     let scale = base / orig as f64;
-    // kernels[j][i], for output phase j.
-    let kernels: Vec<f32> = (0..new)
-        .flat_map(|j| {
-            (0..taps).map(move |i| {
-                let idx = (i as f64 - width as f64) / orig as f64;
-                let t = ((-(j as f64) / new as f64 + idx) * base).clamp(-lw, lw);
-                let w = bessel_i0(beta * (1.0 - (t / lw) * (t / lw)).max(0.0).sqrt()) / i0b;
-                let t = t * std::f64::consts::PI;
-                let k = if t == 0.0 { 1.0 } else { t.sin() / t };
-                (k * w * scale) as f32
-            })
-        })
-        .collect();
-    let len = x.len();
-    let m_out = len / orig + 1;
-    let target = (new * len).div_ceil(orig);
-    let at = |p: usize| -> f32 {
-        // Position in the padded input (`width` zeros before).
-        if p >= width && p - width < len { x[p - width] } else { 0.0 }
+    let target = (new as u128 * x.len() as u128).div_ceil(orig as u128) as usize;
+    let weight = |j: usize, i: usize| {
+        let idx = (i as f64 - width as f64) / orig as f64;
+        let t = ((-(j as f64) / new as f64 + idx) * base).clamp(-lw, lw);
+        let w = bessel_i0(beta * (1.0 - (t / lw) * (t / lw)).max(0.0).sqrt()) / i0b;
+        let t = t * std::f64::consts::PI;
+        let k = if t == 0.0 { 1.0 } else { t.sin() / t };
+        (k * w * scale) as f32
     };
-    let mut y = vec![0f32; m_out * new];
-    for_chunks(&mut y, new, m_out > 64, |m, row| {
-        for (j, o) in row.iter_mut().enumerate() {
-            let k = &kernels[j * taps..(j + 1) * taps];
-            let base = m * orig;
-            let mut acc = 0f32;
-            for (i, &kv) in k.iter().enumerate() {
-                acc += kv * at(base + i);
+
+    // Transpose the filters so one input sample updates 16 consecutive
+    // outputs, in tap order. Repeat short periods to fill the vector.
+    let repeat = KAISER_LANES.div_ceil(new);
+    let period = new * repeat;
+    let advance = orig * repeat;
+    let phases = period.min(target);
+    let mut y = vec![0f32; target];
+    // A 44117 Hz input used to make a table of more than 1.9 billion
+    // coefficients at 44.1 kHz. Take only the common window of the live
+    // taps of a group (sinc at ±lw is zero), and stripe long periods.
+    let center = |p: usize| (p as u128 * orig as u128 / new as u128) as usize;
+    let window = 2 * width + 1;
+    let max_taps = window + center(KAISER_LANES) + 1;
+    let stripe = ((2 << 20) / max_taps).max(KAISER_LANES) / KAISER_LANES * KAISER_LANES;
+    let block = 2048usize.div_ceil(period) * period;
+    for offset in (0..phases).step_by(stripe) {
+        let stop = phases.min(offset + stripe);
+        let mut bank = Vec::with_capacity((stop - offset).div_ceil(KAISER_LANES));
+        for j in (offset..stop).step_by(KAISER_LANES) {
+            let end = (j + KAISER_LANES).min(stop);
+            let first = center(j);
+            let last = center(end - 1) + window;
+            let mut rows = vec![[0f32; KAISER_LANES]; last - first];
+            for p in j..end {
+                let start = p / new * orig;
+                let lo = first.max(start);
+                let hi = last.min(start + taps);
+                for (i, row) in rows[lo - first..hi - first].iter_mut().enumerate() {
+                    row[p - j] = weight(p % new, i + lo - start);
+                }
             }
-            *o = acc;
+            bank.push(KaiserGroup { first, rows });
         }
-    });
-    y.truncate(target);
+        for_chunks(&mut y, block, target > block, |b, chunk| {
+            kaiser_block(chunk, x, &bank, b * (block / period), period, advance, offset, width)
+        });
+    }
     y
+}
+
+const KAISER_LANES: usize = 16;
+struct KaiserGroup {
+    first: usize,
+    rows: Vec<[f32; KAISER_LANES]>,
+}
+
+wide_fn!(
+    fn kaiser_block(out: &mut [f32], x: &[f32], bank: &[KaiserGroup], m0: usize,
+        period: usize, advance: usize, offset: usize, width: usize) = kaiser_block_body
+);
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn kaiser_block_body(
+    out: &mut [f32],
+    x: &[f32],
+    bank: &[KaiserGroup],
+    m0: usize,
+    period: usize,
+    advance: usize,
+    offset: usize,
+    width: usize,
+) {
+    for (m, values) in out.chunks_mut(period).enumerate() {
+        let Some(values) = values.get_mut(offset..) else { break };
+        let base = (m0 + m) * advance;
+        for (o, k) in values.chunks_mut(KAISER_LANES).zip(bank) {
+            let at = base + k.first;
+            let skip = width.saturating_sub(at).min(k.rows.len());
+            let start = at.saturating_sub(width).min(x.len());
+            let mut sums = [0f32; KAISER_LANES];
+            for (&v, weights) in x[start..].iter().zip(&k.rows[skip..]) {
+                for l in 0..KAISER_LANES {
+                    sums[l] += v * weights[l];
+                }
+            }
+            o.copy_from_slice(&sums[..o.len()]);
+        }
+    }
 }
 
 /// Number of mel frames the extractor produces for `n` samples.
@@ -796,6 +851,102 @@ mod resample_tests {
                 let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                 assert!(worst <= 2e-7, "{from} -> {to}, {n} samples: off by {worst:e}");
             }
+        }
+    }
+
+    // The original dense, tap-by-tap form of torchaudio's Kaiser kernel.
+    // Keep the full period here to check lane order, boundaries and tails.
+    fn dense_kaiser(x: &[f32], orig: usize, new: usize, lowpass: usize, rolloff: f64, beta: f64) -> Vec<f32> {
+        let base = orig.min(new) as f64 * rolloff;
+        let lw = lowpass as f64;
+        let width = (lw * orig as f64 / base).ceil() as usize;
+        let taps = 2 * width + orig;
+        let mut y = Vec::new();
+        let n = (x.len() * new).div_ceil(orig);
+        let i0b = bessel_i0(beta);
+        for j in 0..new.min(n) {
+            let kernel: Vec<_> = (0..taps)
+                .map(|i| {
+                    let idx = (i as f64 - width as f64) / orig as f64;
+                    let t = ((-(j as f64) / new as f64 + idx) * base).clamp(-lw, lw);
+                    let w = bessel_i0(beta * (1.0 - (t / lw) * (t / lw)).max(0.0).sqrt()) / i0b;
+                    let t = t * std::f64::consts::PI;
+                    let k = if t == 0.0 { 1.0 } else { t.sin() / t };
+                    (k * w * (base / orig as f64)) as f32
+                })
+                .collect();
+            y.push(kernel);
+        }
+        (0..n)
+            .map(|i| {
+                let at = (i / new) * orig;
+                let mut sum = 0.;
+                for (k, &v) in y[i % new].iter().enumerate() {
+                    let idx = at + k;
+                    if idx >= width && idx - width < x.len() {
+                        sum += v * x[idx - width];
+                    }
+                }
+                sum
+            })
+            .collect()
+    }
+
+    #[test]
+    fn kaiser_matches_dense_taps_and_partial_vectors() {
+        for (orig, new) in [
+            (1, 2),
+            (1, 3),
+            (2, 1),
+            (3, 2),
+            (6, 7),
+            (23, 13),
+            (19, 16),
+            (18, 17),
+            (160, 147),
+            (147, 160),
+            (441, 160),
+        ] {
+            for (n, lowpass, rolloff, beta) in [
+                (1, 64, 0.947_593_716_739_959_6, 14.769_656_459_379_492),
+                (31, 12, 0.94, 8.),
+                (5153, 32, 0.88, 11.),
+            ] {
+                let x = noise(n, 7);
+                let got = resample_kaiser(&x, orig * 100, new * 100, lowpass, rolloff, beta);
+                let want = dense_kaiser(&x, orig, new, lowpass, rolloff, beta);
+                assert_eq!(got.len(), want.len());
+                let max = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(max <= 1e-7, "{orig} -> {new}, {n}, max {max:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn kaiser_unusual_rates_stripe_the_table() {
+        // Large relatively prime rates. Compare with an impulse in every
+        // stripe, including the end of the first period and a short tail.
+        let (orig, new) = (44_117, 44_100);
+        let mut x = vec![0.; orig + 420];
+        let positions = [0, 10123, 21012, 33001, orig + 1];
+        for &p in &positions {
+            x[p] = 1.0;
+        }
+        let y = resample_kaiser(&x, orig, new, 32, 0.94, 8.);
+        assert_eq!(y.len(), (x.len() * new).div_ceil(orig));
+        for (j, &sample) in y.iter().enumerate() {
+            let at = j as f64 * orig as f64 / new as f64;
+            let mut want = 0.0;
+            for &p in &positions {
+                let t = (p as f64 - at) * (0.94 * new as f64 / orig as f64);
+                if t.abs() >= 32.0 {
+                    continue;
+                }
+                let w = bessel_i0(8. * (1. - (t / 32.).powi(2)).sqrt()) / bessel_i0(8.);
+                let v = t * std::f64::consts::PI;
+                want += w * (if v == 0. { 1. } else { v.sin() / v }) * 0.94 * new as f64 / orig as f64;
+            }
+            assert!((sample as f64 - want).abs() < 1e-6, "{j}: {sample} vs. {want}");
         }
     }
 
