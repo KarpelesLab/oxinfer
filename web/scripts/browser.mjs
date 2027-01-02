@@ -238,6 +238,12 @@ for (const stop of [true, false]) {
     assert.equal(next, stop ? 0 : 1);
   }
   assert.deepEqual(http.messages[1].tool_calls.map((c) => c.id), http.messages.filter((m) => m.role === 'tool').map((m) => m.tool_call_id));
+  const restore = http.captureHistory();
+  const history = structuredClone(http.messages);
+  await http.send('replace the tool call', { from: 0 }, {});
+  assert.equal(http.checkpoint(), 2);
+  restore();
+  assert.deepEqual(http.messages, history);
 }
 // The panorama adapter is part of the registered model, never a request
 // field. Only text and perspective photo inputs set the output dimensions.

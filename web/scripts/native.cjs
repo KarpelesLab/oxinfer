@@ -298,14 +298,28 @@ async function smoke(page, url) {
   await button('Stop').waitFor({ state: 'hidden' });
   assert.equal(requests['/v1/chat/completions'].response_format.type, 'json_schema');
 
-  // Transfer only editable text, even across a lazy view. A transfer must
-  // neither send a prompt nor overwrite a draft without an explicit choice.
   const original = requests['/v1/chat/completions'];
   assert.deepEqual(original, { ...countBody, max_tokens: 272, stream: true, stream_options: { include_usage: true, progress: true } });
   await label('Message').fill('Test context');
   await button('Count tokens').click();
   await page.getByText('128 prompt tokens of 400').waitFor();
   assert.equal(requests['/v1/tokenize'].messages.at(-2).content, 'Answer.');
+  await button('Edit').click();
+  await label('Edit message').fill('Try another class.');
+  await button('Send edit').click();
+  await button('Show original').waitFor();
+  const revised = requests['/v1/chat/completions'];
+  assert.equal(revised.messages.at(-1).content, 'Try another class.');
+  await button('Count tokens').click();
+  await page.getByText('128 prompt tokens of 400').waitFor();
+  assert.equal(requests['/v1/tokenize'].messages.at(-3).content, 'Try another class.');
+  await button('Show original').click();
+  assert.equal(await page.locator('.context-count').count(), 0);
+  await button('Count tokens').click();
+  await page.getByText('128 prompt tokens of 400').waitFor();
+  assert.equal(requests['/v1/tokenize'].messages.at(-3).content, 'Classify.');
+
+  // A transfer to a lazy view must not send a prompt or overwrite a draft.
   await label('Message').fill('Keep this');
   assert.equal(await page.locator('.context-count').count(), 0);
   await button('Use in speech').click();
@@ -336,7 +350,7 @@ async function smoke(page, url) {
   await button('Replace draft').click();
   assert.equal(await label('Text to say').inputValue(), 'Text on the sign');
   assert.equal(requests['/v1/audio/speech'], undefined);
-  assert.equal(requests['/v1/chat/completions'], original);
+  assert.equal(requests['/v1/chat/completions'], revised);
   assert.ok(!page.url().includes('sign'));
   await link('Chat').click();
   await label('Message').fill('');

@@ -147,6 +147,14 @@ export class HttpChat {
     return this.messages.length;
   }
 
+  // send() builds each new history on a slice. Keep the old array so
+  // restoring a revision also restores tool calls and hidden reasoning,
+  // without cloning inline media or replaying a request.
+  captureHistory() {
+    const messages = this.messages;
+    return () => { this.messages = messages; };
+  }
+
   async send(text, s, hooks) {
     const start = s.from ?? this.messages.length;
     if (!Number.isInteger(start) || start < 0 || start > this.messages.length) throw new Error('That turn is no longer available.');

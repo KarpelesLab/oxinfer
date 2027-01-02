@@ -6,7 +6,7 @@ import { mediaUrl, releaseUrl } from '../lib/files.js';
 // chat session (lib/chat.js): the wasm engine of this tab or a model of the native backend. The
 // model section of the side column comes from the parent (slot "model"), and more sections can
 // follow (slot "after").
-import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, shallowRef, watch } from 'vue';
 import DraftInsert from './DraftInsert.vue';
 import TextActions from './TextActions.vue';
 import Reply from './Reply.vue';
@@ -43,6 +43,7 @@ const edit = ref(null);
 const lastUser = computed(() => messages.value.findLastIndex(m => m.role === 'user'));
 const follow = ref(true);
 let replacing = null;
+const alternative = shallowRef(null);
 function editTurn(index) {
   edit.value = { index, text: messages.value[index].text };
   nextTick(() => transcript.value?.querySelector('.edit-turn textarea')?.focus());
@@ -283,6 +284,7 @@ async function submit(text, index = null) {
     return;
   }
   const current = () => !disposed && props.session === session;
+  const restore = original && session.captureHistory();
   if (original) {
     replacing = messages.value.splice(index);
     edit.value = null;
@@ -339,12 +341,15 @@ async function submit(text, index = null) {
     if (!current()) return;
     if (original && !st.committed) restoreOriginal(index);
     else {
-      stats.value = st;
-      reply.stats = st;
+      if (st.committed) discardAlternative();
       if (replacing) {
-        releaseMedia(replacing.slice(1));
+        if (replacing.some(m => m.stats?.committed)) {
+          alternative.value = { index, turns: replacing, stats: stats.value, restore, original: true };
+        } else releaseMedia(replacing.slice(1));
         replacing = null;
       }
+      stats.value = st;
+      reply.stats = st;
     }
     props.log(`[prefill ${st.promptTokens} tok at ${st.prefill.toFixed(1)} tok/s | decode ${st.tokens} tok at ${st.decode.toFixed(1)} tok/s]`);
     if (props.auto) props.log(`[output] ${reply.text.replace(/\n/g, '\\n')}`);
@@ -364,6 +369,28 @@ async function submit(text, index = null) {
 function restoreOriginal(index) {
   messages.value = [...messages.value.slice(0, index), ...replacing];
   replacing = null;
+}
+
+function switchVersion() {
+  const other = alternative.value;
+  if (!other || generating.value || edit.value || !props.session) return;
+  resetCount();
+  const { index } = other;
+  alternative.value = {
+    index, turns: messages.value.slice(index), stats: stats.value,
+    restore: props.session.captureHistory(), original: !other.original,
+  };
+  other.restore();
+  messages.value = [...messages.value.slice(0, index), ...other.turns];
+  stats.value = other.stats;
+  error.value = '';
+  jumpToEnd();
+}
+
+function discardAlternative() {
+  // Both versions share the first user message's attachment URLs.
+  if (alternative.value) releaseMedia(alternative.value.turns.slice(1));
+  alternative.value = null;
 }
 
 function stop() {
@@ -391,6 +418,7 @@ function releaseMedia(list) {
 }
 
 function releaseMessages() {
+  discardAlternative();
   releaseMedia(messages.value);
   if (replacing) releaseMedia(replacing.slice(1));
   replacing = null;
@@ -586,7 +614,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
               </div>
               <form v-if="edit?.index === i" class="edit-turn" @submit.prevent="submit(edit.text.trim(), i)">
                 <textarea v-model="edit.text" class="field" rows="4" aria-label="Edit message" @keydown.esc.prevent="edit = null"></textarea>
-                <p class="hint">Sending this edit replaces the reply and any later turns.</p>
+                <p class="hint">Sending replaces the reply and later turns. You can switch back until you continue.</p>
                 <div class="actions">
                   <button class="primary" type="submit" :disabled="!edit.text.trim() && !m.media?.length">Send edit</button>
                   <button class="quiet" type="button" @click="edit = null">Cancel edit</button>
@@ -612,6 +640,10 @@ defineExpose({ newConversation, send, draft, messages, useTools });
             </template>
           </article>
         </template>
+        <div v-if="alternative && !generating && !edit" class="versions">
+          <button type="button" class="link" @click="switchVersion">{{ alternative.original ? 'Show original' : 'Show revision' }}</button>
+          <span>Continuing keeps only the version you see.</span>
+        </div>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
       </div>
 
@@ -678,6 +710,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
 .turn-header, .metrics { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .8rem; }
 .turn-header { margin-bottom: .35rem; font-size: .82rem; }
 .turn-header .who { margin-right: auto; overflow-wrap: anywhere; }
+.versions { display: flex; align-items: baseline; flex-wrap: wrap; gap: .25rem .8rem; color: var(--muted); font-size: .9rem; }
 .metrics { margin: .6rem 0 0; color: var(--muted); font-size: .82rem; font-variant-numeric: tabular-nums; }
 .composer { position: relative; }
 .context-count { display: flex; flex-wrap: wrap; align-items: center; gap: 0.2rem 0.8rem; font-size: 0.88rem; }

@@ -153,8 +153,11 @@ length and, when the context limit is known, the remaining reply budget.
 You can apply that limit before sending. Editing the draft clears the count.
 
 Use **Retry** to rerun the latest prompt or **Edit** to resend an earlier message
-with its original media. A successful edit replaces subsequent turns. An unsent
-draft stays in the composer. Each reply shows the time to the first token and
+with its original media. After a successful change, **Show original** and
+**Show revision** switch between versions locally, including any later turns
+and tool results. The tab keeps one alternative until you continue the
+conversation or make another change. Your draft stays in the composer.
+Each reply shows the time to the first token and
 total elapsed time as seen by the browser, including network and upload time.
 On narrow screens, tap the model name to see settings, or **Hardware and models**
 to check disk space, accelerators and loaded models.
