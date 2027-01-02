@@ -1,26 +1,8 @@
 //! Demucs accepts a recording, never an input path or a model unlisted
 //! by the registry. Keep large WAVs out of JSON on a local file request.
-use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Arc, Fields, Kind, Loaded, Output, Part, Value, json};
+use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Arc, Fields, Kind, Loaded, Output, Value, json};
 use crate::demucs::{self, ClipMode, SeparateOptions};
 use crate::server::{activity, files};
-
-fn audio(file: &Part<'_>) -> ApiResult<(Vec<Vec<f32>>, u32)> {
-    match crate::tts::read_wav_channels(&file.data) {
-        Ok(a) => Ok(a),
-        #[cfg(feature = "media")]
-        Err(_) => {
-            let ext = super::extension(&file.data, file.content_type.as_deref(), file.filename.as_deref());
-            let mut temp = super::TempFiles::default();
-            let path = temp.write(&file.data, &ext)?;
-            crate::media::Media::new()
-                .decode_audio(&path)
-                .and_then(|a| a.to_channels())
-                .map_err(|e| ApiError::bad(format!("decode audio: {e:#}")).param("file"))
-        }
-        #[cfg(not(feature = "media"))]
-        Err(e) => Err(ApiError::bad(format!("expected WAV audio: {e:#}")).param("file")),
-    }
-}
 
 fn selected(f: &Fields<'_>) -> ApiResult<Option<Vec<String>>> {
     let Some(s) = f.get("stems") else { return Ok(None) };
@@ -73,7 +55,7 @@ pub(in crate::server) fn run(api: &Arc<Api>, inference: &mut files::Inference<'_
     };
     let clip = ClipMode::parse(f.get("clip_mode").unwrap_or("rescale")).map_err(|e| ApiError::bad(format!("{e:#}")).param("clip_mode"))?;
     api.models.check(model, Kind::Separation)?;
-    let (audio, rate) = audio(file)?;
+    let (audio, rate) = super::audio(file)?;
     let frames = audio.first().map_or(0, Vec::len);
     if !(4000..=384000).contains(&rate) || frames == 0 || audio.iter().flatten().any(|s| !s.is_finite()) {
         return Err(ApiError::bad("expected nonempty audio with finite samples at 4–384 kHz").param("file"));

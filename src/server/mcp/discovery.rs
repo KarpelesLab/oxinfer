@@ -381,6 +381,7 @@ fn actions(kind: Option<&str>, caps: &[advisor::Cap], world: Option<&str>, fermi
         Some("speech") if can(SpeechToSpeech) => json!(["oxinfer_chat"]),
         Some("speech") => json!(["oxinfer_speech"]),
         Some("isolation") => json!(["oxinfer_isolate_audio"]),
+        Some("vad") => json!(["oxinfer_detect_speech"]),
         Some("separation") => json!(["oxinfer_separate_audio"]),
         Some("depth") if cfg!(feature = "media") => json!(["oxinfer_depth", "oxinfer_world"]),
         Some("depth") => json!(["oxinfer_depth"]),

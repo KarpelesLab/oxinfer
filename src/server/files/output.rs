@@ -60,6 +60,18 @@ impl Batch {
         self.save_as(bytes, "audio/wav", "wav")
     }
 
+    /// Keep probability traces out of the bounded background job result.
+    pub(in crate::server) fn probabilities(&mut self, v: &mut Value) -> ApiResult<()> {
+        if let Some(values) = v.get("probabilities") {
+            let bytes = serde_json::to_vec(values).map_err(|_| malformed())?;
+            if bytes.len() > 128 * 1024 {
+                v.as_object_mut().unwrap().remove("probabilities");
+                v["probabilities_file"] = self.save_as(bytes, "application/json", "json")?;
+            }
+        }
+        Ok(())
+    }
+
     fn save(&mut self, bytes: Vec<u8>, mime: &str) -> ApiResult<Value> {
         if bytes.is_empty() {
             return Err(malformed());
@@ -113,6 +125,14 @@ impl Batch {
 
     fn transform(&mut self, path: &str, v: &mut Value) -> ApiResult<()> {
         match path {
+            "/v1/audio/segments" => {
+                if let Some(items) = v.get_mut("segments").and_then(Value::as_array_mut) {
+                    for item in items {
+                        self.replace(item, "b64_json", "audio/wav", true)?;
+                    }
+                }
+                self.probabilities(v)?;
+            }
             "/v1/images/generations" | "/v1/images/edits" | "/v1/audio/speech" | "/v1/audio/separations" | "/v1/embeddings" => {
                 if let Some(items) = v.get_mut("data").and_then(Value::as_array_mut) {
                     for item in items {
@@ -337,6 +357,7 @@ impl Batch {
                     | "/v1/videos/depth"
                     | "/v1/audio/isolations"
                     | "/v1/audio/separations"
+                    | "/v1/audio/segments"
                     | "/v1/embeddings"
             );
         let out = match out {

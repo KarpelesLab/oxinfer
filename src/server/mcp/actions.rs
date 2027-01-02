@@ -52,6 +52,7 @@ pub(super) fn tools(has_files: bool, profiles: bool) -> Vec<Value> {
                     | "edit_image"
                     | "speech"
                     | "isolate_audio"
+                    | "detect_speech"
                     | "separate_audio"
                     | "segment"
                     | "depth"
@@ -267,6 +268,26 @@ pub(super) fn tools(has_files: bool, profiles: bool) -> Vec<Value> {
         &["input"],
     );
     inference(
+        "detect_speech",
+        "Find speech in up to one hour of audio with GigaAM VAD. Returns start and end times in seconds. Choose chunks to pad, merge and split for transcription. With clips and file_mode=reference pass a segment's file_id directly to oxinfer_transcribe as file. Page through timestamps with next_offset and through clips with next_clip_offset.",
+        json!({"file":file,
+            "mode":{"enum":["speech","chunks"],"default":"speech"},
+            "threshold":{"type":"number","minimum":0,"maximum":1,"default":0.5,"description":"Speech onset probability."},
+            "neg_threshold":{"type":"number","minimum":0,"maximum":1,"description":"End below this probability. Defaults to threshold minus 0.15, floored at zero. At most threshold."},
+            "min_speech_duration":{"type":"number","minimum":0,"maximum":60,"default":0.1},
+            "min_silence_duration":{"type":"number","minimum":0,"maximum":60,"default":0.1},
+            "merge_gap":{"type":"number","minimum":0,"maximum":10,"default":0.7},
+            "pad":{"type":"number","minimum":0,"maximum":10,"default":0.2},
+            "max_duration":{"type":"number","minimum":1,"maximum":300,"default":30,"description":"Chunk duration in seconds. Leave at least 0.5 seconds beyond both twice pad and merge_gap."},
+            "probabilities":{"type":"boolean","description":"Also include frame probabilities. Large traces use probabilities_file in reference mode."},
+            "clips":{"type":"boolean","description":"Return 16 kHz mono WAV clips for the selected regions."},
+            "offset":{"type":"integer","minimum":0,"default":0,"description":"First timestamp index. At most 4096 per page."},
+            "clip_offset":{"type":"integer","minimum":0,"description":"Absolute index of the first clip to include on this page. Defaults to offset."},
+            "clip_limit":{"type":"integer","minimum":1,"maximum":32,"default":32}
+        }),
+        &["file"],
+    );
+    inference(
         "separate_audio",
         "Separate a recording into WAV stems with Demucs. Omit stems for all sources. Choose stems to extract only those parts, or two_stems to also return the sum of the rest. htdemucs and htdemucs_ft offer drums, bass, other and vocals. htdemucs_6s adds guitar and piano.",
         json!({"file":file,
@@ -447,6 +468,7 @@ pub(super) const INFERENCE_ROUTES: &[(&str, &str)] = &[
     ("translate", "/v1/audio/translations"),
     ("speech", "/v1/audio/speech"),
     ("isolate_audio", "/v1/audio/isolations"),
+    ("detect_speech", "/v1/audio/segments"),
     ("separate_audio", "/v1/audio/separations"),
     ("depth", "/v1/images/depth"),
     #[cfg(feature = "media")]
@@ -807,8 +829,9 @@ fn attachments(name: &str, path: &str, mut value: Value) -> Value {
             take(&mut value, "png16", "image/png");
             take(&mut value, "depth", "application/octet-stream");
         }
-        "separate_audio" => {
-            if let Some(items) = value.get_mut("data").and_then(Value::as_array_mut) {
+        "detect_speech" | "separate_audio" => {
+            let data = if name == "detect_speech" { "segments" } else { "data" };
+            if let Some(items) = value.get_mut(data).and_then(Value::as_array_mut) {
                 for item in items {
                     take(item, "b64_json", "audio/wav");
                 }
@@ -859,7 +882,15 @@ fn result(ctx: &Context<'_>, name: &str, path: &str, response: ApiResponse, keep
     if ct == "application/json"
         && matches!(
             name,
-            "generate_image" | "edit_image" | "speech" | "chat" | "isolate_audio" | "separate_audio" | "depth" | "segment"
+            "generate_image"
+                | "edit_image"
+                | "speech"
+                | "chat"
+                | "isolate_audio"
+                | "detect_speech"
+                | "separate_audio"
+                | "depth"
+                | "segment"
         )
         && let Ok(mut value) = serde_json::from_slice(&response.body)
     {

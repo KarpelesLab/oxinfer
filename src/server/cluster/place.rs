@@ -136,6 +136,7 @@ pub(crate) fn compute_bound(kind: Option<&str>) -> bool {
                 | "audio"
                 | "isolation"
                 | "separation"
+                | "vad"
                 | "depth"
                 | "ocr"
         )

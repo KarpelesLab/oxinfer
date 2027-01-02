@@ -183,6 +183,8 @@ impl Tasks {
         let kind = kind.or_else(|| {
             if clef() || decision() {
                 Some(Kind::Chat)
+            } else if source == crate::gigaam::vad::CDN_ID {
+                Some(Kind::Vad)
             } else if cdn_name(source).and_then(cdn_kind).is_some() {
                 Some(Kind::Transcription)
             } else {
@@ -255,6 +257,7 @@ impl Tasks {
                 }
                 Kind::Isolation => &[AudioInput, VoiceIsolation],
                 Kind::Separation => &[AudioInput, SourceSeparation],
+                Kind::Vad => &[AudioInput, VoiceActivityDetection],
                 Kind::Depth if cfg!(feature = "media") => &[ImageInput, VideoInput, DepthEstimation],
                 Kind::Depth => &[ImageInput, DepthEstimation],
                 Kind::Segmentation => &[ImageInput, Segmentation],
@@ -525,7 +528,11 @@ fn video(row: &mut Value, pipeline: &str, path: Option<&Path>) {
 impl Api {
     /// The public projection shared by /v1/models, both web roles and cluster inventory.
     pub(super) fn describe_model(&self, row: &mut Value, id: &str, kind: Option<Kind>, observed: Option<crate::engine::Capabilities>) {
-        if kind == Some(Kind::Separation) {
+        if kind == Some(Kind::Vad) {
+            write_caps(row, &[AudioInput, VoiceActivityDetection]);
+            row["modalities"] = json!({"input":["audio"], "output":["timestamps","audio"]});
+            row["sample_rate"] = json!(crate::gigaam::SAMPLE_RATE);
+        } else if kind == Some(Kind::Separation) {
             write_caps(row, &[AudioInput, SourceSeparation]);
             row["modalities"] = json!({"input":["audio"],"output":["audio"]});
             if let Some((sources, rate, segment)) = self.models.lookup(id).and_then(|e| e.separation()) {

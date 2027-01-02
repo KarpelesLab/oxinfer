@@ -962,8 +962,9 @@ fn cdn_ids_are_cache_only_and_require_their_actual_files() {
     assert_eq!(entry.specs(), ["gigaam:v4_rnnt"]);
     assert_eq!(crate::model_cache::folder_name("gigaam:v4_rnnt").unwrap(), entry.name);
     let vad = crate::model_cache::entry_at(&folder("vad")).unwrap();
-    assert!(!vad.usable && vad.component.is_some());
-    for bad in ["gigaam:vad", "gigaam:../v3_ssl", "gigaam:other", "gigaam:", "gigaam:v3_ssl/extra"] {
+    assert!(!vad.usable && vad.component.is_none());
+    assert!(crate::server::registry::auto_name("gigaam:vad"));
+    for bad in ["gigaam:../v3_ssl", "gigaam:other", "gigaam:", "gigaam:v3_ssl/extra"] {
         assert!(!crate::server::registry::auto_name(bad));
     }
 
@@ -1806,4 +1807,90 @@ fn demucs_stems_across_inline_files_and_callback_jobs() {
     assert_eq!(output["stem"], "drums", "{poll}");
     assert!(output["download_url"].is_string());
     assert!(events.empty());
+}
+
+#[cfg(has_test_data)]
+#[test]
+fn speech_regions_with_signed_clips_and_transcription() {
+    let dir = TestDir::new("mcp-vad");
+    let vad = dir.join("detector");
+    std::fs::create_dir_all(&vad).unwrap();
+    std::fs::write(vad.join("vad.ckpt"), include_bytes!("../../../tests/data/gigaam_tiny_vad.ckpt")).unwrap();
+    let asr = dir.join("whisper");
+    crate::whisper::tiny::write(&asr, 2).unwrap();
+    let api = server(
+        &dir,
+        &format!(
+            "api_key=boot;threads=2;model=detector={},device=cpu;model=asr={},device=cpu",
+            vad.display(),
+            asr.display()
+        ),
+    );
+    let user = api.add_key(None, crate::server::KeyRole::User).unwrap();
+    let call = |name: &str, args: Value, key: &str| rpc(&api, "tools/call", json!({"name":name,"arguments":args}), key)["result"].clone();
+    let models = || call("oxinfer_models", json!({"capabilities":["voice-activity-detection"]}), &user);
+    let rows = models();
+    let row = &rows["structuredContent"]["models"][0];
+    assert_eq!(row["id"], "detector", "{rows}");
+    assert_eq!(row["kind"], "vad");
+    assert_eq!(row["actions"], json!(["oxinfer_detect_speech"]));
+    let b64 = crate::b64::encode(include_bytes!("../../../tests/data/gigaam_tiny.wav"));
+    let post = |mut body: Value, status| {
+        body["model"] = json!("detector");
+        body["file"] = json!(b64);
+        send(
+            &api,
+            &ApiRequest::post_json("/v1/audio/segments", &body.to_string()).with_authorization(&format!("Bearer {user}")),
+            status,
+        )
+    };
+    for bad in [
+        json!({"mode":"bogus"}),
+        json!({"clips":"yes"}),
+        json!({"threshold":"NaN"}),
+        json!({"neg_threshold":0.7}),
+        json!({"pad":11}),
+        json!({"mode":"chunks","max_duration":2,"pad":1}),
+        json!({"clip_offset":1,"offset":2}),
+        json!({"clip_limit":33}),
+        json!({"min_silence_duration":-1}),
+    ] {
+        post(bad, 400);
+    }
+    assert_eq!(models()["structuredContent"]["models"][0]["loaded"], false);
+    let direct = post(json!({"threshold":0,"probabilities":true,"clips":true}), 200);
+    assert_eq!(direct["step_seconds"], 0.04);
+    assert!(!direct["probabilities"].as_array().unwrap().is_empty());
+    assert_eq!(direct["total"], 1);
+    assert_eq!(direct["segments"][0]["start"], 0.0);
+    assert_eq!(direct["segments"][0]["end"], direct["duration"]);
+    assert!(direct["next_offset"].is_null() && direct["next_clip_offset"].is_null());
+    let wav = &direct["segments"][0]["b64_json"];
+    let (pcm, rate) = crate::tts::read_wav_channels(&crate::b64::decode(wav.as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!((pcm.len(), rate), (1, 16000));
+    let tool = "oxinfer_detect_speech";
+    let mut args = json!({"model":"detector","threshold":0,"file":b64,"clips":true});
+    let inline = call(tool, args.clone(), &user);
+    assert_eq!(inline["content"][1]["data"], *wav);
+    let events = api.callbacks.capture();
+    args["async"] = true.into();
+    args["mode"] = "chunks".into();
+    args["callback_url"] = "https://events.example/vad".into();
+    let submitted = call(tool, args, &user);
+    let id = &submitted["structuredContent"]["id"];
+    assert!(id.is_string(), "{submitted}");
+    let event = events.next();
+    assert_eq!(event["event"], "job.completed", "{event}");
+    assert_eq!(event["id"], *id);
+    let job = call("oxinfer_media_job", json!({"id":id}), &user);
+    let clip = &job["structuredContent"]["result"]["segments"][0];
+    assert!(clip["file_id"].is_string(), "{job}");
+    assert!(clip["download_url"].is_string() && clip.get("b64_json").is_none());
+    let tr = json!({"model":"asr","file":clip["file_id"],"language":"en"});
+    assert_eq!(
+        call("oxinfer_transcribe", tr.clone(), "boot")["structuredContent"]["http_status"],
+        404
+    );
+    let text = call("oxinfer_transcribe", tr, &user);
+    assert!(text["structuredContent"]["text"].is_string(), "{text}");
 }

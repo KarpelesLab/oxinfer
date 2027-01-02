@@ -1306,6 +1306,7 @@ pub(super) fn catalog_kind(m: &crate::advisor::Model) -> Option<&'static str> {
         Kind::Speech => "transcription",
         Kind::Tts => "speech",
         Kind::Video => "video",
+        Kind::Audio if m.can(Cap::VoiceActivityDetection) => "vad",
         Kind::Audio if m.can(Cap::SourceSeparation) => "separation",
         Kind::Audio => "isolation",
         Kind::Music | Kind::ComputerUse => return None,

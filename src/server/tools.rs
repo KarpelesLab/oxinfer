@@ -5,6 +5,8 @@
 //! fields) or a JSON object (the input base64-encoded in `file`, optionally as a `data:` URL;
 //! the image endpoints also take `image`).
 
+mod segments;
+pub(super) use segments::run as segments;
 mod separation;
 pub(super) use separation::run as separations;
 
@@ -98,6 +100,24 @@ impl<'a> Fields<'a> {
             .find(|(n, _)| n == k)
             .map(|(_, v)| v.as_str())
             .filter(|v| !v.is_empty())
+    }
+}
+
+fn audio(file: &Part<'_>) -> ApiResult<(Vec<Vec<f32>>, u32)> {
+    match crate::tts::read_wav_channels(&file.data) {
+        Ok(a) => Ok(a),
+        #[cfg(feature = "media")]
+        Err(_) => {
+            let ext = extension(&file.data, file.content_type.as_deref(), file.filename.as_deref());
+            let mut temp = TempFiles::default();
+            let path = temp.write(&file.data, &ext)?;
+            crate::media::Media::new()
+                .decode_audio(&path)
+                .and_then(|a| a.to_channels())
+                .map_err(|e| ApiError::bad(format!("decode audio: {e:#}")).param("file"))
+        }
+        #[cfg(not(feature = "media"))]
+        Err(e) => Err(ApiError::bad(format!("expected WAV audio: {e:#}")).param("file")),
     }
 }
 

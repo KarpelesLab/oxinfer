@@ -1320,7 +1320,8 @@ pub(crate) fn answer_cap(path: &str, body: &[u8]) -> usize {
         | "/v1/images/segment"
         | "/v1/audio/speech"
         | "/v1/audio/isolations"
-        | "/v1/audio/separations" => 1024 * MIB,
+        | "/v1/audio/separations"
+        | "/v1/audio/segments" => 1024 * MIB,
         "/v1/embeddings" => 512 * MIB,
         "/v1/chat/completions" | "/v1/messages" | "/v1/responses" | "/v1/completions" => 256 * MIB,
         _ => 64 * MIB,

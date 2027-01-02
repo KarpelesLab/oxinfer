@@ -50,6 +50,8 @@ pub enum Kind {
     ComputerUse,
     /// Instrument and voice stems: `/v1/audio/separations`.
     Separation,
+    /// Voice activity detection at `/v1/audio/segments`.
+    Vad,
 }
 
 impl Kind {
@@ -63,6 +65,7 @@ impl Kind {
             "speech" | "tts" => Kind::Speech,
             "video" | "videos" => Kind::Video,
             "isolation" | "voice-isolation" | "denoise" | "denoising" => Kind::Isolation,
+            "vad" | "voice-activity-detection" => Kind::Vad,
             "separation" | "source-separation" | "demucs" => Kind::Separation,
             "depth" | "depth-estimation" => Kind::Depth,
             "segmentation" | "segment" => Kind::Segmentation,
@@ -82,6 +85,7 @@ impl Kind {
             Kind::Video => "video",
             Kind::Isolation => "isolation",
             Kind::Separation => "separation",
+            Kind::Vad => "vad",
             Kind::Depth => "depth",
             Kind::Segmentation => "segmentation",
             Kind::Ocr => "ocr",
@@ -218,6 +222,7 @@ pub(crate) enum Loaded {
     Video(VideoModel),
     Isolation(Box<crate::voice_isolator::VoiceIsolator>),
     Separation(Box<crate::demucs::Demucs>),
+    Vad(Box<crate::gigaam::vad::Vad>),
     Depth(Box<crate::depth_pro::DepthPro>),
     Segmentation(Box<crate::sam3::Sam3>),
     Ocr(Box<crate::ocria::Ocria>),
@@ -285,6 +290,11 @@ impl Loaded {
             d.format = Some("gguf");
             d.checkpoint_bytes = Some(z.weight_bytes() as u64);
         }
+        if let Loaded::Vad(_) = self {
+            d.device = Some("cpu".into());
+            d.model_type = Some("gigaam_vad".into());
+            d.format = Some("gigaam-vad");
+        }
         if let Loaded::Separation(m) = self {
             let info = m.info();
             d.device = Some(info.device.clone());
@@ -331,6 +341,7 @@ impl Loaded {
             Loaded::Video(_) => Kind::Video,
             Loaded::Isolation(_) => Kind::Isolation,
             Loaded::Separation(_) => Kind::Separation,
+            Loaded::Vad(_) => Kind::Vad,
             Loaded::Depth(_) => Kind::Depth,
             Loaded::Segmentation(_) => Kind::Segmentation,
             Loaded::Ocr(_) => Kind::Ocr,
@@ -496,6 +507,7 @@ impl Entry {
                 let p = Path::new(&spec.source);
                 (crate::zonos::small::is_small(p) || crate::zonos::is_zonos(p) || crate::fish::is_drama(p))
                     .then_some((Kind::Speech, None))
+                    .or_else(|| (spec.source == crate::gigaam::vad::CDN_ID).then_some((Kind::Vad, None)))
                     .or_else(|| crate::demucs::is_model_name(&spec.source).then_some((Kind::Separation, None)))
                     .or_else(|| crate::voice_isolator::is_repo_id(&spec.source).then_some((Kind::Isolation, None)))
                     .or_else(|| crate::ocria::is_repo_id(&spec.source).then_some((Kind::Ocr, None)))
@@ -1075,9 +1087,9 @@ impl Registry {
         let gb = |b: u64| b as f64 / 1e9;
         let estimate = estimate(&spec, cache);
         let mem = if local_path(&spec.source, cache).is_none() {
-            // Direct CDN IDs may be admitted from the local cache only. A
-            // missing one cannot be planned as a hub repository or GGUF.
-            if cdn_name(&spec.source).is_some() {
+            // The standalone detector has its own pinned download plan.
+            // Other direct CDN IDs can only be admitted from the local cache.
+            if cdn_name(&spec.source).is_some() && spec.source != crate::gigaam::vad::CDN_ID {
                 return Ok(());
             }
             #[cfg(not(feature = "hf"))]
@@ -1657,6 +1669,14 @@ impl Registry {
         lock(&e.no_images).clone()
     }
 
+    fn vad_dir(&self, spec: &ModelSpec) -> Result<PathBuf> {
+        #[cfg(feature = "hf")]
+        if spec.source == crate::gigaam::vad::CDN_ID {
+            return crate::hf::fetch_release(&spec.source, self.cache_dir.as_deref());
+        }
+        self.path_of(spec).context("GigaAM VAD requires a local checkpoint")
+    }
+
     /// Fetches every model (and detects its kind).
     pub fn download(&self) -> Result<()> {
         for e in self.active() {
@@ -1673,6 +1693,8 @@ impl Registry {
                 // As for the CLI, only the selected adapter. The FLUX base is separate.
                 let mode = world_mode(e.spec.option("world_mode").unwrap_or("text"))?;
                 hunyuan_world::resolve_adapter(Path::new(&e.spec.source), mode, self.cache_dir.as_deref())?;
+            } else if e.spec.source == crate::gigaam::vad::CDN_ID {
+                self.vad_dir(&e.spec)?;
             } else if crate::demucs::is_model_name(&e.spec.source) {
                 crate::demucs::resolve(&e.spec.source, self.cache_dir.as_deref())?;
             } else if e.spec.source.contains('/') && !Path::new(&e.spec.source).exists() {
@@ -1949,6 +1971,7 @@ impl Registry {
             }
             _ if hunyuan_world::is_world(Path::new(&e.spec.source)) => (Kind::Image, Some(ImageKind::HunyuanWorld)),
             _ if !Path::new(&e.spec.source).exists() && crate::fish::is_drama(Path::new(&e.spec.source)) => (Kind::Speech, None),
+            _ if e.spec.source == crate::gigaam::vad::CDN_ID => (Kind::Vad, None),
             _ if crate::demucs::is_model_name(&e.spec.source) => (Kind::Separation, None),
             _ if !Path::new(&e.spec.source).exists() && crate::voice_isolator::is_repo_id(&e.spec.source) => (Kind::Isolation, None),
             _ if !Path::new(&e.spec.source).exists() && crate::ocria::is_repo_id(&e.spec.source) => (Kind::Ocr, None),
@@ -2262,6 +2285,14 @@ impl Registry {
                 )?))
             }
             Kind::Video => Loaded::Video(load_video(spec, &opts, self.cache_dir.as_deref())?),
+            Kind::Vad => {
+                for (k, v) in &opts {
+                    if *k != "device" || !matches!(*v, "auto" | "cpu") {
+                        bail!("unknown GigaAM VAD option {k}={v} (device=cpu or auto)");
+                    }
+                }
+                Loaded::Vad(Box::new(crate::gigaam::vad::Vad::load(&self.vad_dir(spec)?)?))
+            }
             Kind::Separation => {
                 let mut o = crate::demucs::DemucsOptions {
                     cache_dir: self.cache_dir.clone(),
@@ -2673,7 +2704,7 @@ fn load_video(spec: &ModelSpec, opts: &[(&str, &str)], cache_dir: Option<&Path>)
 /// Whether a model name a request gives may be listed on request ([`Registry::admit`]): a repo
 /// id (`org/name`, `org/name:QUANT`), a cached GigaAM CDN model or a catalog preset.
 pub(crate) fn auto_name(id: &str) -> bool {
-    if crate::demucs::is_model_name(id) || cdn_name(id).and_then(crate::gigaam::config::cdn_kind).is_some() {
+    if crate::demucs::is_model_name(id) || cdn_name(id).is_some() {
         return !Path::new(id).exists();
     }
     if crate::advisor::preset(id).is_some() {
@@ -2780,6 +2811,12 @@ fn sd_kind(dir: &Path) -> Option<SdKind> {
 
 /// The kind of the model at `path` (a directory or a GGUF file).
 pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>) {
+    if source == crate::gigaam::vad::CDN_ID
+        || (!path.join("config.json").exists()
+            && (path.join("vad.ckpt").is_file() || crate::gigaam::vad::VAD_FILES.iter().all(|f| path.join(f).is_file())))
+    {
+        return (Kind::Vad, None);
+    }
     if crate::demucs::is_model_name(source)
         || (path.is_file() && matches!(path.extension().and_then(|s| s.to_str()), Some("th" | "yml" | "yaml")))
     {
@@ -3227,6 +3264,7 @@ mod tests {
             Kind::Video,
             Kind::Isolation,
             Kind::Separation,
+            Kind::Vad,
             Kind::Depth,
             Kind::Segmentation,
             Kind::Ocr,
